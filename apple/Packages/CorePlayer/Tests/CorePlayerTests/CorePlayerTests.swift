@@ -21,6 +21,12 @@ private final class MockMPVDriver: MPVEngineDriver {
     var subtitleDelay: Double = 0
     var audioDelay: Double = 0
     var addedExternalSubtitles: [URL] = []
+    var stubbedCurrentTime: Double?
+    var stubbedDuration: Double?
+    var stubbedTerminalState: MPVPlaybackTerminalState = .active
+
+    var prepareSurface: (() async throws -> Void)?
+    func waitForSurface() async throws { try await prepareSurface?() }
 
     func configure(_ configuration: MPVConfiguration) throws {
         configured = configuration
@@ -34,6 +40,9 @@ private final class MockMPVDriver: MPVEngineDriver {
         }
         loadedURL = url
         loadedStartPosition = startPosition
+        stubbedCurrentTime = startPosition
+        stubbedDuration = 180
+        stubbedTerminalState = .active
         return MPVLoadedMetadata(
             duration: 180,
             audioTracks: [
@@ -47,7 +56,10 @@ private final class MockMPVDriver: MPVEngineDriver {
     }
 
     func setPaused(_ paused: Bool) { self.paused = paused }
-    func seek(to seconds: Double, exact: Bool) { lastSeek = (seconds, exact) }
+    func seek(to seconds: Double, exact: Bool) {
+        lastSeek = (seconds, exact)
+        stubbedCurrentTime = seconds
+    }
     func setRate(_ rate: Float) { self.rate = rate }
     func setAudioTrack(id: Int) { selectedAudioId = id }
     func setSubtitleTrack(id: Int) { selectedSubId = id }
@@ -55,9 +67,53 @@ private final class MockMPVDriver: MPVEngineDriver {
     func setAudioDelay(_ seconds: Double) { audioDelay = seconds }
     func addExternalSubtitle(url: URL) { addedExternalSubtitles.append(url) }
     func stop() { paused = true }
+    func queryCurrentTime() -> Double? { stubbedCurrentTime }
+    func queryDuration() -> Double? { stubbedDuration }
+    func queryDidReachEnd() -> Bool { stubbedTerminalState == .ended }
+    func queryTerminalState() -> MPVPlaybackTerminalState { stubbedTerminalState }
 }
 
 final class CorePlayerTests: XCTestCase {
+    #if os(macOS)
+    @MainActor
+    func testMetalResizeUsesVisibleVideoAndRestoresAfterFullscreen() {
+        let view = MetalHostNSView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+        view.metalLayer.bounds = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        view.setVideoAspect(4.0 / 3.0)
+        for (width, height, expected) in [(640.0, 360.0, 480.0), (890, 560, 746.6667),
+                                          (420, 250, 333.3333), (2560, 1440, 1920), (420, 250, 333.3333)] {
+            view.setFrameSize(CGSize(width: width, height: height))
+            view.needsLayout = true
+            view.layoutSubtreeIfNeeded()
+            let scale = view.metalLayer.affineTransform()
+            XCTAssertEqual(scale.a, scale.d)
+            XCTAssertEqual(1920 * scale.a, expected, accuracy: 0.001)
+            XCTAssertEqual(view.metalLayer.position, CGPoint(x: width / 2, y: height / 2))
+        }
+        view.setVideoAspect(2.4)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(view.metalLayer.frame.width, 420, accuracy: 0.001)
+    }
+    #endif
+
+    @MainActor
+    func testStopWhileWaitingForMetalDoesNotStartFallback() async throws {
+        let driver = MockMPVDriver()
+        let backend = MPVBackend(driver: driver)
+        let controller = PlayerSessionController(mpvBackend: backend)
+        driver.prepareSurface = { [weak backend] in
+            await Task.yield()
+            backend?.stop()
+        }
+        do {
+            try await controller.load(url: URL(fileURLWithPath: "/test.mkv"))
+            XCTFail("Stopped load resumed")
+        } catch is CancellationError {}
+        XCTAssertNil(driver.configured)
+        XCTAssertNil(controller.lastFallbackNotice)
+        XCTAssertEqual(backend.state, .idle)
+    }
+
     @MainActor
     func testRoutingRecommendationRules() {
         let mkvHints = MediaRoutingHints(containerExtension: "mkv", hdrType: "dolby_vision", deviceSupportsNativeDolbyVision: true)
@@ -113,6 +169,187 @@ final class CorePlayerTests: XCTestCase {
         XCTAssertEqual(mpv.state, .paused)
         mpv.stop()
         XCTAssertEqual(mpv.state, .idle)
+    }
+
+    func testMPVTerminalStateEvaluatorDistinguishesEndPrematureEOFErrorStopAndSeekTransientEOF() {
+        // 1. Transient eof-reached during seek/buffering or while core is active must remain .active
+        XCTAssertEqual(
+            MPVTerminalStateEvaluator.evaluate(
+                MPVPlaybackSignalSnapshot(
+                    isSeekPending: true,
+                    isCoreIdle: true,
+                    isEOFReachedProperty: true,
+                    timePos: 35,
+                    duration: 60
+                )
+            ),
+            .active
+        )
+        XCTAssertEqual(
+            MPVTerminalStateEvaluator.evaluate(
+                MPVPlaybackSignalSnapshot(
+                    isMPVSeeking: true,
+                    isCoreIdle: true,
+                    isEOFReachedProperty: true,
+                    timePos: 35,
+                    duration: 60
+                )
+            ),
+            .active
+        )
+        XCTAssertEqual(
+            MPVTerminalStateEvaluator.evaluate(
+                MPVPlaybackSignalSnapshot(
+                    isPausedForCache: true,
+                    isCoreIdle: true,
+                    isEOFReachedProperty: true,
+                    timePos: 35,
+                    duration: 60
+                )
+            ),
+            .active
+        )
+        XCTAssertEqual(
+            MPVTerminalStateEvaluator.evaluate(
+                MPVPlaybackSignalSnapshot(
+                    isCoreIdle: false,
+                    isEOFReachedProperty: true,
+                    timePos: 35,
+                    duration: 60
+                )
+            ),
+            .active
+        )
+
+        // 2. Truncated file: settled at eof-reached + core-idle far before duration -> .failed (NEVER .ended)
+        let truncatedState = MPVTerminalStateEvaluator.evaluate(
+            MPVPlaybackSignalSnapshot(
+                isCoreIdle: true,
+                isEOFReachedProperty: true,
+                timePos: 35,
+                duration: 60
+            )
+        )
+        if case .failed(let msg) = truncatedState {
+            XCTAssertTrue(msg.contains("35.0s"))
+        } else {
+            XCTFail("Expected .failed for truncated premature EOF, got \(truncatedState)")
+        }
+
+        // 3. MPV_EVENT_END_FILE with ERROR -> .failed (NEVER .ended)
+        let errorState = MPVTerminalStateEvaluator.evaluate(
+            MPVPlaybackSignalSnapshot(
+                currentPlaylistEntryId: 2,
+                endFileEvent: MPVEndFileEvent(reason: .error, errorCode: -13, playlistEntryId: 2, errorMessage: "loading failed"),
+                timePos: 35,
+                duration: 60
+            )
+        )
+        XCTAssertEqual(errorState, .failed("loading failed"))
+
+        // 4. MPV_EVENT_END_FILE with STOP / QUIT -> .stopped (NEVER .ended)
+        XCTAssertEqual(
+            MPVTerminalStateEvaluator.evaluate(
+                MPVPlaybackSignalSnapshot(
+                    currentPlaylistEntryId: 2,
+                    endFileEvent: MPVEndFileEvent(reason: .stop, playlistEntryId: 2),
+                    timePos: 35,
+                    duration: 60
+                )
+            ),
+            .stopped
+        )
+        XCTAssertEqual(
+            MPVTerminalStateEvaluator.evaluate(
+                MPVPlaybackSignalSnapshot(
+                    currentPlaylistEntryId: 2,
+                    endFileEvent: MPVEndFileEvent(reason: .quit, playlistEntryId: 2),
+                    timePos: 35,
+                    duration: 60
+                )
+            ),
+            .stopped
+        )
+
+        // 5. MPV_EVENT_END_FILE with premature EOF (35s / 60s) -> .failed (NEVER .ended)
+        let prematureEventState = MPVTerminalStateEvaluator.evaluate(
+            MPVPlaybackSignalSnapshot(
+                currentPlaylistEntryId: 2,
+                endFileEvent: MPVEndFileEvent(reason: .eof, playlistEntryId: 2),
+                timePos: 35,
+                duration: 60
+            )
+        )
+        if case .failed = prematureEventState {
+            // expected
+        } else {
+            XCTFail("Expected .failed for premature END_FILE EOF, got \(prematureEventState)")
+        }
+
+        // 6. Stale playlist_entry_id END_FILE must be ignored
+        XCTAssertEqual(
+            MPVTerminalStateEvaluator.evaluate(
+                MPVPlaybackSignalSnapshot(
+                    currentPlaylistEntryId: 3,
+                    endFileEvent: MPVEndFileEvent(reason: .eof, playlistEntryId: 2),
+                    timePos: 10,
+                    duration: 60
+                )
+            ),
+            .active
+        )
+
+        // 7. Genuine end-of-file (keep-open=yes at tail) -> .ended
+        XCTAssertEqual(
+            MPVTerminalStateEvaluator.evaluate(
+                MPVPlaybackSignalSnapshot(
+                    isCoreIdle: true,
+                    isEOFReachedProperty: true,
+                    timePos: 59.5,
+                    duration: 60
+                )
+            ),
+            .ended
+        )
+    }
+
+    @MainActor
+    func testMPVBackendPreservesActualPositionOnPrematureEOFAndErrorsWhileSavingRealEnd() async throws {
+        let driver = MockMPVDriver()
+        let mpv = MPVBackend(driver: driver)
+        try await mpv.load(url: URL(fileURLWithPath: "/tmp/truncated.mkv"), startPosition: 0)
+        mpv.play()
+
+        // Simulate premature EOF at 35s of 180s
+        driver.stubbedCurrentTime = 35.0
+        driver.stubbedTerminalState = .failed("Playback stopped at premature EOF (35.0s / 180.0s)")
+        mpv.refreshClockFromDriver()
+
+        XCTAssertEqual(mpv.currentTime, 35.0, accuracy: 0.01)
+        if case .failed(let msg) = mpv.state {
+            XCTAssertTrue(msg.contains("35.0s"))
+        } else {
+            XCTFail("Expected .failed state on premature EOF, got \(mpv.state)")
+        }
+        // Pausing on dismiss must preserve failed state and 35.0s (never inflate to 180s or mark ended)
+        mpv.pause()
+        XCTAssertEqual(mpv.currentTime, 35.0, accuracy: 0.01)
+        if case .failed = mpv.state {
+            // expected
+        } else {
+            XCTFail("Expected .failed to remain preserved after pause, got \(mpv.state)")
+        }
+
+        // Simulate real end-of-file on a healthy clip -> must transition to .ended at duration
+        try await mpv.load(url: URL(fileURLWithPath: "/tmp/healthy.mkv"), startPosition: 175)
+        mpv.play()
+        driver.stubbedCurrentTime = 179.6
+        driver.stubbedTerminalState = .ended
+        mpv.refreshClockFromDriver()
+
+        XCTAssertEqual(mpv.state, .ended)
+        XCTAssertEqual(mpv.currentTime, 180.0, accuracy: 0.01)
+        mpv.stop()
     }
 
     @MainActor

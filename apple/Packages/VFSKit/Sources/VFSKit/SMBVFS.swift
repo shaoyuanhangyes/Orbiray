@@ -102,6 +102,9 @@ public actor SMBFileHandle: VFSFileHandle {
 
     public func read(at offset: UInt64, length readLength: Int) async throws -> Data {
         guard !isClosed else { throw VFSError.closed }
+        if Task.isCancelled {
+            throw VFSError.cancelled
+        }
         guard readLength > 0, offset < self.length else { return Data() }
 
         let epoch = cancelEpoch
@@ -110,7 +113,7 @@ public actor SMBFileHandle: VFSFileHandle {
         if isClosed {
             throw VFSError.closed
         }
-        if cancelEpoch != epoch {
+        if cancelEpoch != epoch || Task.isCancelled {
             throw VFSError.cancelled
         }
         return data
@@ -135,6 +138,7 @@ public actor SMBVFS: VFSFileSystem {
     private let credentials: SMBCredentials?
     private let client: any LibSMB2ClientProtocol
     private var isConnected = false
+    private var connectionRevision: UInt64 = 0
 
     public init(
         endpoint: SMBEndpoint,
@@ -152,16 +156,37 @@ public actor SMBVFS: VFSFileSystem {
     }
 
     public func ensureConnected() async throws {
-        if !isConnected {
-            try await client.connect(endpoint: endpoint, credentials: credentials)
-            isConnected = true
+        guard !isConnected else { return }
+        let revision = connectionRevision
+        // macOS may return EHOSTUNREACH while the local network prompt is open.
+        // libsmb2 wraps the socket errno inside a generic -EIO message.
+        let delays = [250, 500, 1000, 2000, 3000, 4000, 5000]
+        var attempt = 0
+        while !isConnected {
+            try Task.checkCancellation()
+            guard revision == connectionRevision else { throw CancellationError() }
+            do {
+                try await client.connect(endpoint: endpoint, credentials: credentials)
+                guard revision == connectionRevision else {
+                    await client.disconnect()
+                    throw CancellationError()
+                }
+                isConnected = true
+            } catch VFSError.connectionFailed(let reason) {
+                let transient = reason.contains("No route to host") ||
+                    reason.contains("Network is unreachable") || reason.contains("Network is down")
+                guard transient, attempt < delays.count else { throw VFSError.connectionFailed(reason) }
+                try await Task.sleep(for: .milliseconds(delays[attempt]))
+                attempt += 1
+            }
         }
     }
 
     public func disconnect() async {
+        connectionRevision &+= 1
         if isConnected {
-            await client.disconnect()
             isConnected = false
+            await client.disconnect()
         }
     }
 
@@ -178,14 +203,44 @@ public actor SMBVFS: VFSFileSystem {
 
     public func listDirectory(at relativePath: String = "") async throws -> [VFSEntry] {
         try await ensureConnected()
+        let normalizedRoot = try VFSPathNormalizer.normalize(endpoint.rootPath)
         let path = try resolveSMBPath(for: relativePath)
-        return try await client.listDirectory(smbPath: path)
+        let entries = try await client.listDirectory(smbPath: path)
+        return entries.map { rewriteEntryRelativePath($0, normalizedRoot: normalizedRoot) }
     }
 
     public func stat(at relativePath: String) async throws -> VFSEntry {
         try await ensureConnected()
+        let normalizedRoot = try VFSPathNormalizer.normalize(endpoint.rootPath)
         let path = try resolveSMBPath(for: relativePath)
-        return try await client.stat(smbPath: path)
+        let entry = try await client.stat(smbPath: path)
+        return rewriteEntryRelativePath(entry, normalizedRoot: normalizedRoot)
+    }
+
+    private func rewriteEntryRelativePath(_ entry: VFSEntry, normalizedRoot: String) -> VFSEntry {
+        let stripped = stripRootPrefix(from: entry.relativePath, normalizedRoot: normalizedRoot)
+        guard stripped != entry.relativePath else { return entry }
+        return VFSEntry(
+            name: entry.name,
+            relativePath: stripped,
+            isDirectory: entry.isDirectory,
+            size: entry.size,
+            modifiedAt: entry.modifiedAt,
+            contentType: entry.contentType
+        )
+    }
+
+    private func stripRootPrefix(from smbPath: String, normalizedRoot: String) -> String {
+        let trimmed = smbPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !normalizedRoot.isEmpty else { return trimmed }
+        if trimmed == normalizedRoot {
+            return ""
+        }
+        let prefix = normalizedRoot + "/"
+        if trimmed.hasPrefix(prefix) {
+            return String(trimmed.dropFirst(prefix.count))
+        }
+        return trimmed
     }
 
     public func openFile(at relativePath: String) async throws -> any VFSFileHandle {

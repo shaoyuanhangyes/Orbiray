@@ -81,6 +81,12 @@ public struct OrbirayApp: App {
                 selectedItem = nil
                 activeFullscreenRequest = nil
             }
+            .onChange(of: appState.pendingSwitchToSourcesSidebar) { _, shouldSwitch in
+                if shouldSwitch {
+                    selectedSection = .sources
+                    appState.pendingSwitchToSourcesSidebar = false
+                }
+            }
         }
         .commands {
             CommandGroup(after: .newItem) {
@@ -118,6 +124,12 @@ public struct OrbirayApp: App {
                                     selectedSubTrack: sub
                                 )
                             }
+                        },
+                        resolveHeaders: { sessionId in
+                            appState.playbackHeaders(for: sessionId)
+                        },
+                        onReleaseSession: { sessionId in
+                            await appState.releasePlaybackSession(id: sessionId)
                         }
                     )
                     .frame(minWidth: 720, minHeight: 405)
@@ -187,6 +199,12 @@ public struct OrbirayApp: App {
                                 selectedSubTrack: sub
                             )
                         }
+                    },
+                    resolveHeaders: { sessionId in
+                        appState.playbackHeaders(for: sessionId)
+                    },
+                    onReleaseSession: { sessionId in
+                        await appState.releasePlaybackSession(id: sessionId)
                     },
                     onDismiss: { activeFullscreenRequest = nil }
                 )
@@ -283,9 +301,18 @@ public struct OrbirayApp: App {
         MediaSourcesView(
             isSignedIn: appState.isSignedIn,
             sources: appState.sourceRows,
+            networkSources: appState.networkSources,
             isBusy: appState.isSourcesBusy,
             statusMessage: appState.sourcesStatusMessage,
             errorMessage: appState.sourcesErrorMessage,
+            activeNetworkSource: appState.activeNetworkSource,
+            remoteBreadcrumbs: appState.remoteBrowserBreadcrumbs,
+            remoteEntries: appState.remoteBrowserEntries,
+            isRemoteLoading: appState.isRemoteBrowserLoading,
+            remoteErrorMessage: appState.remoteBrowserErrorMessage,
+            hasSavedSecret: { sourceId in
+                appState.hasSavedNetworkSecret(for: sourceId)
+            },
             onAddLocalFolder: {
                 #if os(macOS)
                 pickAndAddLocalFolderSource()
@@ -303,13 +330,54 @@ public struct OrbirayApp: App {
                 Task { await appState.deleteSource(sourceId: sourceId) }
             },
             onRefreshSources: {
-                Task { await appState.refreshSources() }
+                Task {
+                    await appState.reloadNetworkSources()
+                    await appState.refreshSources()
+                }
             },
             onGoToSettings: {
                 selectedSection = .settings
+            },
+            onSaveNetworkSource: { config, secret, keepExisting in
+                Task {
+                    await appState.saveNetworkSource(config, secret: secret, keepExistingSecretIfEmpty: keepExisting)
+                }
+            },
+            onDeleteNetworkSource: { id in
+                Task { await appState.deleteNetworkSource(id: id) }
+            },
+            onConnectNetworkSource: { source in
+                Task { await appState.openNetworkSource(source) }
+            },
+            onOpenRemoteDirectory: { entry in
+                Task { await appState.openRemoteSubdirectory(entry) }
+            },
+            onPlayRemoteEntry: { entry in
+                Task {
+                    if let req = await appState.prepareRemotePlaybackRequest(for: entry) {
+                        #if os(macOS)
+                        openWindow(id: "lightweight-player", value: req)
+                        #else
+                        activeFullscreenRequest = req
+                        #endif
+                    }
+                }
+            },
+            onNavigateRemoteUp: {
+                Task { await appState.navigateRemoteUp() }
+            },
+            onSelectRemoteBreadcrumb: { idx in
+                Task { await appState.navigateRemoteBreadcrumb(index: idx) }
+            },
+            onRefreshRemoteDirectory: {
+                Task { await appState.refreshRemoteDirectory() }
+            },
+            onCloseRemoteBrowser: {
+                Task { await appState.closeRemoteBrowser() }
             }
         )
         .task {
+            await appState.reloadNetworkSources()
             if appState.isSignedIn {
                 await appState.refreshSources()
             }

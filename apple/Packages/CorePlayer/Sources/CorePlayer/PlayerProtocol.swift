@@ -7,6 +7,8 @@ public protocol PlayerProtocol: AnyObject {
     var currentTime: Double { get }
     var duration: Double { get }
     var playbackRate: Float { get }
+    var volume: Float { get }
+    var isMuted: Bool { get }
     var audioTracks: [MediaTrack] { get }
     var subtitleTracks: [MediaTrack] { get }
     var subtitleDelay: Double { get }
@@ -22,6 +24,8 @@ public protocol PlayerProtocol: AnyObject {
     func pause()
     func seek(to seconds: Double, exact: Bool)
     func setRate(_ rate: Float)
+    func setVolume(_ volume: Float)
+    func setMuted(_ muted: Bool)
     func selectAudioTrack(id: Int)
     func selectSubtitleTrack(id: Int)
     func setSubtitleDelay(_ seconds: Double)

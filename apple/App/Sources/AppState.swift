@@ -120,9 +120,17 @@ public final class OrbirayAppState: ObservableObject {
     @Published public var tvShows: [LibraryItemViewModel] = []
 
     @Published public private(set) var sourceRows: [MediaSourceRowViewModel] = []
+    @Published public private(set) var networkSources: [NetworkMediaSourceConfig] = []
     @Published public private(set) var isSourcesBusy: Bool = false
     @Published public var sourcesStatusMessage: String?
     @Published public var sourcesErrorMessage: String?
+
+    @Published public private(set) var activeNetworkSource: NetworkMediaSourceConfig?
+    @Published public private(set) var remoteBrowserBreadcrumbs: [(title: String, path: String)] = []
+    @Published public private(set) var remoteBrowserEntries: [VFSEntry] = []
+    @Published public private(set) var isRemoteBrowserLoading: Bool = false
+    @Published public var remoteBrowserErrorMessage: String?
+    @Published public var pendingSwitchToSourcesSidebar: Bool = false
 
     @Published public var currentBrowserPath: String = ""
     @Published public var browserEntries: [VFSEntry] = []
@@ -143,6 +151,16 @@ public final class OrbirayAppState: ObservableObject {
     public let loopbackProxy: LocalHTTPStreamProxy
     public private(set) var offlineQueue: OfflineProgressQueue
     public let bindingStore: SourceDirectoryBindingStore
+    public let networkSourceStore: LocalNetworkSourceStore
+    private let networkCredentialStore: any NetworkSourceCredentialStoreProtocol
+
+    private struct ActivePlaybackSessionEntry {
+        let headers: [String: String]?
+        let onRelease: @Sendable () async -> Void
+    }
+
+    private var activeNetworkSession: NetworkSourceSession?
+    private var activePlaybackSessions: [String: ActivePlaybackSessionEntry] = [:]
 
     private let tokenStore: any AuthTokenStoreProtocol
     private let preferencesFileURL: URL
@@ -181,6 +199,16 @@ public final class OrbirayAppState: ObservableObject {
         self.bindingStore = SourceDirectoryBindingStore(
             storageURL: profileDir.appendingPathComponent("source-bindings.json")
         )
+        self.networkSourceStore = LocalNetworkSourceStore(
+            storageURL: profileDir.appendingPathComponent("network-sources.json")
+        )
+        if runtimeEnvironment.useIsolatedFileTokenStore {
+            self.networkCredentialStore = FileNetworkSourceCredentialStore(
+                fileURL: profileDir.appendingPathComponent("network-source-secrets.json")
+            )
+        } else {
+            self.networkCredentialStore = KeychainNetworkSourceCredentialStore()
+        }
 
         if let tokenStore {
             self.tokenStore = tokenStore
@@ -222,6 +250,7 @@ public final class OrbirayAppState: ObservableObject {
     }
 
     private func bootstrapInBackground() async {
+        await reloadNetworkSources()
         await refreshOfflineQueueState()
         #if os(macOS)
         let previewOutcome = await startBundledLocalPreviewServerIfNeeded()
@@ -232,6 +261,9 @@ public final class OrbirayAppState: ObservableObject {
             // 严禁向占用 8787 端口的未知进程发送 Keychain 中的刷新令牌
             authErrorMessage = reason
         }
+        #if DEBUG
+        await checkDebugOpenSMBFromStdinIfRequested()
+        #endif
         #else
         await restoreSessionIfAvailable()
         #endif
@@ -1081,6 +1113,331 @@ public final class OrbirayAppState: ObservableObject {
         try localVFS.resolveURL(for: entry.relativePath)
     }
 
+    // MARK: - Network Media Sources (SMB / WebDAV / HTTP(HLS) / Emby / Jellyfin / Plex)
+
+    public func reloadNetworkSources() async {
+        networkSources = await networkSourceStore.all()
+    }
+
+    public func hasSavedNetworkSecret(for sourceId: String) -> Bool {
+        if let secret = try? networkCredentialStore.loadSecret(for: sourceId) {
+            return !secret.isEmpty
+        }
+        return false
+    }
+
+    /// 新增或编辑网络媒体源：元数据写本地配置文件（登录态同时同步后端 `/sources`，绝不传密码/Token），
+    /// 敏感凭据仅写入本机 Keychain（或 DEBUG 隔离凭据文件）。
+    public func saveNetworkSource(
+        _ draft: NetworkMediaSourceConfig,
+        secret: NetworkSourceSecret?,
+        keepExistingSecretIfEmpty: Bool = true,
+        localOnly: Bool = false
+    ) async {
+        isSourcesBusy = true
+        sourcesErrorMessage = nil
+        sourcesStatusMessage = nil
+        defer { isSourcesBusy = false }
+
+        var config = draft
+        let isEditing = networkSources.contains { $0.id == draft.id }
+
+        do {
+            // 登录态下同步非敏感元数据到后端 `/sources`（不传密码、Token 或认证请求头）
+            if isSignedIn && !localOnly {
+                let backendRoot: String
+                if config.protocolKind == .smb {
+                    let share = config.shareName.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    let sub = config.rootPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    backendRoot = sub.isEmpty ? "/\(share)" : "/\(share)/\(sub)"
+                } else {
+                    backendRoot = config.rootPath.isEmpty ? "/" : config.rootPath
+                }
+                let payload = MediaSourcePayload(
+                    name: config.name,
+                    protocol: config.protocolKind.rawValue,
+                    host: config.host,
+                    port: config.port,
+                    rootPath: backendRoot
+                )
+                if isEditing && config.isSyncedWithBackend {
+                    _ = try? await withAuthenticatedClient { try await $0.updateSource(id: config.id, payload: payload) }
+                } else if !isEditing {
+                    if let created = try? await withAuthenticatedClient({ try await $0.createSource(payload) }) {
+                        config = NetworkMediaSourceConfig(
+                            id: created.id,
+                            name: config.name,
+                            protocolKind: config.protocolKind,
+                            host: config.host,
+                            port: config.port,
+                            useHTTPS: config.useHTTPS,
+                            shareName: config.shareName,
+                            rootPath: config.rootPath,
+                            username: config.username,
+                            domain: config.domain,
+                            remoteUserId: config.remoteUserId,
+                            isSyncedWithBackend: true,
+                            createdAt: config.createdAt
+                        )
+                    }
+                }
+            }
+
+            try await networkSourceStore.upsert(config)
+            if let secret, !secret.isEmpty {
+                try networkCredentialStore.saveSecret(secret, for: config.id)
+            } else if !keepExistingSecretIfEmpty {
+                try networkCredentialStore.deleteSecret(for: config.id)
+            }
+
+            await reloadNetworkSources()
+            if activeNetworkSource?.id == config.id {
+                activeNetworkSource = config
+            }
+            sourcesStatusMessage = isEditing ? "已更新网络媒体源「\(config.name)」。" : "已添加网络媒体源「\(config.name)」。"
+        } catch {
+            sourcesErrorMessage = friendlyError(error, context: "保存网络媒体源失败")
+        }
+    }
+
+    public func deleteNetworkSource(id: String) async {
+        isSourcesBusy = true
+        sourcesErrorMessage = nil
+        defer { isSourcesBusy = false }
+
+        if activeNetworkSource?.id == id {
+            await closeRemoteBrowser()
+        }
+        let target = networkSources.first { $0.id == id }
+        do {
+            try networkCredentialStore.deleteSecret(for: id)
+            try await networkSourceStore.delete(id: id)
+            if isSignedIn, target?.isSyncedWithBackend == true {
+                try? await withAuthenticatedClient { try await $0.deleteSource(id: id) }
+            }
+            await reloadNetworkSources()
+            sourcesStatusMessage = "已删除网络媒体源并清理本机凭据。"
+        } catch {
+            sourcesErrorMessage = friendlyError(error, context: "删除网络媒体源失败")
+        }
+    }
+
+    /// 连接并浏览网络媒体源根目录；`ephemeralSecret` 仅用于临时内存连接（绝不落盘或写 Keychain）。
+    public func openNetworkSource(
+        _ source: NetworkMediaSourceConfig,
+        ephemeralSecret: NetworkSourceSecret? = nil
+    ) async {
+        if let existing = activeNetworkSession {
+            await existing.disconnect()
+            activeNetworkSession = nil
+        }
+        activeNetworkSource = source
+        remoteBrowserBreadcrumbs = [(title: source.name, path: "")]
+        remoteBrowserEntries = []
+        remoteBrowserErrorMessage = nil
+
+        let secret: NetworkSourceSecret?
+        do {
+            secret = try ephemeralSecret ?? networkCredentialStore.loadSecret(for: source.id)
+        } catch {
+            activeNetworkSource = nil
+            sourcesErrorMessage = friendlyError(error, context: "无法读取已存凭据，请允许访问钥匙串后再试")
+            return
+        }
+        let session = NetworkSourceSession(config: source, secret: secret)
+        activeNetworkSession = session
+        await loadRemoteDirectory(path: "")
+    }
+
+    public func openRemoteSubdirectory(_ entry: VFSEntry) async {
+        guard entry.isDirectory else { return }
+        remoteBrowserBreadcrumbs.append((title: entry.name, path: entry.relativePath))
+        await loadRemoteDirectory(path: entry.relativePath)
+    }
+
+    public func navigateRemoteUp() async {
+        guard remoteBrowserBreadcrumbs.count > 1 else { return }
+        remoteBrowserBreadcrumbs.removeLast()
+        let path = remoteBrowserBreadcrumbs.last?.path ?? ""
+        await loadRemoteDirectory(path: path)
+    }
+
+    public func navigateRemoteBreadcrumb(index: Int) async {
+        guard index >= 0, index < remoteBrowserBreadcrumbs.count else { return }
+        remoteBrowserBreadcrumbs = Array(remoteBrowserBreadcrumbs.prefix(index + 1))
+        let path = remoteBrowserBreadcrumbs.last?.path ?? ""
+        await loadRemoteDirectory(path: path)
+    }
+
+    public func refreshRemoteDirectory() async {
+        let path = remoteBrowserBreadcrumbs.last?.path ?? ""
+        await loadRemoteDirectory(path: path)
+    }
+
+    public func closeRemoteBrowser() async {
+        if let session = activeNetworkSession {
+            await session.disconnect()
+            activeNetworkSession = nil
+        }
+        activeNetworkSource = nil
+        remoteBrowserBreadcrumbs = []
+        remoteBrowserEntries = []
+        remoteBrowserErrorMessage = nil
+    }
+
+    private func loadRemoteDirectory(path: String) async {
+        guard let session = activeNetworkSession else { return }
+        isRemoteBrowserLoading = true
+        remoteBrowserErrorMessage = nil
+        defer {
+            if activeNetworkSession === session { isRemoteBrowserLoading = false }
+        }
+
+        do {
+            let entries = try await session.listDirectory(at: path)
+            guard activeNetworkSession === session else { return }
+            remoteBrowserEntries = entries
+        } catch {
+            guard activeNetworkSession === session, !(error is CancellationError) else { return }
+            remoteBrowserEntries = []
+            remoteBrowserErrorMessage = friendlyError(error, context: "连接或读取远端目录失败")
+        }
+    }
+
+    /// 构造网络媒体源点播请求，并在内存态登记请求头及关窗资源释放回调。
+    public func prepareRemotePlaybackRequest(for entry: VFSEntry) async -> PlaybackLaunchRequest? {
+        guard let session = activeNetworkSession else {
+            remoteBrowserErrorMessage = "当前未连接到网络媒体源。"
+            return nil
+        }
+        remoteBrowserErrorMessage = nil
+        do {
+            let target = try await session.preparePlaybackTarget(for: entry)
+            let playbackSessionId = UUID().uuidString
+
+            switch target {
+            case .directURL(let url, let headers, let title, let hintsExt, let onRelease):
+                activePlaybackSessions[playbackSessionId] = ActivePlaybackSessionEntry(
+                    headers: headers.isEmpty ? nil : headers,
+                    onRelease: {
+                        await onRelease?()
+                    }
+                )
+                return PlaybackLaunchRequest(
+                    url: url,
+                    title: title,
+                    playbackSessionId: playbackSessionId,
+                    hintsExtension: hintsExt
+                )
+
+            case .proxiedFile(let handle, let filename, let title, let hintsExt, let onRelease):
+                let registration = try await loopbackProxy.register(handle: handle, filename: filename)
+                let proxy = loopbackProxy
+                activePlaybackSessions[playbackSessionId] = ActivePlaybackSessionEntry(
+                    headers: nil,
+                    onRelease: {
+                        await proxy.unregister(token: registration.token)
+                        await onRelease()
+                    }
+                )
+                return PlaybackLaunchRequest(
+                    url: registration.url,
+                    title: title,
+                    playbackSessionId: playbackSessionId,
+                    hintsExtension: hintsExt
+                )
+            }
+        } catch {
+            remoteBrowserErrorMessage = friendlyError(error, context: "准备远端播放流失败")
+            return nil
+        }
+    }
+
+    public func playbackHeaders(for sessionId: String) -> [String: String]? {
+        activePlaybackSessions[sessionId]?.headers
+    }
+
+    public func releasePlaybackSession(id sessionId: String) async {
+        guard let entry = activePlaybackSessions.removeValue(forKey: sessionId) else { return }
+        await entry.onRelease()
+    }
+
+    #if DEBUG && os(macOS)
+    /// 仅 DEBUG 一次性启动入口：仅当 `ORBIRAY_OPEN_SMB_STDIN=1` 时从 stdin 读取单行 JSON
+    /// (`{"host","share","rootPath","user","password"}`)，内存态连接该 SMB 目录并停在媒体源目录页
+    /// （默认不保存。仅 remember=true 且目录连接成功后保存到本机，普通启动不读取 stdin）。
+    private func checkDebugOpenSMBFromStdinIfRequested() async {
+        guard ProcessInfo.processInfo.environment["ORBIRAY_OPEN_SMB_STDIN"] == "1" else {
+            return
+        }
+        struct StdinSMBPayload: Decodable {
+            let host: String
+            let share: String
+            let rootPath: String
+            let user: String
+            let password: String
+            let port: Int?
+            let name: String?
+            let remember: Bool?
+        }
+
+        let lineData: Data? = await Task.detached(priority: .userInitiated) {
+            var buffer = Data()
+            let handle = FileHandle.standardInput
+            while buffer.count < 64 * 1024 {
+                guard let chunk = try? handle.read(upToCount: 1), !chunk.isEmpty else {
+                    break
+                }
+                if chunk[0] == 0x0A { // '\n'
+                    break
+                }
+                buffer.append(chunk)
+            }
+            return buffer.isEmpty ? nil : buffer
+        }.value
+
+        guard let lineData,
+              let payload = try? JSONDecoder().decode(StdinSMBPayload.self, from: lineData),
+              !payload.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !payload.share.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+
+        let displayName = (payload.name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "\(payload.host)/\(payload.share)"
+        let ephemeralConfig = NetworkMediaSourceConfig(
+            id: "ephemeral-smb-\(UUID().uuidString)",
+            name: displayName,
+            protocolKind: .smb,
+            host: payload.host,
+            port: payload.port ?? 445,
+            useHTTPS: false,
+            shareName: payload.share,
+            rootPath: payload.rootPath,
+            username: payload.user,
+            isSyncedWithBackend: false
+        )
+        let ephemeralSecret = NetworkSourceSecret(password: payload.password)
+        pendingSwitchToSourcesSidebar = true
+        await openNetworkSource(ephemeralConfig, ephemeralSecret: ephemeralSecret)
+        guard payload.remember == true, activeNetworkSource?.id == ephemeralConfig.id,
+              remoteBrowserErrorMessage == nil, !Task.isCancelled else { return }
+        let existing = networkSources.first {
+            $0.protocolKind == .smb && $0.host.caseInsensitiveCompare(payload.host) == .orderedSame &&
+            ($0.port ?? 445) == (payload.port ?? 445) && $0.shareName == payload.share &&
+            $0.rootPath == payload.rootPath && $0.username == payload.user && ($0.domain ?? "").isEmpty
+        }
+        let saved = existing ?? NetworkMediaSourceConfig(
+            name: displayName, protocolKind: .smb, host: payload.host, port: payload.port ?? 445,
+            shareName: payload.share, rootPath: payload.rootPath, username: payload.user
+        )
+        await saveNetworkSource(saved, secret: ephemeralSecret, localOnly: true)
+        if sourcesErrorMessage == nil, activeNetworkSource?.id == ephemeralConfig.id {
+            activeNetworkSource = saved
+        }
+    }
+    #endif
+
     // MARK: - Preferences & Errors
 
     private func savePreferences() {
@@ -1116,6 +1473,21 @@ public final class OrbirayAppState: ObservableObject {
                 return "\(context)：\(apiErr.localizedDescription)"
             }
         }
-        return "\(context)：\(error.localizedDescription)"
+        return "\(context)：\(Self.redactSensitiveTokens(error.localizedDescription))"
+    }
+
+    private static func redactSensitiveTokens(_ text: String) -> String {
+        let patterns = [
+            #"(?i)(api_key|x-plex-token|token|password|passwd)=[^&\s"']+"#,
+            #"(?i)(authorization|x-emby-token|x-plex-token)\s*:\s*[^\r\n]+"#
+        ]
+        var sanitized = text
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(sanitized.startIndex..., in: sanitized)
+                sanitized = regex.stringByReplacingMatches(in: sanitized, range: range, withTemplate: "[REDACTED]")
+            }
+        }
+        return sanitized
     }
 }

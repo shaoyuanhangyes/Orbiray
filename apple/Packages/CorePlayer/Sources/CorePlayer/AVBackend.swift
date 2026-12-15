@@ -11,6 +11,8 @@ public final class AVBackend: PlayerProtocol {
     public private(set) var currentTime: Double = 0
     public private(set) var duration: Double = 0
     public private(set) var playbackRate: Float = 1.0
+    public private(set) var volume: Float = 1.0
+    public private(set) var isMuted: Bool = false
     public private(set) var audioTracks: [MediaTrack] = []
     public private(set) var subtitleTracks: [MediaTrack] = []
     public private(set) var subtitleDelay: Double = 0
@@ -106,6 +108,11 @@ public final class AVBackend: PlayerProtocol {
 
     public func pause() {
         avPlayer.pause()
+        let liveSecs = avPlayer.currentTime().seconds
+        if liveSecs.isFinite && liveSecs >= 0 {
+            currentTime = duration > 0 ? min(liveSecs, duration) : liveSecs
+            onTimeUpdate?(currentTime, duration)
+        }
         if state != .idle && state != .ended {
             state = .paused
         }
@@ -115,10 +122,16 @@ public final class AVBackend: PlayerProtocol {
         let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         let tolerance: CMTime = exact ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
-        avPlayer.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+        avPlayer.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
+            guard finished else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.currentTime = clamped
+                let actual = self.avPlayer.currentTime().seconds
+                if actual.isFinite && actual >= 0 {
+                    self.currentTime = self.duration > 0 ? min(actual, self.duration) : actual
+                } else {
+                    self.currentTime = clamped
+                }
                 self.onTimeUpdate?(self.currentTime, self.duration)
             }
         }
@@ -132,6 +145,21 @@ public final class AVBackend: PlayerProtocol {
         if state == .playing {
             avPlayer.rate = clamped
         }
+    }
+
+    public func setVolume(_ volume: Float) {
+        let clamped = max(0.0, min(volume, 1.0))
+        self.volume = clamped
+        avPlayer.volume = clamped
+        if clamped > 0 && isMuted {
+            isMuted = false
+            avPlayer.isMuted = false
+        }
+    }
+
+    public func setMuted(_ muted: Bool) {
+        self.isMuted = muted
+        avPlayer.isMuted = muted
     }
 
     public func selectAudioTrack(id: Int) {

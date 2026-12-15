@@ -27,10 +27,12 @@ public enum PlaybackTimeFormatter {
     }
 }
 
-/// 统一播控 HUD 显隐控制器（支持播放中定时自动隐藏与交互唤醒）。
+/// 统一播控 HUD 显隐控制器（支持鼠标移入唤醒、移出窗口隐藏、全屏/播放中定时自动隐藏与交互锁定）。
 @MainActor
 public final class HUDVisibilityController: ObservableObject {
     @Published public private(set) var isVisible: Bool = true
+    /// 拖拽进度条或展开音轨/字幕弹窗时置 true，防止操作中途误隐藏。
+    public var isInteractionLocked: Bool = false
     private let autoHideDelay: TimeInterval
     private var hideTask: Task<Void, Never>?
 
@@ -38,33 +40,46 @@ public final class HUDVisibilityController: ObservableObject {
         self.autoHideDelay = autoHideDelay
     }
 
-    public func reveal(isPlaying: Bool) {
+    public func reveal(isPlaying: Bool, isFullScreen: Bool = false) {
         isVisible = true
-        scheduleAutoHide(isPlaying: isPlaying)
+        scheduleAutoHide(isPlaying: isPlaying, isFullScreen: isFullScreen)
     }
 
-    public func toggle(isPlaying: Bool) {
+    public func toggle(isPlaying: Bool, isFullScreen: Bool = false) {
         if isVisible {
             hide()
         } else {
-            reveal(isPlaying: isPlaying)
+            reveal(isPlaying: isPlaying, isFullScreen: isFullScreen)
         }
     }
 
     public func hide() {
         hideTask?.cancel()
         hideTask = nil
+        guard !isInteractionLocked else { return }
         isVisible = false
     }
 
-    public func scheduleAutoHide(isPlaying: Bool) {
+    /// 鼠标移出播放窗口时无论播放还是暂停，短延迟后隐藏标题栏与播放控制栏。
+    public func hideAfterMouseExit(delay: TimeInterval = 0.2) {
         hideTask?.cancel()
-        guard isPlaying else { return }
+        guard !isInteractionLocked else { return }
+        let delayNs = UInt64(max(0.05, delay) * 1_000_000_000)
+        hideTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, let self, !self.isInteractionLocked else { return }
+            self.isVisible = false
+        }
+    }
+
+    public func scheduleAutoHide(isPlaying: Bool, isFullScreen: Bool = false) {
+        hideTask?.cancel()
+        guard isPlaying || isFullScreen else { return }
         let delayNs = UInt64(max(0.5, autoHideDelay) * 1_000_000_000)
         hideTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delayNs)
-            guard !Task.isCancelled else { return }
-            self?.isVisible = false
+            guard !Task.isCancelled, let self, !self.isInteractionLocked else { return }
+            self.isVisible = false
         }
     }
 }

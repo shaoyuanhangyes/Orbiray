@@ -11,6 +11,8 @@ public final class PlayerSessionController: ObservableObject {
     @Published public private(set) var currentTime: Double = 0
     @Published public private(set) var duration: Double = 0
     @Published public private(set) var playbackRate: Float = 1.0
+    @Published public private(set) var volume: Float = 1.0
+    @Published public private(set) var isMuted: Bool = false
     @Published public private(set) var audioTracks: [MediaTrack] = []
     @Published public private(set) var subtitleTracks: [MediaTrack] = []
     @Published public private(set) var subtitleDelay: Double = 0
@@ -51,7 +53,7 @@ public final class PlayerSessionController: ObservableObject {
             return .avPlayer
         }
 
-        let nativeContainers: Set<String> = ["mp4", "mov", "m4v"]
+        let nativeContainers: Set<String> = ["mp4", "mov", "m4v", "m3u8"]
         let isNativeContainer = hints.containerExtension.map { nativeContainers.contains($0.lowercased()) } ?? false
 
         // Apple 原生容器（MP4/MOV/M4V）默认优先使用 AVPlayer 保证原生音画与系统输出；
@@ -87,6 +89,7 @@ public final class PlayerSessionController: ObservableObject {
                 play()
             }
         } catch let primaryError {
+            if primaryError is CancellationError || Task.isCancelled { throw CancellationError() }
             let canFallback = (fallback == .avPlayer) || mpvBackend.isAvailable
             guard canFallback else {
                 state = .failed(primaryError.localizedDescription)
@@ -136,6 +139,21 @@ public final class PlayerSessionController: ObservableObject {
     public func setRate(_ rate: Float) {
         activePlayer.setRate(rate)
         playbackRate = activePlayer.playbackRate
+    }
+
+    public func setVolume(_ volume: Float) {
+        activePlayer.setVolume(volume)
+        self.volume = activePlayer.volume
+        self.isMuted = activePlayer.isMuted
+    }
+
+    public func setMuted(_ muted: Bool) {
+        activePlayer.setMuted(muted)
+        self.isMuted = activePlayer.isMuted
+    }
+
+    public func toggleMute() {
+        setMuted(!isMuted)
     }
 
     public func selectAudioTrack(id: Int) {
@@ -206,6 +224,8 @@ public final class PlayerSessionController: ObservableObject {
         currentTime = activePlayer.currentTime
         duration = activePlayer.duration
         playbackRate = activePlayer.playbackRate
+        volume = activePlayer.volume
+        isMuted = activePlayer.isMuted
         audioTracks = activePlayer.audioTracks
         subtitleTracks = activePlayer.subtitleTracks
         subtitleDelay = activePlayer.subtitleDelay

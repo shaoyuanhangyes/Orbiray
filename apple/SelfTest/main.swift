@@ -251,6 +251,88 @@ private func generateSynthetic4KHEVCMKVWithASS() throws -> (mkvURL: URL, assURL:
     return (mkvURL, assURL)
 }
 
+private func runFFmpeg(_ args: [String], label: String) throws {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    proc.standardInput = FileHandle.nullDevice
+    proc.arguments = ["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error"] + args
+    let errPipe = Pipe()
+    proc.standardError = errPipe
+    try proc.run()
+    proc.waitUntilExit()
+    if proc.terminationStatus != 0 {
+        let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        throw Failure(message: "ffmpeg \(label) failed: \(errText)")
+    }
+}
+
+private func generateMultiCodecSyntheticSamples() throws -> (
+    dir: URL,
+    mp4H264: URL,
+    movHEVC: URL,
+    mkvDualAudioSRT: URL,
+    webmVP9Opus: URL
+) {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("orbiray-multicodec-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+    let mp4H264 = dir.appendingPathComponent("sample_h264_aac.mp4")
+    try runFFmpeg([
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=4",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+        "-c:v", "h264_videotoolbox", "-b:v", "1M",
+        "-c:a", "aac", "-b:a", "96k",
+        "-movflags", "+faststart",
+        mp4H264.path
+    ], label: "mp4 h264+aac")
+
+    let movHEVC = dir.appendingPathComponent("sample_hevc_aac.mov")
+    try runFFmpeg([
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=4",
+        "-f", "lavfi", "-i", "sine=frequency=520:duration=4",
+        "-c:v", "hevc_videotoolbox", "-b:v", "1M", "-tag:v", "hvc1",
+        "-c:a", "aac", "-b:a", "96k",
+        movHEVC.path
+    ], label: "mov hevc+aac")
+
+    let srtURL = dir.appendingPathComponent("sample.srt")
+    let srtText = """
+    1
+    00:00:00,000 --> 00:00:03,500
+    Orbiray Multi-Track SRT Verification
+    """
+    try srtText.write(to: srtURL, atomically: true, encoding: .utf8)
+
+    let mkvDualAudioSRT = dir.appendingPathComponent("sample_h264_dual_flac_aac_srt.mkv")
+    try runFFmpeg([
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=4",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+        "-f", "lavfi", "-i", "sine=frequency=880:duration=4",
+        "-i", srtURL.path,
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0", "-map", "3:s:0",
+        "-c:v", "h264_videotoolbox", "-b:v", "1M",
+        "-c:a:0", "flac",
+        "-c:a:1", "aac", "-b:a:1", "96k",
+        "-c:s", "srt",
+        "-metadata:s:a:0", "language=jpn", "-metadata:s:a:0", "title=Japanese FLAC",
+        "-metadata:s:a:1", "language=eng", "-metadata:s:a:1", "title=English AAC",
+        "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English SRT",
+        mkvDualAudioSRT.path
+    ], label: "mkv h264+dual-audio+srt")
+
+    let webmVP9Opus = dir.appendingPathComponent("sample_vp9_opus.webm")
+    try runFFmpeg([
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=4",
+        "-f", "lavfi", "-i", "sine=frequency=660:duration=4",
+        "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "400k",
+        "-c:a", "libopus", "-b:a", "64k",
+        webmVP9Opus.path
+    ], label: "webm vp9+opus")
+
+    return (dir, mp4H264, movHEVC, mkvDualAudioSRT, webmVP9Opus)
+}
+
 // MARK: - Test Suite Runner
 
 @main
@@ -258,9 +340,10 @@ struct OrbiraySelfTestMain {
     static func main() async {
         let suite: [(String, () async throws -> Void)] = [
             ("[REAL-DYLIB] DynamicLibMPVDriver: 4K HEVC MKV + ASS subtitles + loopback stream + resume", testRealDynamicMPV4KMKV),
+            ("[REAL-LOCAL] Multi-container/codec matrix (MP4 H.264, MOV HEVC, MKV Dual-Audio+SRT, WebM VP9+Opus): clock, seek, resume", testMultiContainerCodecMatrix),
             ("[REAL-DYLIB] DynamicLibSMB2Client: LGPL-2.1 dylib dlopen & smb2_context lifecycle", testRealDynamicLibSMB2),
             ("[REAL-LOCAL] CorePlayer: AVBackend fallback & local MP4 playback", testCorePlayerAVFallback),
-            ("[SIM-SMB+REAL-LOOPBACK] VFSKit: LocalVFS, Mock SMB -> Loopback Proxy (HEAD/206/416/403) -> AVBackend", testVFSAndLoopbackPlayback),
+            ("[SIM-SMB+REAL-LOOPBACK] VFSKit: LocalVFS, Mock SMB -> Loopback Proxy (HEAD/206/416/403/query) -> AVBackend", testVFSAndLoopbackPlayback),
             ("[CONTRACT] NetworkClient + VFSScanner: M1/M2 scan batching, library home/detail, 409 & reentrancy", testM1M2ContractAndScanner),
             ("[UNIT] PlatformHUD & SharedUI: formatting, gestures, badges", testHUDAndSharedUI)
         ]
@@ -347,6 +430,152 @@ struct OrbiraySelfTestMain {
         await proxy.unregister(token: reg.token)
     }
 
+    static func testMultiContainerCodecMatrix() async throws {
+        let samples = try generateMultiCodecSyntheticSamples()
+        defer { try? FileManager.default.removeItem(at: samples.dir) }
+
+        // 1. MP4 (H.264 + AAC) via AVBackend: clock advancement, rapid forward/back seek, pause clock capture, resume
+        let av = await MainActor.run { AVBackend() }
+        try await av.load(url: samples.mp4H264, startPosition: 0.4)
+        await MainActor.run { av.play() }
+        try await Task.sleep(nanoseconds: 600_000_000)
+        try await MainActor.run {
+            av.pause()
+            try expect(av.currentTime > 0.7, "MP4 AVBackend clock must advance before pause (got \(av.currentTime))")
+            // Rapid seek forward then backward; final position must win
+            av.seek(to: 2.8, exact: true)
+            av.seek(to: 1.5, exact: true)
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try await MainActor.run {
+            try expect(abs(av.currentTime - 1.5) < 0.25, "MP4 AVBackend rapid seek should settle near 1.5s (got \(av.currentTime))")
+            av.stop()
+        }
+        // Resume at 2.1s
+        try await av.load(url: samples.mp4H264, startPosition: 2.1)
+        try await MainActor.run {
+            try expect(abs(av.currentTime - 2.1) < 0.2, "MP4 AVBackend resume startPosition=2.1s (got \(av.currentTime))")
+            av.stop()
+        }
+
+        // 2. MOV (HEVC + AAC) via AVBackend: clock, seek, resume
+        try await av.load(url: samples.movHEVC, startPosition: 0.5)
+        await MainActor.run { av.play() }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        try await MainActor.run {
+            av.pause()
+            try expect(av.currentTime > 0.75, "MOV HEVC AVBackend clock must advance (got \(av.currentTime))")
+            av.seek(to: 2.0, exact: true)
+            av.stop()
+        }
+
+        // 3. MKV (H.264 + Dual Audio FLAC/AAC + Embedded SRT) via DynamicLibMPVDriver
+        let mpvDriver = await MainActor.run { DynamicLibMPVDriver(headlessMode: true) }
+        let mpv = await MainActor.run { MPVBackend(driver: mpvDriver) }
+        try await mpv.load(url: samples.mkvDualAudioSRT, startPosition: 0.5)
+        try await MainActor.run {
+            try expect(mpv.audioTracks.count == 2, "MKV dual-audio must expose 2 audio tracks (got \(mpv.audioTracks.count))")
+            try expect(mpv.subtitleTracks.count >= 1, "MKV embedded SRT must be exposed")
+            mpv.selectAudioTrack(id: 2)
+            mpv.play()
+        }
+        try await Task.sleep(nanoseconds: 600_000_000)
+        try await MainActor.run {
+            mpv.pause()
+            let pausedAt = mpv.currentTime
+            try expect(pausedAt > 0.8, "MKV H.264/FLAC MPV clock must advance (got \(pausedAt))")
+            mpv.seek(to: 2.2, exact: true)
+            mpv.stop()
+        }
+        // Resume MKV at 2.2s
+        try await mpv.load(url: samples.mkvDualAudioSRT, startPosition: 2.2)
+        try await MainActor.run {
+            try expect(abs(mpv.currentTime - 2.2) < 0.35, "MKV resume startPosition=2.2s (got \(mpv.currentTime))")
+            mpv.stop()
+        }
+
+        // 4. WebM (VP9 + Opus) via DynamicLibMPVDriver
+        try await mpv.load(url: samples.webmVP9Opus, startPosition: 0.4)
+        await MainActor.run { mpv.play() }
+        try await Task.sleep(nanoseconds: 600_000_000)
+        try await MainActor.run {
+            mpv.pause()
+            try expect(mpv.currentTime > 0.7, "WebM VP9+Opus MPV clock must advance (got \(mpv.currentTime))")
+            try expect(mpvDriver.lastLoadedVideoCodec?.lowercased().contains("vp9") == true, "WebM codec must be vp9 (got \(mpvDriver.lastLoadedVideoCodec ?? "nil"))")
+            mpv.seek(to: 2.0, exact: true)
+            mpv.stop()
+        }
+
+        // 5. Real DynamicLibMPVDriver genuine EOF vs truncated-MKV premature EOF regression
+        let shortMkv = samples.dir.appendingPathComponent("short-eof.mkv")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=1.2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2",
+            "-c:v", "h264_videotoolbox", "-b:v", "300k",
+            "-c:a", "aac", "-b:a", "64k",
+            shortMkv.path
+        ], label: "short-eof.mkv")
+        try await mpv.load(url: shortMkv, startPosition: 0.5)
+        await MainActor.run { mpv.play() }
+        var reachedRealEnd = false
+        for _ in 0..<20 {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            let isEnded = await MainActor.run { mpv.state == .ended }
+            if isEnded {
+                reachedRealEnd = true
+                break
+            }
+        }
+        let didReachRealEnd = reachedRealEnd
+        try await MainActor.run {
+            try expect(didReachRealEnd, "Healthy short MKV must reach .ended at natural EOF (state=\(mpv.state), t=\(mpv.currentTime)/\(mpv.duration))")
+            try expect(mpv.currentTime >= mpv.duration - 0.1, "Natural EOF should advance currentTime to duration")
+            mpv.stop()
+        }
+
+        // Truncated 12s MKV (~30% bytes): seeking/playing into truncation must NOT falsely mark .ended or inflate to 100%
+        let fullLongMkv = samples.dir.appendingPathComponent("long-full.mkv")
+        let truncatedMkv = samples.dir.appendingPathComponent("long-truncated.mkv")
+        try runFFmpeg([
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=12",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+            "-c:v", "h264_videotoolbox", "-b:v", "400k",
+            "-c:a", "aac", "-b:a", "64k",
+            fullLongMkv.path
+        ], label: "long-full.mkv")
+        let fullBytes = try Data(contentsOf: fullLongMkv)
+        let cutLength = max(32 * 1024, (fullBytes.count * 30) / 100)
+        try fullBytes.prefix(cutLength).write(to: truncatedMkv)
+
+        try await mpv.load(url: truncatedMkv, startPosition: 0)
+        await MainActor.run {
+            mpv.play()
+            mpv.seek(to: 7.5, exact: false)
+        }
+        var observedPrematureFailure = false
+        for _ in 0..<20 {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            let snap: (PlayerState, Double, Double) = await MainActor.run {
+                mpv.refreshClockFromDriver()
+                return (mpv.state, mpv.currentTime, mpv.duration)
+            }
+            if snap.0 == .ended {
+                throw Failure(message: "Truncated MKV must NEVER be marked .ended (t=\(snap.1)/\(snap.2))")
+            }
+            if case .failed = snap.0 {
+                try expect(snap.1 < snap.2 - 1.5, "Truncated MKV failure must preserve actual time without inflating to duration (t=\(snap.1)/\(snap.2))")
+                observedPrematureFailure = true
+                break
+            }
+        }
+        let didObservePrematureFailure = observedPrematureFailure
+        try await MainActor.run {
+            try expect(didObservePrematureFailure, "Truncated MKV must report .failed on premature EOF (state=\(mpv.state), t=\(mpv.currentTime)/\(mpv.duration))")
+            mpv.stop()
+        }
+        print("       (verified MP4 H.264/AAC, MOV HEVC/AAC, MKV H.264/FLAC+AAC+SRT, WebM VP9/Opus, Real EOF & Truncated MKV Premature EOF)")
+    }
+
     static func testRealDynamicLibSMB2() async throws {
         let client = DynamicLibSMB2Client()
         try expect(client.isDynamicLibraryAvailable, "Libsmb2.framework must be loaded via dlopen")
@@ -416,6 +645,13 @@ struct OrbiraySelfTestMain {
         headReq.httpMethod = "HEAD"
         let (_, headResp) = try await session.data(for: headReq)
         try expectEqual((headResp as? HTTPURLResponse)?.statusCode, 200, "HEAD status")
+
+        // Verify query string on proxy URL does not break token extraction
+        let queryURL = URL(string: "\(reg.url.absoluteString)?cachebust=1")!
+        var queryHeadReq = URLRequest(url: queryURL)
+        queryHeadReq.httpMethod = "HEAD"
+        let (_, queryHeadResp) = try await session.data(for: queryHeadReq)
+        try expectEqual((queryHeadResp as? HTTPURLResponse)?.statusCode, 200, "HEAD with query string must return 200")
 
         var rangeReq = URLRequest(url: reg.url)
         rangeReq.setValue("bytes=0-1023", forHTTPHeaderField: "Range")

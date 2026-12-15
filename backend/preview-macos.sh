@@ -28,6 +28,7 @@ ditto "$out/DerivedData/Build/Products/Debug/Orbiray.app" "$app"
 [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == "$identifier" ]]
 [[ -s "$app/Contents/Resources/Assets.car" && -s "$app/Contents/Resources/AppIcon.icns" ]]
 [[ -x "$app/Contents/MacOS/Orbiray" ]]
+plutil -replace NSLocalNetworkUsageDescription -string '连接你选择的局域网媒体源，浏览目录并播放视频。' "$app/Contents/Info.plist"
 for name in LibmpvDynamic Libsmb2; do
     xc="../apple/.build/Frameworks/$name.xcframework"
     src="$xc/macos-$(uname -m)/$name.framework"

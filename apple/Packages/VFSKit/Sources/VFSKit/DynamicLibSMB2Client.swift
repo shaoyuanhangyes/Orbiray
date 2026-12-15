@@ -159,7 +159,6 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
     private let symbols: LibSMB2DynamicSymbols?
     private var context: OpaquePointer?
     private var openHandles: [SMBRemoteFileHandleID: OpaquePointer] = [:]
-    private var cancelledHandles: Set<SMBRemoteFileHandleID> = []
     private var nextHandleID: UInt64 = 1
 
     public init(candidatePaths: [String]? = nil) {
@@ -321,7 +320,7 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
         guard let fh = openHandles[handle] else {
             throw VFSError.closed
         }
-        if cancelledHandles.remove(handle) != nil {
+        if Task.isCancelled {
             throw VFSError.cancelled
         }
         guard length > 0 else { return Data() }
@@ -335,7 +334,7 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
         if bytesRead < 0 {
             throw VFSError.connectionFailed("smb2_pread failed (\(bytesRead)): \(errorText(ctx, sym: sym))")
         }
-        if cancelledHandles.remove(handle) != nil {
+        if Task.isCancelled {
             throw VFSError.cancelled
         }
         buffer.count = Int(bytesRead)
@@ -343,11 +342,13 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
     }
 
     public func cancelInFlight(handle: SMBRemoteFileHandleID) async {
-        cancelledHandles.insert(handle)
+        // DynamicLibSMB2Client serializes synchronous smb2_pread calls on its actor;
+        // do not persist a per-handle cancellation flag that would poison the next pread.
+        // Stale in-flight reads are discarded via SMBFileHandle.cancelEpoch and Task.isCancelled.
+        _ = handle
     }
 
     public func close(handle: SMBRemoteFileHandleID) async {
-        cancelledHandles.remove(handle)
         if let sym = symbols, let ctx = context, let fh = openHandles.removeValue(forKey: handle) {
             _ = sym.close(ctx, fh)
         }
@@ -359,7 +360,6 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
             _ = sym.close(ctx, fh)
         }
         openHandles.removeAll()
-        cancelledHandles.removeAll()
         _ = sym.disconnectShare(ctx)
         sym.destroyContext(ctx)
         context = nil

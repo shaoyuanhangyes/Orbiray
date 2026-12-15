@@ -19,11 +19,26 @@ private enum MPVFormat: Int32 {
     case double = 5
 }
 
+private struct MPVEventStartFileRaw {
+    var playlistEntryId: Int64
+}
+
+private struct MPVEventEndFileRaw {
+    var reason: Int32
+    var error: Int32
+    var playlistEntryId: Int64
+    var playlistInsertId: Int64
+    var playlistInsertNumEntries: Int32
+}
+
 private enum MPVEventID: Int32 {
     case none = 0
     case shutdown = 1
+    case startFile = 6
     case endFile = 7
     case fileLoaded = 8
+    case videoReconfig = 17
+    case seek = 20
     case playbackRestart = 21
     case propertyChange = 22
 }
@@ -167,7 +182,12 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     private var mpvHandle: OpaquePointer?
     private weak var attachedMetalLayer: CAMetalLayer?
     private let headlessMode: Bool
-    private var didReceiveEndFileEvent = false
+    private var currentPlaylistEntryId: Int64 = 0
+    private var pendingEndFileEvent: MPVEndFileEvent?
+    private var isSeekPending = false
+    private var lastSeekUptime: TimeInterval = 0
+    private var lastObservedTimePos: Double?
+    private var lastObservedDuration: Double?
 
     public init(candidatePaths: [String]? = nil, headlessMode: Bool = false) {
         let resolvedPaths = candidatePaths ?? LibMPVDynamicSymbols.defaultCandidatePaths()
@@ -180,6 +200,18 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     deinit {
         if let sym = symbols, let h = mpvHandle {
             sym.terminateDestroy(h)
+        }
+    }
+
+    // SwiftUI can create the Metal view after the load task or an AVPlayer fallback.
+    public func waitForSurface() async throws {
+        guard !headlessMode, symbols != nil else { return }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while attachedMetalLayer?.bounds.isEmpty != false {
+            guard ContinuousClock.now < deadline else {
+                throw PlayerError.dynamicBackendUnavailable("播放窗口尚未准备好，请重新打开视频")
+            }
+            try await Task.sleep(for: .milliseconds(10))
         }
     }
 
@@ -230,7 +262,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         }
 
         self.mpvHandle = ctx
-        self.didReceiveEndFileEvent = false
+        resetPlaybackTrackingState()
     }
 
     public func attachMetalLayer(_ layer: CAMetalLayer) {
@@ -241,7 +273,10 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         guard let sym = symbols, let ctx = mpvHandle else {
             throw PlayerError.dynamicBackendUnavailable(unavailableReason ?? "MPV not configured")
         }
-        didReceiveEndFileEvent = false
+        resetPlaybackTrackingState()
+        if startPosition > 0 {
+            lastObservedTimePos = startPosition
+        }
 
         if let headers, !headers.isEmpty {
             let joined = headers.map { "\($0.key): \($0.value)" }.joined(separator: ",")
@@ -263,17 +298,32 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             throw PlayerError.loadFailed("mpv loadfile failed (\(rc)): \(errorDescription(rc, sym: sym))")
         }
 
-        // 轮询事件队列直至 FILE_LOADED 或 END_FILE/超时
+        // 轮询事件队列直至 FILE_LOADED 或当前条目的 END_FILE/超时
         let deadline = Date().addingTimeInterval(15.0)
         var loaded = false
         while Date() < deadline {
+            try Task.checkCancellation()
+            guard mpvHandle == ctx else { throw CancellationError() }
             if let rawEvPtr = sym.waitEvent(ctx, 0.02) {
                 let ev = rawEvPtr.load(as: MPVEventRaw.self)
-                if ev.eventId == MPVEventID.fileLoaded.rawValue {
+                if ev.eventId == MPVEventID.startFile.rawValue {
+                    if let startData = ev.data {
+                        let startRaw = startData.load(as: MPVEventStartFileRaw.self)
+                        currentPlaylistEntryId = startRaw.playlistEntryId
+                    }
+                    pendingEndFileEvent = nil
+                } else if ev.eventId == MPVEventID.fileLoaded.rawValue {
                     loaded = true
                     break
                 } else if ev.eventId == MPVEventID.endFile.rawValue {
-                    let msg = ev.error < 0 ? errorDescription(ev.error, sym: sym) : "EOF before file loaded"
+                    let parsed = parseEndFileEvent(ev, sym: sym)
+                    if currentPlaylistEntryId != 0 && parsed.playlistEntryId != 0 && parsed.playlistEntryId != currentPlaylistEntryId {
+                        continue
+                    }
+                    if parsed.reason == .redirect {
+                        continue
+                    }
+                    let msg = parsed.errorMessage ?? "EOF before file loaded"
                     throw PlayerError.loadFailed("mpv failed to load \(url.lastPathComponent): \(msg)")
                 } else if ev.eventId == MPVEventID.shutdown.rawValue {
                     throw PlayerError.loadFailed("mpv shut down during load")
@@ -288,6 +338,13 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
 
         // 读取真实媒体元数据
         let duration = getDoubleProperty(ctx, sym: sym, key: "duration") ?? 0
+        if duration > 0 {
+            lastObservedDuration = duration
+        }
+        if let initialTime = getDoubleProperty(ctx, sym: sym, key: "time-pos"), initialTime.isFinite, initialTime >= 0 {
+            lastObservedTimePos = initialTime
+        }
+        updateVideoAspect(ctx, sym: sym)
         self.lastLoadedVideoCodec = getStringProperty(ctx, sym: sym, key: "video-codec")
         self.lastLoadedWidth = Int(getDoubleProperty(ctx, sym: sym, key: "width") ?? 0)
         self.lastLoadedHeight = Int(getDoubleProperty(ctx, sym: sym, key: "height") ?? 0)
@@ -299,21 +356,62 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     public func queryCurrentTime() -> Double? {
         guard let sym = symbols, let ctx = mpvHandle else { return nil }
         drainPendingEvents(ctx, sym: sym)
-        return getDoubleProperty(ctx, sym: sym, key: "time-pos")
+        if let pos = getDoubleProperty(ctx, sym: sym, key: "time-pos"), pos.isFinite, pos >= 0 {
+            lastObservedTimePos = pos
+            return pos
+        }
+        return nil
     }
 
     public func queryDuration() -> Double? {
         guard let sym = symbols, let ctx = mpvHandle else { return nil }
-        return getDoubleProperty(ctx, sym: sym, key: "duration")
+        if let dur = getDoubleProperty(ctx, sym: sym, key: "duration"), dur.isFinite, dur > 0 {
+            lastObservedDuration = dur
+            return dur
+        }
+        return nil
     }
 
     public func queryDidReachEnd() -> Bool {
-        guard let sym = symbols, let ctx = mpvHandle else { return false }
+        queryTerminalState() == .ended
+    }
+
+    public func queryTerminalState() -> MPVPlaybackTerminalState {
+        guard let sym = symbols, let ctx = mpvHandle else { return .stopped }
         drainPendingEvents(ctx, sym: sym)
-        if didReceiveEndFileEvent {
-            return true
+
+        let mpvSeeking = getFlagProperty(ctx, sym: sym, key: "seeking")
+        if isSeekPending && !mpvSeeking && (ProcessInfo.processInfo.systemUptime - lastSeekUptime) >= 0.5 {
+            isSeekPending = false
         }
-        return getStringProperty(ctx, sym: sym, key: "eof-reached") == "yes"
+
+        let pausedForCache = getFlagProperty(ctx, sym: sym, key: "paused-for-cache")
+        let coreIdle = getFlagProperty(ctx, sym: sym, key: "core-idle")
+        let eofReached = getFlagProperty(ctx, sym: sym, key: "eof-reached")
+        let idleActive = getFlagProperty(ctx, sym: sym, key: "idle-active")
+
+        let liveTime = getDoubleProperty(ctx, sym: sym, key: "time-pos")
+        if let liveTime, liveTime.isFinite, liveTime >= 0 {
+            lastObservedTimePos = liveTime
+        }
+        let liveDuration = getDoubleProperty(ctx, sym: sym, key: "duration")
+        if let liveDuration, liveDuration.isFinite, liveDuration > 0 {
+            lastObservedDuration = liveDuration
+        }
+
+        let snapshot = MPVPlaybackSignalSnapshot(
+            currentPlaylistEntryId: currentPlaylistEntryId,
+            endFileEvent: pendingEndFileEvent,
+            isSeekPending: isSeekPending,
+            isMPVSeeking: mpvSeeking,
+            isPausedForCache: pausedForCache,
+            isCoreIdle: coreIdle,
+            isEOFReachedProperty: eofReached,
+            isIdleActive: idleActive,
+            timePos: liveTime ?? lastObservedTimePos,
+            duration: liveDuration ?? lastObservedDuration
+        )
+        return MPVTerminalStateEvaluator.evaluate(snapshot)
     }
 
     public func queryStringProperty(_ name: String) -> String? {
@@ -321,16 +419,86 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         return getStringProperty(ctx, sym: sym, key: name)
     }
 
+    private func updateVideoAspect(_ ctx: OpaquePointer, sym: LibMPVDynamicSymbols) {
+        #if os(macOS)
+        guard let view = attachedMetalLayer?.superlayer?.delegate as? MetalHostNSView,
+              let width = getDoubleProperty(ctx, sym: sym, key: "dwidth"),
+              let height = getDoubleProperty(ctx, sym: sym, key: "dheight"), height > 0 else { return }
+        view.setVideoAspect(width / height)
+        #endif
+    }
+
     private func drainPendingEvents(_ ctx: OpaquePointer, sym: LibMPVDynamicSymbols) {
-        for _ in 0..<32 {
+        for _ in 0..<128 {
             guard let rawEvPtr = sym.waitEvent(ctx, 0) else { break }
             let ev = rawEvPtr.load(as: MPVEventRaw.self)
-            if ev.eventId == MPVEventID.none.rawValue {
+            switch ev.eventId {
+            case MPVEventID.none.rawValue:
+                return
+            case MPVEventID.startFile.rawValue:
+                if let startData = ev.data {
+                    currentPlaylistEntryId = startData.load(as: MPVEventStartFileRaw.self).playlistEntryId
+                }
+                pendingEndFileEvent = nil
+            case MPVEventID.videoReconfig.rawValue, MPVEventID.playbackRestart.rawValue:
+                updateVideoAspect(ctx, sym: sym)
+                if ev.eventId == MPVEventID.playbackRestart.rawValue { isSeekPending = false }
+            case MPVEventID.seek.rawValue:
+                isSeekPending = true
+                lastSeekUptime = ProcessInfo.processInfo.systemUptime
+            case MPVEventID.endFile.rawValue:
+                let parsed = parseEndFileEvent(ev, sym: sym)
+                if currentPlaylistEntryId != 0 && parsed.playlistEntryId != 0 && parsed.playlistEntryId != currentPlaylistEntryId {
+                    continue
+                }
+                if parsed.reason != .redirect {
+                    pendingEndFileEvent = parsed
+                }
+            case MPVEventID.shutdown.rawValue:
+                pendingEndFileEvent = MPVEndFileEvent(reason: .quit, errorMessage: "mpv shut down")
+            default:
                 break
-            } else if ev.eventId == MPVEventID.endFile.rawValue {
-                didReceiveEndFileEvent = true
             }
         }
+    }
+
+    private func parseEndFileEvent(_ ev: MPVEventRaw, sym: LibMPVDynamicSymbols) -> MPVEndFileEvent {
+        guard let dataPtr = ev.data else {
+            let msg = ev.error < 0 ? errorDescription(ev.error, sym: sym) : nil
+            return MPVEndFileEvent(reason: ev.error < 0 ? .error : .eof, errorCode: ev.error, errorMessage: msg)
+        }
+        let raw = dataPtr.load(as: MPVEventEndFileRaw.self)
+        let reason = MPVEndFileReason(rawValue: raw.reason)
+        let errMsg: String?
+        if raw.error < 0 {
+            errMsg = errorDescription(raw.error, sym: sym)
+        } else if let reason {
+            switch reason {
+            case .eof: errMsg = nil
+            case .stop: errMsg = "mpv stopped"
+            case .quit: errMsg = "mpv quit"
+            case .error: errMsg = "mpv playback error"
+            case .redirect: errMsg = nil
+            }
+        } else {
+            errMsg = "mpv end-file reason \(raw.reason)"
+        }
+        return MPVEndFileEvent(
+            reason: reason,
+            rawReason: raw.reason,
+            errorCode: raw.error,
+            playlistEntryId: raw.playlistEntryId,
+            errorMessage: errMsg
+        )
+    }
+
+    private func resetPlaybackTrackingState() {
+        currentPlaylistEntryId = 0
+        pendingEndFileEvent = nil
+        isSeekPending = false
+        lastSeekUptime = 0
+        lastObservedTimePos = nil
+        lastObservedDuration = nil
     }
 
     public func setPaused(_ paused: Bool) {
@@ -340,7 +508,10 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
 
     public func seek(to seconds: Double, exact: Bool) {
         guard let sym = symbols, let ctx = mpvHandle else { return }
-        didReceiveEndFileEvent = false
+        pendingEndFileEvent = nil
+        isSeekPending = true
+        lastSeekUptime = ProcessInfo.processInfo.systemUptime
+        lastObservedTimePos = max(0, seconds)
         let mode = exact ? "absolute+exact" : "absolute+keyframes"
         _ = runCommand(ctx, sym: sym, args: ["seek", String(format: "%.3f", seconds), mode])
     }
@@ -348,6 +519,17 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     public func setRate(_ rate: Float) {
         guard let sym = symbols, let ctx = mpvHandle else { return }
         _ = setProperty(ctx, sym: sym, key: "speed", value: String(format: "%.3f", rate))
+    }
+
+    public func setVolume(_ volume: Float) {
+        guard let sym = symbols, let ctx = mpvHandle else { return }
+        let mpvVol = max(0.0, min(Double(volume) * 100.0, 100.0))
+        _ = setProperty(ctx, sym: sym, key: "volume", value: String(format: "%.1f", mpvVol))
+    }
+
+    public func setMuted(_ muted: Bool) {
+        guard let sym = symbols, let ctx = mpvHandle else { return }
+        _ = setProperty(ctx, sym: sym, key: "mute", value: muted ? "yes" : "no")
     }
 
     public func setAudioTrack(id: Int) {
@@ -381,7 +563,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         _ = runCommand(ctx, sym: sym, args: ["stop"])
         sym.terminateDestroy(ctx)
         mpvHandle = nil
-        didReceiveEndFileEvent = false
+        resetPlaybackTrackingState()
     }
 
     // MARK: - Helpers
@@ -418,6 +600,16 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             }
         }
         return rc >= 0 ? val : nil
+    }
+
+    private func getFlagProperty(_ ctx: OpaquePointer, sym: LibMPVDynamicSymbols, key: String) -> Bool {
+        var val: Int32 = 0
+        let rc = key.withCString { k in
+            withUnsafeMutableBytes(of: &val) { buf in
+                sym.getProperty(ctx, k, MPVFormat.flag.rawValue, buf.baseAddress)
+            }
+        }
+        return rc >= 0 && val != 0
     }
 
     private func runCommand(_ ctx: OpaquePointer, sym: LibMPVDynamicSymbols, args: [String]) -> Int32 {

@@ -8,11 +8,55 @@ import AppKit
 public final class MetalHostNSView: NSView {
     public let metalLayer = CAMetalLayer()
 
+    private var videoAspect: CGFloat = 0
+
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer = metalLayer
-        metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.addSublayer(metalLayer)
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+    }
+
+    func setVideoAspect(_ aspect: CGFloat) {
+        guard aspect.isFinite, aspect > 0, aspect != videoAspect else { return }
+        videoAspect = aspect
+        needsLayout = true
+    }
+
+    public override func layout() {
+        super.layout()
+        guard !bounds.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        // MPVKit's MoltenVK context reads drawableSize only on VO reconfiguration.
+        // Keep its canvas stable and scale the entire composition, including subtitles.
+        if metalLayer.bounds.isEmpty {
+            guard let screen = window?.screen ?? NSScreen.main else { return }
+            let size = screen.frame.size
+            let scale = min(screen.backingScaleFactor, 3840 / max(size.width, size.height))
+            metalLayer.bounds = CGRect(origin: .zero, size: size)
+            metalLayer.contentsScale = scale
+            metalLayer.drawableSize = CGSize(width: (size.width * scale).rounded(),
+                                             height: (size.height * scale).rounded())
+        }
+        let canvas = metalLayer.bounds.size
+        let ratio = videoAspect > 0 ? videoAspect : canvas.width / canvas.height
+        let fitted = Self.presentationScale(canvas: canvas, viewport: bounds.size, aspect: ratio)
+        metalLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        metalLayer.setAffineTransform(CGAffineTransform(scaleX: fitted, y: fitted))
+    }
+
+    static func presentationScale(canvas: CGSize, viewport: CGSize, aspect: CGFloat) -> CGFloat {
+        // Scale against the visible video rectangle, excluding MPV's letterbox bars.
+        min(viewport.width / aspect, viewport.height) / min(canvas.width / aspect, canvas.height)
     }
 
     @available(*, unavailable)
@@ -35,7 +79,7 @@ public struct MPVMetalSurfaceView: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: MetalHostNSView, context: Context) {
-        nsView.metalLayer.contentsScale = nsView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        nsView.needsLayout = true
     }
 }
 

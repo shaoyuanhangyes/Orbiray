@@ -22,12 +22,26 @@ final class PlatformHUDTests: XCTestCase {
     }
 
     @MainActor
-    func testHUDVisibilityController() {
-        let controller = HUDVisibilityController(autoHideDelay: 5)
+    func testHUDVisibilityController() async throws {
+        let controller = HUDVisibilityController(autoHideDelay: 0.5)
         XCTAssertTrue(controller.isVisible)
         controller.toggle(isPlaying: false)
         XCTAssertFalse(controller.isVisible)
         controller.reveal(isPlaying: false)
         XCTAssertTrue(controller.isVisible)
+
+        // Mouse exit hides HUD even while paused
+        controller.hideAfterMouseExit(delay: 0.05)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(controller.isVisible)
+
+        // Interaction lock (scrubbing / track popover) prevents hiding
+        controller.reveal(isPlaying: true, isFullScreen: true)
+        controller.isInteractionLocked = true
+        controller.hide()
+        XCTAssertTrue(controller.isVisible)
+        controller.isInteractionLocked = false
+        controller.hide()
+        XCTAssertFalse(controller.isVisible)
     }
 }

@@ -3,6 +3,9 @@ import XCTest
 @testable import VFSKit
 
 private actor MockLibSMB2Client: LibSMB2ClientProtocol {
+    var attempts = 0
+    var firstError: String?
+    func failFirst(_ message: String) { firstError = message }
     var connectedEndpoint: SMBEndpoint?
     var files: [String: Data]
     var cancelCount: Int = 0
@@ -15,6 +18,8 @@ private actor MockLibSMB2Client: LibSMB2ClientProtocol {
     }
 
     func connect(endpoint: SMBEndpoint, credentials: SMBCredentials?) async throws {
+        attempts += 1
+        if attempts == 1, let firstError { throw VFSError.connectionFailed(firstError) }
         connectedEndpoint = endpoint
     }
 
@@ -76,6 +81,25 @@ private actor MockLibSMB2Client: LibSMB2ClientProtocol {
 }
 
 final class VFSKitTests: XCTestCase {
+    func testFirstSMBListingRetriesOnlyTransientRouteErrors() async throws {
+        for reason in ["No route to host(65)", "NT_STATUS_LOGON_FAILURE", "NT_STATUS_BAD_NETWORK_NAME"] {
+            let client = MockLibSMB2Client(files: ["demo.mkv": Data([0])])
+            await client.failFirst(reason)
+            let vfs = SMBVFS(endpoint: SMBEndpoint(host: "test", share: "media"), client: client)
+            let transient = reason.contains("(65)")
+            do {
+                let entries = try await vfs.listDirectory()
+                XCTAssertTrue(transient)
+                XCTAssertEqual(entries.count, 1)
+            } catch VFSError.connectionFailed(let message) {
+                XCTAssertFalse(transient)
+                XCTAssertEqual(message, reason)
+            }
+            let attempts = await client.attempts
+            XCTAssertEqual(attempts, transient ? 2 : 1)
+        }
+    }
+
     func testLocalVFSListReadAndTraversalProtection() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("orbiray-vfs-\(UUID().uuidString)", isDirectory: true)
@@ -238,6 +262,450 @@ final class VFSKitTests: XCTestCase {
             // expected
         } else {
             XCTFail("Expected missingOnDisk, got \(afterDelete)")
+        }
+    }
+
+    func testSMBFileHandleCancelEpochAndTaskCancellationWithoutPoisoningNextRead() async throws {
+        actor DelayedReadSMB2Client: LibSMB2ClientProtocol {
+            let payload: Data
+            private var nextId: UInt64 = 1
+            private var handles: Set<SMBRemoteFileHandleID> = []
+            private var suspendedReadContinuation: CheckedContinuation<Void, Never>?
+            private var readStartedContinuation: CheckedContinuation<Void, Never>?
+            private var delayNextRead = false
+
+            init(payload: Data) {
+                self.payload = payload
+            }
+
+            func armDelayForNextRead() {
+                delayNextRead = true
+            }
+
+            func waitUntilReadStarted() async {
+                if suspendedReadContinuation != nil { return }
+                await withCheckedContinuation { cont in
+                    readStartedContinuation = cont
+                }
+            }
+
+            func releaseDelayedRead() {
+                suspendedReadContinuation?.resume()
+                suspendedReadContinuation = nil
+            }
+
+            func connect(endpoint: SMBEndpoint, credentials: SMBCredentials?) async throws {}
+            func listDirectory(smbPath: String) async throws -> [VFSEntry] { [] }
+            func stat(smbPath: String) async throws -> VFSEntry {
+                VFSEntry(name: "demo.mkv", relativePath: smbPath, isDirectory: false, size: UInt64(payload.count), contentType: "video/x-matroska")
+            }
+
+            func openReadOnly(smbPath: String) async throws -> (handle: SMBRemoteFileHandleID, size: UInt64) {
+                let id = SMBRemoteFileHandleID(nextId)
+                nextId += 1
+                handles.insert(id)
+                return (id, UInt64(payload.count))
+            }
+
+            func pread(handle: SMBRemoteFileHandleID, offset: UInt64, length: Int) async throws -> Data {
+                guard handles.contains(handle) else { throw VFSError.closed }
+                if Task.isCancelled { throw VFSError.cancelled }
+                if delayNextRead {
+                    delayNextRead = false
+                    await withCheckedContinuation { cont in
+                        suspendedReadContinuation = cont
+                        readStartedContinuation?.resume()
+                        readStartedContinuation = nil
+                    }
+                }
+                let start = Int(offset)
+                guard start < payload.count else { return Data() }
+                let end = min(start + length, payload.count)
+                return payload.subdata(in: start..<end)
+            }
+
+            func cancelInFlight(handle: SMBRemoteFileHandleID) async {}
+            func close(handle: SMBRemoteFileHandleID) async { handles.remove(handle) }
+            func disconnect() async {}
+        }
+
+        let payload = Data("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".utf8)
+        let client = DelayedReadSMB2Client(payload: payload)
+        let smbVFS = SMBVFS(
+            endpoint: SMBEndpoint(host: "127.0.0.1", port: 445, share: "media"),
+            client: client
+        )
+        let handle = try await smbVFS.openFile(at: "demo.mkv")
+
+        // 1. Cancel BEFORE read (exact LocalHTTPStreamProxy.beginNewRequest sequence) must NOT cancel the next read
+        await handle.cancel()
+        let firstChunk = try await handle.read(at: 0, length: 6)
+        XCTAssertEqual(String(data: firstChunk, encoding: .utf8), "ABCDEF")
+
+        // 2. Cancel DURING an in-flight read discards the stale read via cancelEpoch without poisoning the next read
+        await client.armDelayForNextRead()
+        let staleReadTask = Task {
+            try await handle.read(at: 6, length: 4)
+        }
+        await client.waitUntilReadStarted()
+        await handle.cancel()
+        await client.releaseDelayedRead()
+
+        do {
+            _ = try await staleReadTask.value
+            XCTFail("Expected stale in-flight read to throw VFSError.cancelled")
+        } catch let err as VFSError {
+            XCTAssertEqual(err, .cancelled)
+        }
+
+        let postCancelChunk = try await handle.read(at: 10, length: 6)
+        XCTAssertEqual(String(data: postCancelChunk, encoding: .utf8), "KLMNOP")
+
+        // 3. Cancelled Task fails immediately, and subsequent fresh Task still succeeds
+        let preCancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await handle.read(at: 0, length: 4)
+        }
+        do {
+            _ = try await preCancelledTask.value
+            XCTFail("Expected cancelled Task read to throw VFSError.cancelled")
+        } catch let err as VFSError {
+            XCTAssertEqual(err, .cancelled)
+        }
+
+        let freshChunk = try await handle.read(at: 26, length: 10)
+        XCTAssertEqual(String(data: freshChunk, encoding: .utf8), "0123456789")
+        await handle.close()
+    }
+
+    func testSMBVFSNonEmptyRootPathStripsPrefixForListStatAndRecursiveScan() async throws {
+        actor ShareTreeMockSMB2Client: LibSMB2ClientProtocol {
+            let files: [String: Data]
+            private var nextId: UInt64 = 1
+            private var openFiles: [SMBRemoteFileHandleID: Data] = [:]
+
+            init(files: [String: Data]) {
+                self.files = files
+            }
+
+            func connect(endpoint: SMBEndpoint, credentials: SMBCredentials?) async throws {}
+
+            func listDirectory(smbPath: String) async throws -> [VFSEntry] {
+                let normalized = smbPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let prefix = normalized.isEmpty ? "" : normalized + "/"
+                var seenDirs: Set<String> = []
+                var entries: [VFSEntry] = []
+
+                for (fullPath, data) in files {
+                    guard prefix.isEmpty || fullPath.hasPrefix(prefix) else { continue }
+                    let remainder = String(fullPath.dropFirst(prefix.count))
+                    guard !remainder.isEmpty else { continue }
+                    let parts = remainder.split(separator: "/", maxSplits: 1).map(String.init)
+                    if parts.count == 2 {
+                        let dirName = parts[0]
+                        if seenDirs.insert(dirName).inserted {
+                            let shareRel = normalized.isEmpty ? dirName : "\(normalized)/\(dirName)"
+                            entries.append(
+                                VFSEntry(
+                                    name: dirName,
+                                    relativePath: shareRel,
+                                    isDirectory: true,
+                                    size: 0,
+                                    contentType: "inode/directory"
+                                )
+                            )
+                        }
+                    } else {
+                        let fileName = parts[0]
+                        let shareRel = normalized.isEmpty ? fileName : "\(normalized)/\(fileName)"
+                        entries.append(
+                            VFSEntry(
+                                name: fileName,
+                                relativePath: shareRel,
+                                isDirectory: false,
+                                size: UInt64(data.count),
+                                contentType: VFSMimeType.forFilename(fileName)
+                            )
+                        )
+                    }
+                }
+                return entries.sorted { $0.name < $1.name }
+            }
+
+            func stat(smbPath: String) async throws -> VFSEntry {
+                let normalized = smbPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard let data = files[normalized] else {
+                    throw VFSError.notFound(normalized)
+                }
+                let name = URL(fileURLWithPath: normalized).lastPathComponent
+                return VFSEntry(
+                    name: name,
+                    relativePath: normalized,
+                    isDirectory: false,
+                    size: UInt64(data.count),
+                    contentType: VFSMimeType.forFilename(name)
+                )
+            }
+
+            func openReadOnly(smbPath: String) async throws -> (handle: SMBRemoteFileHandleID, size: UInt64) {
+                let normalized = smbPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard let data = files[normalized] else { throw VFSError.notFound(normalized) }
+                let id = SMBRemoteFileHandleID(nextId)
+                nextId += 1
+                openFiles[id] = data
+                return (id, UInt64(data.count))
+            }
+
+            func pread(handle: SMBRemoteFileHandleID, offset: UInt64, length: Int) async throws -> Data {
+                guard let data = openFiles[handle] else { throw VFSError.closed }
+                let start = Int(offset)
+                guard start < data.count else { return Data() }
+                return data.subdata(in: start..<min(start + length, data.count))
+            }
+
+            func cancelInFlight(handle: SMBRemoteFileHandleID) async {}
+            func close(handle: SMBRemoteFileHandleID) async { openFiles.removeValue(forKey: handle) }
+            func disconnect() async {}
+        }
+
+        let videoBytes = Data("synthetic-smb-mkv-bytes".utf8)
+        let nfoBytes = Data("<episodedetails><title>Pilot</title></episodedetails>".utf8)
+        let client = ShareTreeMockSMB2Client(files: [
+            "Movies/Series/Season1/Show.S01E01.mkv": videoBytes,
+            "Movies/Series/Season1/Show.S01E01.nfo": nfoBytes,
+            "Movies/Series/Season1/poster.jpg": Data("jpg".utf8)
+        ])
+        let smbVFS = SMBVFS(
+            endpoint: SMBEndpoint(host: "127.0.0.1", port: 445, share: "media", rootPath: "/Movies/Series/"),
+            client: client
+        )
+
+        let rootEntries = try await smbVFS.listDirectory(at: "")
+        XCTAssertEqual(rootEntries.map(\.relativePath), ["Season1"])
+        XCTAssertEqual(rootEntries.first?.isDirectory, true)
+
+        let seasonEntries = try await smbVFS.listDirectory(at: rootEntries[0].relativePath)
+        XCTAssertEqual(
+            seasonEntries.map(\.relativePath),
+            ["Season1/Show.S01E01.mkv", "Season1/Show.S01E01.nfo", "Season1/poster.jpg"]
+        )
+
+        let st = try await smbVFS.stat(at: "Season1/Show.S01E01.mkv")
+        XCTAssertEqual(st.relativePath, "Season1/Show.S01E01.mkv")
+
+        let fh = try await smbVFS.openFile(at: st.relativePath)
+        let readBack = try await fh.read(at: 0, length: videoBytes.count)
+        XCTAssertEqual(readBack, videoBytes)
+        await fh.close()
+
+        let scanned = try await VFSScanner().scan(fileSystem: smbVFS)
+        XCTAssertEqual(scanned.count, 1)
+        XCTAssertEqual(scanned[0].relativePath, "Season1/Show.S01E01.mkv")
+        XCTAssertEqual(scanned[0].posterPath, "Season1/poster.jpg")
+        XCTAssertEqual(scanned[0].nfoXML?.contains("<title>Pilot</title>"), true)
+    }
+
+    func testNetworkSourceStoreAndCredentialIsolationCRUD() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-netsrc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configFile = dir.appendingPathComponent("network-sources.json")
+        let secretFile = dir.appendingPathComponent("network-source-secrets.json")
+        let store = LocalNetworkSourceStore(storageURL: configFile)
+        let creds = FileNetworkSourceCredentialStore(fileURL: secretFile)
+
+        var smb = NetworkMediaSourceConfig(
+            id: "src-smb-1",
+            name: "LivingRoom NAS",
+            protocolKind: .smb,
+            host: "192.168.1.50",
+            port: 445,
+            shareName: "media",
+            rootPath: "Movies",
+            username: "viewer"
+        )
+        try await store.upsert(smb)
+        try creds.saveSecret(NetworkSourceSecret(password: "top-secret-pw"), for: smb.id)
+
+        // Verify metadata JSON never contains secret password
+        let rawConfigText = try String(contentsOf: configFile, encoding: .utf8)
+        XCTAssertFalse(rawConfigText.contains("top-secret-pw"))
+        XCTAssertEqual(try creds.loadSecret(for: smb.id)?.password, "top-secret-pw")
+
+        // Edit & reload
+        smb.name = "LivingRoom NAS 4K"
+        try await store.upsert(smb)
+        let reloaded = LocalNetworkSourceStore(storageURL: configFile)
+        let all = await reloaded.all()
+        XCTAssertEqual(all.count, 1)
+        XCTAssertEqual(all[0].name, "LivingRoom NAS 4K")
+        XCTAssertEqual(try all[0].resolvedSMBEndpoint().share, "media")
+        XCTAssertEqual(try all[0].resolvedSMBEndpoint().rootPath, "Movies")
+
+        // Delete removes both config and secret
+        try creds.deleteSecret(for: smb.id)
+        try await reloaded.delete(id: smb.id)
+        let remaining = await reloaded.all()
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertNil(try creds.loadSecret(for: smb.id))
+    }
+
+    func testWebDAVHTTPJellyfinEmbyAndPlexAdapters() async throws {
+        final class StubNetworkURLProtocol: URLProtocol {
+            nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let h = Self.handler else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    let (resp, data) = try h(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubNetworkURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { StubNetworkURLProtocol.handler = nil }
+
+        // 1. WebDAV PROPFIND + Basic Auth + Range read + direct playback
+        StubNetworkURLProtocol.handler = { req in
+            let url = req.url!
+            let auth = req.value(forHTTPHeaderField: "Authorization") ?? ""
+            XCTAssertTrue(auth.hasPrefix("Basic "))
+            if req.httpMethod == "PROPFIND" {
+                let xml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <D:multistatus xmlns:D="DAV:">
+                  <D:response>
+                    <D:href>/dav/movies/</D:href>
+                    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+                  </D:response>
+                  <D:response>
+                    <D:href>/dav/movies/SciFi/</D:href>
+                    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+                  </D:response>
+                  <D:response>
+                    <D:href>/dav/movies/Demo%204K.mkv</D:href>
+                    <D:propstat><D:prop><D:getcontentlength>1024</D:getcontentlength><D:resourcetype/></D:prop></D:propstat>
+                  </D:response>
+                </D:multistatus>
+                """
+                let resp = HTTPURLResponse(url: url, statusCode: 207, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(xml.utf8))
+            }
+            if req.httpMethod == "HEAD" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length": "10", "Content-Type": "video/x-matroska"])!
+                return (resp, Data())
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: ["Content-Range": "bytes 0-3/10"])!
+            return (resp, Data("MKV!".utf8))
+        }
+
+        let webdav = WebDAVVFS(
+            baseURL: URL(string: "https://dav.example.local")!,
+            rootPath: "/dav/movies",
+            username: "alice",
+            password: "pw",
+            session: session
+        )
+        let davEntries = try await webdav.listDirectory(at: "")
+        XCTAssertEqual(davEntries.map(\.name), ["SciFi", "Demo 4K.mkv"])
+        XCTAssertTrue(davEntries[0].isDirectory)
+        XCTAssertTrue(davEntries[1].isPlayableVideo)
+        let davHandle = try await webdav.openFile(at: "Demo 4K.mkv")
+        let davChunk = try await davHandle.read(at: 0, length: 4)
+        XCTAssertEqual(String(data: davChunk, encoding: .utf8), "MKV!")
+        await davHandle.close()
+
+        // 2. HTTP directory listing + HLS (.m3u8) direct stream
+        StubNetworkURLProtocol.handler = { req in
+            let url = req.url!
+            let html = #"<a href="../">../</a><a href="Season1/">Season1/</a><a href="live.m3u8">live.m3u8</a>"#
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html"])!
+            return (resp, Data(html.utf8))
+        }
+        let httpVFS = HTTPMediaVFS(baseURL: URL(string: "http://media.example.local:8080")!, rootPath: "/streams", session: session)
+        let httpEntries = try await httpVFS.listDirectory(at: "")
+        XCTAssertEqual(httpEntries.map(\.name), ["Season1", "live.m3u8"])
+        XCTAssertTrue(httpEntries[1].isPlayableVideo)
+        if case .directURL(let hlsURL, _, _, let ext, _) = try await httpVFS.directPlaybackTarget(for: httpEntries[1]) {
+            XCTAssertEqual(hlsURL.absoluteString, "http://media.example.local:8080/streams/live.m3u8")
+            XCTAssertEqual(ext, "m3u8")
+        } else {
+            XCTFail("Expected directURL for HLS")
+        }
+
+        // 3. Jellyfin: requires Authorization: MediaBrowser ... on login & keeps token out of playback URL
+        StubNetworkURLProtocol.handler = { req in
+            let url = req.url!
+            let authHeader = req.value(forHTTPHeaderField: "Authorization") ?? ""
+            XCTAssertTrue(authHeader.hasPrefix("MediaBrowser "), "Jellyfin must send Authorization: MediaBrowser ...")
+            if url.path.hasSuffix("/Users/AuthenticateByName") {
+                let json = #"{"AccessToken":"jf-secret-tok","User":{"Id":"u-1"}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if url.path.hasSuffix("/Users/u-1/Views") {
+                let json = #"{"Items":[{"Id":"lib-1","Name":"Movies","IsFolder":true,"Type":"CollectionFolder"}]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            let json = #"{"Items":[{"Id":"vid-9","Name":"Inception","IsFolder":false,"Container":"mkv","MediaSources":[{"Container":"mkv","Size":4096}]}]}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        let jellyfin = EmbyJellyfinVFS(
+            kind: .jellyfin,
+            baseURL: URL(string: "http://jf.example.local:8096")!,
+            username: "demo",
+            password: "pw",
+            session: session
+        )
+        let jfViews = try await jellyfin.listDirectory(at: "")
+        XCTAssertEqual(jfViews.first?.relativePath, "folder:lib-1")
+        let jfItems = try await jellyfin.listDirectory(at: "folder:lib-1")
+        XCTAssertEqual(jfItems.first?.name, "Inception")
+        XCTAssertTrue(jfItems.first?.isPlayableVideo == true)
+        if case .directURL(let streamURL, let headers, _, let ext, _) = try await jellyfin.directPlaybackTarget(for: jfItems[0]) {
+            XCTAssertFalse(streamURL.absoluteString.contains("jf-secret-tok"), "Token must never appear in stream URL")
+            XCTAssertEqual(headers["X-Emby-Token"], "jf-secret-tok")
+            XCTAssertTrue(headers["Authorization"]?.contains("MediaBrowser") == true)
+            XCTAssertEqual(ext, "mkv")
+        } else {
+            XCTFail("Expected directURL for Jellyfin item")
+        }
+
+        // 4. Plex: X-Plex-Token in headers only, token-free playback URL
+        StubNetworkURLProtocol.handler = { req in
+            let url = req.url!
+            XCTAssertEqual(req.value(forHTTPHeaderField: "X-Plex-Token"), "plex-secret-tok")
+            if url.path.hasSuffix("/library/sections") {
+                let json = #"{"MediaContainer":{"Directory":[{"key":"1","title":"Films"}]}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            let json = #"{"MediaContainer":{"Metadata":[{"ratingKey":"101","title":"Interstellar","type":"movie","Media":[{"container":"mkv","Part":[{"key":"/library/parts/55/file.mkv","size":8192,"container":"mkv"}]}]}]}}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        let plex = PlexVFS(baseURL: URL(string: "http://plex.example.local:32400")!, token: "plex-secret-tok", session: session)
+        let sections = try await plex.listDirectory(at: "")
+        XCTAssertEqual(sections.first?.relativePath, "section:1")
+        let movies = try await plex.listDirectory(at: "section:1")
+        XCTAssertEqual(movies.first?.name, "Interstellar")
+        if case .directURL(let streamURL, let headers, _, let ext, _) = try await plex.directPlaybackTarget(for: movies[0]) {
+            XCTAssertFalse(streamURL.absoluteString.contains("plex-secret-tok"), "Plex token must never appear in stream URL")
+            XCTAssertEqual(headers["X-Plex-Token"], "plex-secret-tok")
+            XCTAssertEqual(ext, "mkv")
+        } else {
+            XCTFail("Expected directURL for Plex item")
         }
     }
 }

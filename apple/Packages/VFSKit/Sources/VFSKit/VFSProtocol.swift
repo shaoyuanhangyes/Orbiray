@@ -4,8 +4,10 @@ public enum VFSProtocolKind: String, Sendable, Codable, Equatable {
     case local
     case smb
     case webdav
+    case http
     case emby
     case jellyfin
+    case plex
 }
 
 public struct VFSEntry: Identifiable, Hashable, Sendable, Codable {
@@ -36,7 +38,11 @@ public struct VFSEntry: Identifiable, Hashable, Sendable, Codable {
     public var isPlayableVideo: Bool {
         guard !isDirectory else { return false }
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
-        return VFSMimeType.videoExtensions.contains(ext)
+        if VFSMimeType.videoExtensions.contains(ext) {
+            return true
+        }
+        let lowerMime = contentType.lowercased()
+        return lowerMime.hasPrefix("video/") || lowerMime.contains("mpegurl")
     }
 }
 
@@ -83,7 +89,7 @@ public protocol VFSFileSystem: Sendable {
 
 public enum VFSMimeType {
     public static let videoExtensions: Set<String> = [
-        "mp4", "m4v", "mov", "mkv", "avi", "webm", "ts", "m2ts", "flv", "wmv", "rmvb", "mpg", "mpeg"
+        "mp4", "m4v", "mov", "mkv", "avi", "webm", "ts", "m2ts", "flv", "wmv", "rmvb", "mpg", "mpeg", "m3u8"
     ]
 
     public static func forFilename(_ name: String) -> String {
@@ -94,6 +100,7 @@ public enum VFSMimeType {
         case "webm": return "video/webm"
         case "ts", "m2ts": return "video/mp2t"
         case "avi": return "video/x-msvideo"
+        case "m3u8": return "application/vnd.apple.mpegurl"
         case "srt": return "application/x-subrip"
         case "ass", "ssa": return "text/x-ssa"
         case "vtt": return "text/vtt"

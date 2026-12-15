@@ -81,17 +81,12 @@ private actor RegisteredStreamResource {
     let chunkSize: Int
     let maxCacheBytes: Int
 
-    private struct CacheEntry {
-        let offset: UInt64
-        let data: Data
-    }
-
     private var cache: [UInt64: Data] = [:]
     private var cacheOrder: [UInt64] = []
     private var cachedBytes: Int = 0
 
     private var activeTask: Task<Void, Never>?
-    private var prefetchTask: Task<Void, Never>?
+    private var pending: (offset: UInt64, task: Task<Data, Error>)?
     private var generation: UInt64 = 0
 
     init(handle: any VFSFileHandle, filename: String, chunkSize: Int, maxCacheBytes: Int) {
@@ -102,15 +97,19 @@ private actor RegisteredStreamResource {
     }
 
     /// 新请求到来时取消前一次未完成的流式传输和预读，避免连续拖动堆积请求。
-    func beginNewRequest(_ operation: @escaping @Sendable (UInt64) async -> Void) {
+    func beginNewRequest(
+        onCancelled: @escaping @Sendable () -> Void = {},
+        _ operation: @escaping @Sendable (UInt64) async -> Void
+    ) {
         generation &+= 1
         let currentGen = generation
         activeTask?.cancel()
-        prefetchTask?.cancel()
-
-        let h = handle
-        activeTask = Task {
-            await h.cancel()
+        // A replacement range may still need the same SMB block.
+        activeTask = Task { [weak self] in
+            guard !Task.isCancelled, let self, await self.isCurrent(generation: currentGen) else {
+                onCancelled()
+                return
+            }
             await operation(currentGen)
         }
     }
@@ -128,15 +127,22 @@ private actor RegisteredStreamResource {
         if let hit = cache[alignedOffset] {
             chunkData = hit
         } else {
-            let fetched = try await handle.read(at: alignedOffset, length: chunkSize)
-            storeInBoundedCache(offset: alignedOffset, data: fetched)
-            chunkData = fetched
+            let read = fetch(at: alignedOffset)
+            do {
+                chunkData = try await read.value
+            } catch {
+                if pending?.task == read { pending = nil }
+                throw error
+            }
+            try Task.checkCancellation()
+            if pending?.task == read { pending = nil }
+            storeInBoundedCache(offset: alignedOffset, data: chunkData)
         }
 
-        // 触发有界异步预读下一块
         let nextOffset = alignedOffset + UInt64(chunkSize)
-        if nextOffset < handle.length && cache[nextOffset] == nil {
-            scheduleBoundedPrefetch(at: nextOffset)
+        if nextOffset < handle.length, UInt64(count) > nextOffset - offset,
+           cache[nextOffset] == nil {
+            _ = fetch(at: nextOffset)
         }
 
         let innerStart = Int(offset - alignedOffset)
@@ -148,7 +154,8 @@ private actor RegisteredStreamResource {
     func close() async {
         generation &+= 1
         activeTask?.cancel()
-        prefetchTask?.cancel()
+        pending?.task.cancel()
+        pending = nil
         cache.removeAll()
         cacheOrder.removeAll()
         cachedBytes = 0
@@ -156,16 +163,23 @@ private actor RegisteredStreamResource {
         await handle.close()
     }
 
-    private func scheduleBoundedPrefetch(at nextOffset: UInt64) {
-        prefetchTask?.cancel()
-        let h = handle
-        let size = chunkSize
-        prefetchTask = Task { [weak self] in
-            guard !Task.isCancelled else { return }
-            if let data = try? await h.read(at: nextOffset, length: size), !Task.isCancelled {
-                await self?.storeInBoundedCache(offset: nextOffset, data: data)
+    // Share one in-flight block between read-ahead and foreground reads.
+    private func fetch(at offset: UInt64) -> Task<Data, Error> {
+        if let pending, pending.offset == offset { return pending.task }
+        pending?.task.cancel()
+        let length = Int(min(UInt64(chunkSize), handle.length - offset))
+        let task = Task { [handle] in
+            var bytes = Data()
+            while bytes.count < length {
+                try Task.checkCancellation()
+                let part = try await handle.read(at: offset + UInt64(bytes.count), length: length - bytes.count)
+                guard !part.isEmpty else { throw VFSError.connectionFailed("Unexpected end of stream") }
+                if bytes.isEmpty { bytes = part } else { bytes.append(part) }
             }
+            return bytes
         }
+        pending = (offset, task)
+        return task
     }
 
     private func storeInBoundedCache(offset: UInt64, data: Data) {
@@ -195,13 +209,13 @@ public actor LocalHTTPStreamProxy {
     public private(set) var port: UInt16 = 0
     public private(set) var isRunning = false
 
-    private let chunkSize: Int
-    private let maxCacheBytesPerResource: Int
+    private let chunkSize: Int?
+    private let maxCacheBytesPerResource: Int?
     private let queue = DispatchQueue(label: "com.orbiray.vfskit.loopback-proxy", qos: .userInitiated)
     private var listener: NWListener?
     private var resources: [String: RegisteredStreamResource] = [:]
 
-    public init(chunkSize: Int = 256 * 1024, maxCacheBytesPerResource: Int = 2 * 1024 * 1024) {
+    public init(chunkSize: Int? = nil, maxCacheBytesPerResource: Int? = nil) {
         self.chunkSize = chunkSize
         self.maxCacheBytesPerResource = maxCacheBytesPerResource
     }
@@ -276,11 +290,14 @@ public actor LocalHTTPStreamProxy {
     public func register(handle: any VFSFileHandle, filename: String = "media.bin") async throws -> StreamRegistration {
         let activePort = try await start()
         let token = Self.generateRandomToken()
+        // Amortize SMB round trips when AVFoundation scans fragmented movies.
+        // Keep small files and other transports on the lower-memory defaults.
+        let largeSMB = handle is SMBFileHandle && handle.length >= 64 * 1024 * 1024
         let resource = RegisteredStreamResource(
             handle: handle,
             filename: filename,
-            chunkSize: chunkSize,
-            maxCacheBytes: maxCacheBytesPerResource
+            chunkSize: chunkSize ?? (largeSMB ? 2 * 1024 * 1024 : 256 * 1024),
+            maxCacheBytes: maxCacheBytesPerResource ?? (largeSMB ? 8 : 2) * 1024 * 1024
         )
         resources[token] = resource
 
@@ -364,8 +381,9 @@ public actor LocalHTTPStreamProxy {
             return
         }
 
-        // Expect /stream/<token> or /stream/<token>/<filename>
-        let pathComponents = path.split(separator: "/").map(String.init)
+        // Expect /stream/<token> or /stream/<token>/<filename> (strip optional query string first)
+        let pathOnly = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+        let pathComponents = pathOnly.split(separator: "/").map(String.init)
         guard pathComponents.count >= 2, pathComponents[0] == "stream" else {
             sendSimpleResponse(on: connection, status: "404 Not Found")
             return
@@ -446,8 +464,9 @@ public actor LocalHTTPStreamProxy {
         }
 
         let finalResponseHeaders = responseHeaders
-        let streamChunkSize = chunkSize
-        await resource.beginNewRequest { gen in
+        await resource.beginNewRequest(onCancelled: {
+            connection.cancel()
+        }) { gen in
             await self.sendHeaderAsync(on: connection, status: status, headers: finalResponseHeaders)
             var cursor = targetRange.start
             let endInclusive = targetRange.end
@@ -463,7 +482,7 @@ public actor LocalHTTPStreamProxy {
                     return
                 }
                 let remaining = endInclusive - cursor + 1
-                let toRead = Int(min(UInt64(streamChunkSize), remaining))
+                let toRead = Int(clamping: remaining)
                 do {
                     let chunk = try await resource.readBytes(at: cursor, count: toRead)
                     if chunk.isEmpty { break }
