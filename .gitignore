@@ -1,0 +1,32 @@
+# macOS / OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Secrets & local runtime state
+.env
+.env.*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# Swift / Xcode build artifacts
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult
+
+# Rust build artifacts
+/backend/target/
+
+# Python / editor temp files
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+*.swo
+*~

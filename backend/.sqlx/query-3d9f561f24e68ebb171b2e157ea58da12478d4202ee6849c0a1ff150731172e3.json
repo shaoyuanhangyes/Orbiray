@@ -1,0 +1,212 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Pick one playable file per title for the home screen. A partial watch wins\n-- over the first episode. Return every version and episode for the detail view.\nWITH eligible AS (\n    SELECT *, CASE WHEN NOT is_watched AND position_sec > 0 AND position_sec < duration_sec\n                   THEN progress_at END AS resume_at\n    FROM library_files\n    WHERE user_id = ?1 AND (?2 IS NULL OR id = ?2)\n), ranked AS (\n    SELECT *, row_number() OVER (\n        PARTITION BY id\n        ORDER BY resume_at DESC, CASE WHEN resume_at IS NOT NULL THEN progress_order END DESC,\n                 season_number, episode_number, relative_path\n    ) AS choice, max(poster_path) OVER (PARTITION BY id) AS default_poster\n    FROM eligible\n), cards AS (\n    SELECT *,\n           row_number() OVER (ORDER BY resume_at DESC, progress_order DESC, id) AS resume_rank,\n           row_number() OVER (ORDER BY added_at DESC, added_order DESC) AS recent_rank,\n           row_number() OVER (PARTITION BY media_type ORDER BY title COLLATE NOCASE, id) AS category_rank\n    FROM ranked\n    WHERE choice = 1 OR ?2 IS NOT NULL\n)\nSELECT id AS \"id!: String\", file_id AS \"file_id!: String\", source_id AS \"source_id!: String\",\n       relative_path AS \"relative_path!: String\", media_type AS \"media_type!: String\",\n       title AS \"title!: String\", overview AS \"overview?: String\", release_year AS \"release_year?: i64\",\n       original_title AS \"original_title?: String\", tmdb_id AS \"tmdb_id?: i64\",\n       coalesce(poster_path, default_poster) AS \"poster_path?: String\", poster_url AS \"poster_url?: String\",\n       updated_at AS \"updated_at!: i64\", resolution AS \"resolution?: String\", hdr_type AS \"hdr_type?: String\",\n       video_codec AS \"video_codec?: String\", audio_codec AS \"audio_codec?: String\",\n       metadata_source AS \"metadata_source?: String\", season_number AS \"season_number?: i64\",\n       episode_number AS \"episode_number?: i64\", episode_title AS \"episode_title?: String\",\n       episode_overview AS \"episode_overview?: String\", position_sec AS \"position_sec?: f64\",\n       duration_sec AS \"duration_sec?: f64\", is_watched AS \"is_watched?: bool\",\n       selected_audio_track AS \"selected_audio_track?: i64\", selected_sub_track AS \"selected_sub_track?: i64\",\n       revision AS \"revision?: i64\", progress_at AS \"progress_at?: i64\",\n       CASE WHEN resume_at IS NOT NULL THEN resume_rank END AS \"resume_rank?: i64\",\n       recent_rank AS \"recent_rank!: i64\",category_rank AS \"category_rank!: i64\", choice AS \"choice!: i64\"\nFROM cards\nWHERE ?2 IS NOT NULL OR (resume_at IS NOT NULL AND resume_rank BETWEEN ?3 AND ?4)\n   OR recent_rank BETWEEN ?3 AND ?4 OR category_rank BETWEEN ?3 AND ?4\nORDER BY season_number, episode_number, relative_path\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "file_id!: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "source_id!: String",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "relative_path!: String",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "media_type!: String",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "title!: String",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "overview?: String",
+        "ordinal": 6,
+        "type_info": "Text"
+      },
+      {
+        "name": "release_year?: i64",
+        "ordinal": 7,
+        "type_info": "Integer"
+      },
+      {
+        "name": "original_title?: String",
+        "ordinal": 8,
+        "type_info": "Text"
+      },
+      {
+        "name": "tmdb_id?: i64",
+        "ordinal": 9,
+        "type_info": "Integer"
+      },
+      {
+        "name": "poster_path?: String",
+        "ordinal": 10,
+        "type_info": "Null"
+      },
+      {
+        "name": "poster_url?: String",
+        "ordinal": 11,
+        "type_info": "Text"
+      },
+      {
+        "name": "updated_at!: i64",
+        "ordinal": 12,
+        "type_info": "Integer"
+      },
+      {
+        "name": "resolution?: String",
+        "ordinal": 13,
+        "type_info": "Text"
+      },
+      {
+        "name": "hdr_type?: String",
+        "ordinal": 14,
+        "type_info": "Text"
+      },
+      {
+        "name": "video_codec?: String",
+        "ordinal": 15,
+        "type_info": "Text"
+      },
+      {
+        "name": "audio_codec?: String",
+        "ordinal": 16,
+        "type_info": "Text"
+      },
+      {
+        "name": "metadata_source?: String",
+        "ordinal": 17,
+        "type_info": "Text"
+      },
+      {
+        "name": "season_number?: i64",
+        "ordinal": 18,
+        "type_info": "Integer"
+      },
+      {
+        "name": "episode_number?: i64",
+        "ordinal": 19,
+        "type_info": "Integer"
+      },
+      {
+        "name": "episode_title?: String",
+        "ordinal": 20,
+        "type_info": "Text"
+      },
+      {
+        "name": "episode_overview?: String",
+        "ordinal": 21,
+        "type_info": "Text"
+      },
+      {
+        "name": "position_sec?: f64",
+        "ordinal": 22,
+        "type_info": "Float"
+      },
+      {
+        "name": "duration_sec?: f64",
+        "ordinal": 23,
+        "type_info": "Float"
+      },
+      {
+        "name": "is_watched?: bool",
+        "ordinal": 24,
+        "type_info": "Bool"
+      },
+      {
+        "name": "selected_audio_track?: i64",
+        "ordinal": 25,
+        "type_info": "Integer"
+      },
+      {
+        "name": "selected_sub_track?: i64",
+        "ordinal": 26,
+        "type_info": "Integer"
+      },
+      {
+        "name": "revision?: i64",
+        "ordinal": 27,
+        "type_info": "Integer"
+      },
+      {
+        "name": "progress_at?: i64",
+        "ordinal": 28,
+        "type_info": "Integer"
+      },
+      {
+        "name": "resume_rank?: i64",
+        "ordinal": 29,
+        "type_info": "Null"
+      },
+      {
+        "name": "recent_rank!: i64",
+        "ordinal": 30,
+        "type_info": "Null"
+      },
+      {
+        "name": "category_rank!: i64",
+        "ordinal": 31,
+        "type_info": "Null"
+      },
+      {
+        "name": "choice!: i64",
+        "ordinal": 32,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      null,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "3d9f561f24e68ebb171b2e157ea58da12478d4202ee6849c0a1ff150731172e3"
+}

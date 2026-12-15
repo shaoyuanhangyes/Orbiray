@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO tv_episodes(id,show_id,season_number,episode_number,title,overview)\n             VALUES(?,?,?,?,?,?) ON CONFLICT(show_id,season_number,episode_number) DO UPDATE SET\n             title=coalesce(excluded.title,tv_episodes.title),overview=coalesce(excluded.overview,tv_episodes.overview)\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "79bbaf1c3f5d081bb7ebadb8906f91950150c44c965036bacd81f75acc010504"
+}

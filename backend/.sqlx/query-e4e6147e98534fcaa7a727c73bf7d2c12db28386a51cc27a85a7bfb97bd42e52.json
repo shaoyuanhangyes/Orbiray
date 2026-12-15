@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE media_files SET poster_path=?,scan_hash=NULL\n                WHERE source_id=? AND relative_path=? AND poster_path IS NOT ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "e4e6147e98534fcaa7a727c73bf7d2c12db28386a51cc27a85a7bfb97bd42e52"
+}

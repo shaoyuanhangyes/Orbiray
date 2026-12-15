@@ -1,0 +1,294 @@
+import AVFoundation
+import Foundation
+
+@MainActor
+public final class AVBackend: PlayerProtocol {
+    public let backendType: PlayerBackendType = .avPlayer
+
+    public private(set) var state: PlayerState = .idle {
+        didSet { onStateChange?(state) }
+    }
+    public private(set) var currentTime: Double = 0
+    public private(set) var duration: Double = 0
+    public private(set) var playbackRate: Float = 1.0
+    public private(set) var audioTracks: [MediaTrack] = []
+    public private(set) var subtitleTracks: [MediaTrack] = []
+    public private(set) var subtitleDelay: Double = 0
+    public private(set) var audioDelay: Double = 0
+    public private(set) var externalSubtitleURLs: [URL] = []
+
+    public var onStateChange: ((PlayerState) -> Void)?
+    public var onTimeUpdate: ((Double, Double) -> Void)?
+    public var onTracksChange: (([MediaTrack], [MediaTrack]) -> Void)?
+
+    public let avPlayer: AVPlayer
+    private var timeObserverToken: Any?
+    private var endObserver: NSObjectProtocol?
+    private var statusObservation: NSKeyValueObservation?
+    private var audioOptions: [AVMediaSelectionOption] = []
+    private var subtitleOptions: [AVMediaSelectionOption] = []
+
+    public init(player: AVPlayer = AVPlayer()) {
+        self.avPlayer = player
+        self.avPlayer.actionAtItemEnd = .pause
+    }
+
+    deinit {
+        if let token = timeObserverToken {
+            avPlayer.removeTimeObserver(token)
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+    }
+
+    public func load(url: URL, startPosition: Double = 0, headers: [String: String]? = nil) async throws {
+        cleanupObservers()
+        state = .loading
+        currentTime = max(0, startPosition)
+        duration = 0
+        audioTracks = []
+        subtitleTracks = []
+        externalSubtitleURLs = []
+
+        if url.isFileURL && !FileManager.default.fileExists(atPath: url.path) {
+            let err = PlayerError.invalidMediaURL("File does not exist at \(url.path)")
+            state = .failed(err.localizedDescription)
+            throw err
+        }
+
+        var options: [String: Any] = [:]
+        if let headers, !headers.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+
+        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+
+        do {
+            let isPlayable = try await asset.load(.isPlayable)
+            guard isPlayable else {
+                let err = PlayerError.loadFailed("Asset is not playable by AVFoundation: \(url.lastPathComponent)")
+                state = .failed(err.localizedDescription)
+                throw err
+            }
+            let cmDuration = try await asset.load(.duration)
+            let secs = cmDuration.seconds
+            duration = secs.isFinite && secs > 0 ? secs : 0
+        } catch let playerError as PlayerError {
+            throw playerError
+        } catch {
+            let err = PlayerError.loadFailed(error.localizedDescription)
+            state = .failed(err.localizedDescription)
+            throw err
+        }
+
+        let item = AVPlayerItem(asset: asset)
+        avPlayer.replaceCurrentItem(with: item)
+
+        await loadMediaSelectionTracks(from: asset, item: item)
+
+        if startPosition > 0 {
+            let target = CMTime(seconds: startPosition, preferredTimescale: 600)
+            await avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            currentTime = startPosition
+        }
+
+        installObservers(for: item)
+        state = .ready
+        onTimeUpdate?(currentTime, duration)
+    }
+
+    public func play() {
+        guard avPlayer.currentItem != nil else { return }
+        avPlayer.playImmediately(atRate: playbackRate)
+        state = .playing
+    }
+
+    public func pause() {
+        avPlayer.pause()
+        if state != .idle && state != .ended {
+            state = .paused
+        }
+    }
+
+    public func seek(to seconds: Double, exact: Bool = false) {
+        let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        let tolerance: CMTime = exact ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
+        avPlayer.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.currentTime = clamped
+                self.onTimeUpdate?(self.currentTime, self.duration)
+            }
+        }
+        currentTime = clamped
+        onTimeUpdate?(currentTime, duration)
+    }
+
+    public func setRate(_ rate: Float) {
+        let clamped = max(0.25, min(rate, 4.0))
+        playbackRate = clamped
+        if state == .playing {
+            avPlayer.rate = clamped
+        }
+    }
+
+    public func selectAudioTrack(id: Int) {
+        guard let item = avPlayer.currentItem else { return }
+        Task {
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) else { return }
+            if id >= 0 && id < audioOptions.count {
+                item.select(audioOptions[id], in: group)
+                for idx in audioTracks.indices {
+                    audioTracks[idx].isSelected = (audioTracks[idx].id == id)
+                }
+                onTracksChange?(audioTracks, subtitleTracks)
+            }
+        }
+    }
+
+    public func selectSubtitleTrack(id: Int) {
+        guard let item = avPlayer.currentItem else { return }
+        Task {
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
+            if id < 0 {
+                item.select(nil, in: group)
+            } else if id < subtitleOptions.count {
+                item.select(subtitleOptions[id], in: group)
+            }
+            for idx in subtitleTracks.indices {
+                subtitleTracks[idx].isSelected = (subtitleTracks[idx].id == id)
+            }
+            onTracksChange?(audioTracks, subtitleTracks)
+        }
+    }
+
+    public func setSubtitleDelay(_ seconds: Double) {
+        subtitleDelay = seconds
+    }
+
+    public func setAudioDelay(_ seconds: Double) {
+        audioDelay = seconds
+    }
+
+    public func loadExternalSubtitle(url: URL) {
+        if !externalSubtitleURLs.contains(url) {
+            externalSubtitleURLs.append(url)
+            let nextId = (subtitleTracks.map(\.id).max() ?? -1) + 1
+            let track = MediaTrack(
+                id: nextId,
+                kind: .subtitle,
+                title: url.lastPathComponent,
+                language: nil,
+                codec: url.pathExtension.lowercased(),
+                isDefault: false,
+                isSelected: false
+            )
+            subtitleTracks.append(track)
+            onTracksChange?(audioTracks, subtitleTracks)
+        }
+    }
+
+    public func stop() {
+        cleanupObservers()
+        avPlayer.pause()
+        avPlayer.replaceCurrentItem(with: nil)
+        currentTime = 0
+        duration = 0
+        audioTracks = []
+        subtitleTracks = []
+        state = .idle
+    }
+
+    // MARK: - Private
+
+    private func loadMediaSelectionTracks(from asset: AVURLAsset, item: AVPlayerItem) async {
+        if let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible) {
+            audioOptions = audioGroup.options
+            let selected = item.currentMediaSelection.selectedMediaOption(in: audioGroup)
+            audioTracks = audioGroup.options.enumerated().map { idx, opt in
+                MediaTrack(
+                    id: idx,
+                    kind: .audio,
+                    title: opt.displayName,
+                    language: opt.locale?.identifier,
+                    codec: nil,
+                    isDefault: opt == audioGroup.defaultOption,
+                    isSelected: opt == selected
+                )
+            }
+        } else {
+            audioOptions = []
+            audioTracks = []
+        }
+
+        if let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible) {
+            subtitleOptions = subGroup.options
+            let selected = item.currentMediaSelection.selectedMediaOption(in: subGroup)
+            subtitleTracks = subGroup.options.enumerated().map { idx, opt in
+                MediaTrack(
+                    id: idx,
+                    kind: .subtitle,
+                    title: opt.displayName,
+                    language: opt.locale?.identifier,
+                    codec: nil,
+                    isDefault: opt == subGroup.defaultOption,
+                    isSelected: opt == selected
+                )
+            }
+        } else {
+            subtitleOptions = []
+            subtitleTracks = []
+        }
+
+        onTracksChange?(audioTracks, subtitleTracks)
+    }
+
+    private func installObservers(for item: AVPlayerItem) {
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserverToken = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let secs = time.seconds
+                if secs.isFinite && secs >= 0 {
+                    self.currentTime = secs
+                    self.onTimeUpdate?(self.currentTime, self.duration)
+                }
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.state = .ended
+            }
+        }
+
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if observed.status == .failed {
+                    let msg = observed.error?.localizedDescription ?? "Unknown AVPlayerItem error"
+                    self.state = .failed(msg)
+                }
+            }
+        }
+    }
+
+    private func cleanupObservers() {
+        if let token = timeObserverToken {
+            avPlayer.removeTimeObserver(token)
+            timeObserverToken = nil
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        statusObservation?.invalidate()
+        statusObservation = nil
+    }
+}

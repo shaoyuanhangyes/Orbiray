@@ -1,0 +1,56 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE media_sources\n             SET name=?,protocol=?,host=?,port=?,root_path=?\n             WHERE id=? AND user_id=?\n             RETURNING id,name,protocol,host,port,root_path,created_at",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "protocol",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "host",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "port",
+        "ordinal": 4,
+        "type_info": "Integer"
+      },
+      {
+        "name": "root_path",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at",
+        "ordinal": 6,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "87276a133b749699f9744a891a944f666208b34ddc42821d484944d4c158d707"
+}

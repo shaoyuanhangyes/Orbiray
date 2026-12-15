@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT revision\n             FROM progress_events\n             WHERE user_id=? AND item_id=? AND event_id=?",
+  "describe": {
+    "columns": [
+      {
+        "name": "revision",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2d642fa7f436f6bbd3c82d48446a9fcf315830462a368f49ead59efe52228a5e"
+}

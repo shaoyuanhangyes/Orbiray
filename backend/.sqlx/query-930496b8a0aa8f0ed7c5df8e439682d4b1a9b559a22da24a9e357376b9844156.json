@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO sync_changes(user_id,cursor,kind,resource_id,revision)\n         SELECT ?, coalesce(max(cursor),0)+1, ?, ?, ? FROM sync_changes WHERE user_id=?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "930496b8a0aa8f0ed7c5df8e439682d4b1a9b559a22da24a9e357376b9844156"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.id\n             FROM media_files f\n             JOIN media_sources s ON s.id=f.source_id\n             WHERE f.id=? AND s.user_id=?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b3ef8f093285144367b184111196aefc90ec8cd7862c42abd2d075245e998055"
+}

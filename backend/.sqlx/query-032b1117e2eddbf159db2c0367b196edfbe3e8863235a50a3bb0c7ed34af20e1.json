@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO tmdb_cache(user_id,query,payload) VALUES(?,?,?)\n        ON CONFLICT(user_id,query) DO UPDATE SET payload=excluded.payload,fetched_at=unixepoch()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "032b1117e2eddbf159db2c0367b196edfbe3e8863235a50a3bb0c7ed34af20e1"
+}

@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT item_id,position_sec,duration_sec,is_watched,\n                    selected_audio_track,selected_sub_track,revision,updated_at\n             FROM playback_progress\n             WHERE user_id=? AND item_id=?",
+  "describe": {
+    "columns": [
+      {
+        "name": "item_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "position_sec",
+        "ordinal": 1,
+        "type_info": "Float"
+      },
+      {
+        "name": "duration_sec",
+        "ordinal": 2,
+        "type_info": "Float"
+      },
+      {
+        "name": "is_watched",
+        "ordinal": 3,
+        "type_info": "Bool"
+      },
+      {
+        "name": "selected_audio_track",
+        "ordinal": 4,
+        "type_info": "Integer"
+      },
+      {
+        "name": "selected_sub_track",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "revision",
+        "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 7,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "d6a1010db10f0506c4f437a1851906682a126ce9ac9830f9dc31bb1699ee7e6c"
+}

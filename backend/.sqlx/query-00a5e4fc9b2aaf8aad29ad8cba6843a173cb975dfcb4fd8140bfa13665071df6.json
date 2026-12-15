@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO media_items(id,source_id,library_key,media_type,title,original_title,release_year,overview,tmdb_id,poster_url,added_at)\n         VALUES(?,?,?,?,?,?,?,?,?,?,unixepoch())\n         ON CONFLICT(source_id,library_key) DO UPDATE SET title=excluded.title,\n           original_title=coalesce(excluded.original_title,media_items.original_title),\n           release_year=coalesce(excluded.release_year,media_items.release_year),\n           overview=coalesce(excluded.overview,media_items.overview),\n           tmdb_id=coalesce(excluded.tmdb_id,media_items.tmdb_id),\n           poster_url=coalesce(excluded.poster_url,media_items.poster_url),updated_at=unixepoch()\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 10
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "00a5e4fc9b2aaf8aad29ad8cba6843a173cb975dfcb4fd8140bfa13665071df6"
+}

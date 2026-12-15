@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE\n             FROM refresh_tokens\n             WHERE token_hash=? AND expires_at>unixepoch()\n             RETURNING user_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "user_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6e8ac9cde00a713635853fddc804c189fb87d7ed241359e49a0b7a56578dd400"
+}

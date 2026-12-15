@@ -1,0 +1,33 @@
+import XCTest
+@testable import PlatformHUD
+
+final class PlatformHUDTests: XCTestCase {
+    func testTimeAndRateFormatting() {
+        XCTAssertEqual(PlaybackTimeFormatter.format(0), "00:00")
+        XCTAssertEqual(PlaybackTimeFormatter.format(65), "01:05")
+        XCTAssertEqual(PlaybackTimeFormatter.format(3661), "1:01:01")
+        XCTAssertEqual(PlaybackTimeFormatter.formatRate(1.0), "1x")
+        XCTAssertEqual(PlaybackTimeFormatter.formatRate(1.25), "1.25x")
+    }
+
+    func testIOSGestureStateMath() {
+        var state = IOSHUDGestureState(brightness: 0.5, volume: 0.5)
+        state.applyVerticalDrag(deltaY: -125, isLeftHalf: true)
+        XCTAssertEqual(state.brightness, 1.0, accuracy: 0.01)
+        state.applyVerticalDrag(deltaY: 125, isLeftHalf: false)
+        XCTAssertEqual(state.volume, 0.0, accuracy: 0.01)
+
+        state.applyHorizontalSeek(deltaX: 50, baseTime: 100, duration: 200)
+        XCTAssertEqual(state.seekPreviewSeconds ?? 0, 120, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testHUDVisibilityController() {
+        let controller = HUDVisibilityController(autoHideDelay: 5)
+        XCTAssertTrue(controller.isVisible)
+        controller.toggle(isPlaying: false)
+        XCTAssertFalse(controller.isVisible)
+        controller.reveal(isPlaying: false)
+        XCTAssertTrue(controller.isVisible)
+    }
+}

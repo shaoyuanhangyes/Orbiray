@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO playback_progress\n                (user_id,item_id,position_sec,duration_sec,is_watched,\n                 selected_audio_track,selected_sub_track,revision)\n             VALUES (?,?,?,?,?,?,?,?)\n             ON CONFLICT(user_id,item_id) DO UPDATE SET\n                position_sec=excluded.position_sec, duration_sec=excluded.duration_sec,\n                is_watched=excluded.is_watched, selected_audio_track=excluded.selected_audio_track,\n                selected_sub_track=excluded.selected_sub_track, revision=excluded.revision,\n                updated_at=unixepoch()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "5ac2d192c86c39eb4971f0bb3cac35f10d3b76886dcbf1bdbe397a002874420c"
+}

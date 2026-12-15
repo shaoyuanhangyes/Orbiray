@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO media_files(id,source_id,relative_path,movie_id,episode_id,resolution,hdr_type,poster_path,metadata_source,scan_hash,lookup_key,scanned_at)\n         VALUES(?,?,?,?,?,?,?,?,?,?,?,unixepoch()) ON CONFLICT(source_id,relative_path) DO UPDATE SET\n         movie_id=excluded.movie_id,episode_id=excluded.episode_id,resolution=excluded.resolution,\n         hdr_type=excluded.hdr_type,poster_path=coalesce(excluded.poster_path,media_files.poster_path),\n         metadata_source=excluded.metadata_source,scan_hash=excluded.scan_hash,\n         lookup_key=excluded.lookup_key,scanned_at=unixepoch()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "fbebd058638734ae9d023607ee818caaffa6b405fa320bfa8b36b43e2d967870"
+}

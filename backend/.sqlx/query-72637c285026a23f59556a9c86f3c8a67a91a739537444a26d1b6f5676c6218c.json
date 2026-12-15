@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT coalesce(max(cursor),0) AS \"tip!: i64\" FROM sync_changes WHERE user_id=?",
+  "describe": {
+    "columns": [
+      {
+        "name": "tip!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "72637c285026a23f59556a9c86f3c8a67a91a739537444a26d1b6f5676c6218c"
+}

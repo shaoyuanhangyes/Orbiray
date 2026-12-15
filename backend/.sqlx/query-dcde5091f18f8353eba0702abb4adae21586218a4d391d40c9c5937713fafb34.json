@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM media_sources WHERE id=? AND user_id=?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "dcde5091f18f8353eba0702abb4adae21586218a4d391d40c9c5937713fafb34"
+}

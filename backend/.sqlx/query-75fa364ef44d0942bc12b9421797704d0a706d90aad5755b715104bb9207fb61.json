@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO progress_events(user_id,item_id,event_id,revision) VALUES(?,?,?,?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "75fa364ef44d0942bc12b9421797704d0a706d90aad5755b715104bb9207fb61"
+}

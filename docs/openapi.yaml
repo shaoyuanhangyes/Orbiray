@@ -1,0 +1,447 @@
+openapi: 3.0.3
+info:
+  title: Orbiray
+  version: 0.3.0
+  description: M2 媒体库、刮削与进度同步。时间戳为 Unix 秒。客户端直接读取媒体，禁止上传存储凭据。
+servers:
+  - url: http://127.0.0.1:8787
+security:
+  - bearer: []
+paths:
+  /api/v1/ws/sync:
+    get:
+      operationId: subscribeToChanges
+      summary: 订阅本账号的媒体库与进度变更
+      description: |
+        使用 WebSocket Upgrade 和 Authorization Bearer 请求头，不在 URL 中携带令牌。
+        首次不传 since，服务端返回 ready 和当前游标，客户端通过 REST 读取初始状态。
+        重连传最后处理完成的游标，依次补发较新的事件，随后发送 ready。
+        每个账号仅保留最近 256 条事件。游标过期或超前时先发 reset，客户端应重新拉取当前状态。
+        每个文本帧是一个 SyncNotice。访问令牌到期后连接关闭，刷新令牌后重新握手。
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 0}
+      responses:
+        '101':
+          description: 已切换至 WebSocket 协议
+          x-websocket-message: {$ref: '#/components/schemas/SyncNotice'}
+        '400': {description: 游标无效或未发起 WebSocket 升级}
+        '401': {description: 访问令牌无效或过期}
+        default: {$ref: '#/components/responses/Error'}
+  /healthz:
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: 服务进程运行中
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [ok]}
+  /api/v1/auth/register:
+    post:
+      operationId: register
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Login'}
+      responses:
+        '200': {$ref: '#/components/responses/Session'}
+        '409': {description: 用户名已存在}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Login'}
+      responses:
+        '200': {$ref: '#/components/responses/Session'}
+        '401': {description: 登录失败}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/auth/refresh:
+    post:
+      operationId: refresh
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Refresh'}
+      responses:
+        '200': {$ref: '#/components/responses/Session'}
+        '401': {description: 刷新令牌过期、已使用或已撤销}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Refresh'}
+      responses:
+        '204': {description: 刷新令牌已撤销，已签发的访问令牌在到期前仍有效}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/sources:
+    get:
+      operationId: listSources
+      responses:
+        '200':
+          description: 当前用户的媒体源
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Source'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createSource
+      requestBody: {$ref: '#/components/requestBodies/Source'}
+      responses:
+        '200': {$ref: '#/components/responses/Source'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/sources/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/SourceID'}
+    get:
+      operationId: getSource
+      responses:
+        '200': {$ref: '#/components/responses/Source'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: updateSource
+      description: 更新同一个源的连接配置。切换到不同片库时请新建源。
+      requestBody: {$ref: '#/components/requestBodies/Source'}
+      responses:
+        '200': {$ref: '#/components/responses/Source'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteSource
+      responses:
+        '204': {description: 删除源及关联进度，不删除实际媒体文件}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/sources/{id}/files:
+    parameters:
+      - {$ref: '#/components/parameters/SourceID'}
+    post:
+      operationId: registerFile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [relative_path]
+              properties:
+                relative_path: {type: string, example: '三体/S01E02.mkv', description: 原始相对路径，用斜杠分隔，禁止空段和相对跳转}
+      responses:
+        '200':
+          description: 同一媒体源的相同相对路径始终返回相同的播放 ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, source_id, relative_path]
+                properties:
+                  id: {type: string, format: uuid}
+                  source_id: {type: string, format: uuid}
+                  relative_path: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/progress/{item_id}:
+    parameters:
+      - name: item_id
+        in: path
+        required: true
+        description: 文件登记返回的 id
+        schema: {type: string, format: uuid}
+    get:
+      operationId: getProgress
+      responses:
+        '200': {$ref: '#/components/responses/Progress'}
+        '404': {description: 文件无权访问、不存在或尚未写入进度}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: saveProgress
+      description: 首次写入 base_revision 为 0。重试沿用原 event_id，服务端返回当前记录，不重复写入。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/Playback'}
+                - type: object
+                  required: [base_revision, event_id]
+                  properties:
+                    base_revision: {type: integer, format: int64, minimum: 0}
+                    event_id: {type: string, format: uuid}
+      responses:
+        '200': {$ref: '#/components/responses/Progress'}
+        "409":
+          description: 版本冲突。返回当前进度，保留本地操作供用户决定。
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Progress"}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/sources/{id}/scan:
+    parameters:
+      - {$ref: '#/components/parameters/SourceID'}
+    post:
+      operationId: scanSource
+      description: 客户端列举后分批上传元数据，每批最多 200 条且 JSON 总计最多 4 MiB。仅新增或更新，缺失项不删除。无外部请求。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [files]
+              properties:
+                files:
+                  type: array
+                  maxItems: 200
+                  items: {$ref: '#/components/schemas/ScanEntry'}
+      responses:
+        '200':
+          description: 批次已提交，warnings 为异常元数据或海报路径计数，可能与文件计数重叠。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ScanReport'}
+        '404': {description: 不存在或无权访问的媒体源}
+        '413': {description: 超过请求体上限，请拆批}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/library/home:
+    get:
+      operationId: getLibraryHome
+      description: 每个分区独立分页。剧集聚合为一张卡片，优先定位最近未看完的文件。
+      parameters:
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 60}}
+      responses:
+        '200':
+          description: 当前账号的海报墙
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [continue_watching, recently_added, movies, tv_shows]
+                properties:
+                  continue_watching: {$ref: '#/components/schemas/Cards'}
+                  recently_added: {$ref: '#/components/schemas/Cards'}
+                  movies: {$ref: '#/components/schemas/Cards'}
+                  tv_shows: {$ref: '#/components/schemas/Cards'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/library/items/{id}:
+    get:
+      operationId: getLibraryItem
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 海报卡片的 id
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: 卡片和按季、集、路径排序的文件，各版本进度独立
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/LibraryCard'}
+                  - type: object
+                    required: [files]
+                    properties:
+                      files: {$ref: '#/components/schemas/Cards'}
+        '404': {description: 不存在或无权访问}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/proxy/tmdb/search:
+    get:
+      operationId: searchTMDB
+      description: 显式搜索会将公开片名发往 TMDB，请勿传入私人内容。按用户缓存 24 小时，上游不可用时可返回旧缓存。
+      parameters:
+        - {name: q, in: query, required: true, schema: {type: string, minLength: 1, maxLength: 256}}
+      responses:
+        '200':
+          description: 电影和剧集候选
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cached, stale, results]
+                properties:
+                  cached: {type: boolean}
+                  stale: {type: boolean}
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [title, tmdb_id, media_type]
+                      properties:
+                        title: {type: string}
+                        tmdb_id: {type: integer, format: int64}
+                        media_type: {type: string, enum: [movie, tv_show]}
+                        release_year: {type: integer, nullable: true}
+                        original_title: {type: string, nullable: true}
+                        overview: {type: string, nullable: true}
+                        poster_url: {type: string, nullable: true}
+        '503': {description: 未配置或上游不可用，且没有缓存}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer, bearerFormat: JWT}
+  parameters:
+    SourceID:
+      in: path
+      name: id
+      required: true
+      schema: {type: string, format: uuid}
+  requestBodies:
+    Login:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [username, password]
+            properties:
+              username: {type: string, description: 去除首尾空白后为 1 至 128 个 UTF-8 字节}
+              password: {type: string, format: password, description: 8 至 1024 个 UTF-8 字节}
+    Refresh:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [refresh_token]
+            properties:
+              refresh_token: {type: string}
+    Source:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Source'}
+  schemas:
+    SyncNotice:
+      type: object
+      required: [type, cursor]
+      properties:
+        type: {type: string, enum: [ready, reset, library_changed, progress_changed, source_deleted]}
+        cursor: {type: integer, format: int64, minimum: 0}
+        source_id: {type: string, format: uuid, description: 仅 library_changed 和 source_deleted 返回}
+        item_id: {type: string, format: uuid, description: 仅 progress_changed 返回，对应卡片的 file_id}
+        revision: {type: integer, format: int64, minimum: 1, description: 仅 progress_changed 返回}
+    ScanEntry:
+      type: object
+      required: [relative_path]
+      additionalProperties: false
+      properties:
+        relative_path: {type: string, example: 'Example.S01E01.mkv'}
+        size_bytes: {type: integer, format: int64, minimum: 0, nullable: true}
+        modified_at: {type: integer, format: int64, nullable: true, description: Unix 秒}
+        nfo_xml: {type: string, nullable: true, description: 可选的本地 NFO 原文，最大 2 MiB}
+        poster_path: {type: string, nullable: true, description: 源内相对图片路径}
+    ScanReport:
+      type: object
+      required: [added, updated, unchanged, skipped, warnings]
+      properties:
+        added: {type: integer, minimum: 0}
+        updated: {type: integer, minimum: 0}
+        unchanged: {type: integer, minimum: 0}
+        skipped: {type: integer, minimum: 0}
+        warnings: {type: integer, minimum: 0}
+    Cards:
+      type: array
+      items: {$ref: '#/components/schemas/LibraryCard'}
+    LibraryCard:
+      type: object
+      required: [id, source_id, file_id, relative_path, media_type, title, updated_at]
+      properties:
+        id: {type: string, format: uuid, description: 影片或剧集的详情 ID}
+        source_id: {type: string, format: uuid}
+        file_id: {type: string, format: uuid, description: 进度接口的 item_id}
+        relative_path: {type: string}
+        title: {type: string}
+        media_type: {type: string, enum: [movie, tv_show]}
+        updated_at: {type: integer, format: int64}
+        metadata_source: {type: string, enum: [nfo, filename, tmdb_cache]}
+        original_title: {type: string, nullable: true}
+        release_year: {type: integer, nullable: true}
+        tmdb_id: {type: integer, format: int64, nullable: true}
+        overview: {type: string, nullable: true}
+        poster_path: {type: string, nullable: true}
+        poster_url: {type: string, nullable: true}
+        resolution: {type: string, nullable: true}
+        video_codec: {type: string, nullable: true}
+        audio_codec: {type: string, nullable: true}
+        hdr_type: {type: string, nullable: true}
+        season_number: {type: integer, nullable: true}
+        episode_number: {type: integer, nullable: true}
+        episode_title: {type: string, nullable: true}
+        episode_overview: {type: string, nullable: true}
+        progress:
+          oneOf:
+            - {$ref: '#/components/schemas/Progress'}
+            - {type: object, nullable: true, enum: [null]}
+    Progress:
+      allOf:
+        - {$ref: '#/components/schemas/Playback'}
+        - type: object
+          required: [item_id, revision, updated_at]
+          properties:
+            item_id: {type: string, format: uuid}
+            revision: {type: integer, format: int64, minimum: 1}
+            updated_at: {type: integer, format: int64}
+    Source:
+      type: object
+      additionalProperties: false
+      required: [id, name, protocol, host, root_path, created_at]
+      properties:
+        id: {type: string, format: uuid, readOnly: true}
+        name: {type: string, minLength: 1, example: NAS}
+        protocol: {type: string, enum: [local, smb, webdav, emby, jellyfin, plex]}
+        host: {type: string, example: nas.local, description: 仅主机名或地址，local 可传空字符串}
+        port: {type: integer, minimum: 1, maximum: 65535, nullable: true}
+        root_path: {type: string, example: /Movies}
+        created_at: {type: integer, format: int64, readOnly: true}
+    Playback:
+      type: object
+      required: [position_sec, duration_sec, is_watched]
+      properties:
+        position_sec: {type: number, format: double, minimum: 0, example: 900}
+        duration_sec: {type: number, format: double, minimum: 0, description: 不得小于 position_sec}
+        is_watched: {type: boolean}
+        selected_audio_track: {type: integer, format: int64, nullable: true}
+        selected_sub_track: {type: integer, format: int64, nullable: true}
+  responses:
+    Source:
+      description: 媒体源详情
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Source'}
+    Session:
+      description: 访问令牌有效期 900 秒。刷新令牌有效期 30 天，每次刷新均轮换。
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [access_token, refresh_token, user_id, expires_in]
+            properties:
+              access_token: {type: string}
+              refresh_token: {type: string}
+              user_id: {type: string, format: uuid}
+              expires_in: {type: integer, example: 900}
+    Progress:
+      description: 服务端当前进度
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Progress'}
+    Error:
+      description: 请求无效、未授权、未找到资源或服务繁忙。业务错误返回 JSON，框架解析错误可为纯文本。
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: {type: string}
+        text/plain:
+          schema: {type: string}

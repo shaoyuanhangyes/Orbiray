@@ -1,0 +1,6 @@
+/target/
+*.sqlite*
+.env
+/crates/media-ffi/Generated/
+/crates/media-ffi/.build/
+/crates/media-ffi/.swiftpm/

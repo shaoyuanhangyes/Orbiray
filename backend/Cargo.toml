@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/media-core", "crates/media-ffi", "crates/media-server"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.dev]
+debug = 0

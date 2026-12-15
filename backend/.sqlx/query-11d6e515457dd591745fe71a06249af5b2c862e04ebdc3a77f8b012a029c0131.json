@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO refresh_tokens(token_hash,user_id,expires_at) VALUES(?,?,?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "11d6e515457dd591745fe71a06249af5b2c862e04ebdc3a77f8b012a029c0131"
+}

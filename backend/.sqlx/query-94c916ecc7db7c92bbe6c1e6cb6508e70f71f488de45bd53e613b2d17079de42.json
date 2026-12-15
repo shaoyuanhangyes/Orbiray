@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT scan_hash,lookup_key,scanned_at,metadata_source\n        FROM media_files WHERE source_id=? AND relative_path=?",
+  "describe": {
+    "columns": [
+      {
+        "name": "scan_hash",
+        "ordinal": 0,
+        "type_info": "Blob"
+      },
+      {
+        "name": "lookup_key",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "scanned_at",
+        "ordinal": 2,
+        "type_info": "Integer"
+      },
+      {
+        "name": "metadata_source",
+        "ordinal": 3,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "94c916ecc7db7c92bbe6c1e6cb6508e70f71f488de45bd53e613b2d17079de42"
+}

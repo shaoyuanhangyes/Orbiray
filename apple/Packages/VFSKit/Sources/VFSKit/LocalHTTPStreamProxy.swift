@@ -1,0 +1,562 @@
+import Foundation
+import Network
+import Security
+
+public struct StreamRegistration: Equatable, Sendable {
+    public let token: String
+    public let url: URL
+
+    public init(token: String, url: URL) {
+        self.token = token
+        self.url = url
+    }
+}
+
+public struct HTTPByteRange: Equatable, Sendable {
+    public let start: UInt64
+    public let end: UInt64
+
+    public var length: UInt64 {
+        end - start + 1
+    }
+
+    public init(start: UInt64, end: UInt64) {
+        self.start = start
+        self.end = end
+    }
+
+    /// 解析单个 HTTP Range 请求头（如 `bytes=0-1023`, `bytes=500-`, `bytes=-256`）。
+    /// 返回 `.success(range)` 或 `.failure(())` 表示 416 Range Not Satisfiable。
+    public static func parse(_ headerValue: String, totalLength: UInt64) -> Result<HTTPByteRange, RangeParseError> {
+        guard totalLength > 0 else { return .failure(.unsatisfiable) }
+        let trimmed = headerValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes=") else {
+            return .failure(.unsatisfiable)
+        }
+        let spec = String(trimmed.dropFirst("bytes=".count))
+            .split(separator: ",", maxSplits: 1)
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let parts = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return .failure(.unsatisfiable) }
+
+        let startStr = String(parts[0]).trimmingCharacters(in: .whitespaces)
+        let endStr = String(parts[1]).trimmingCharacters(in: .whitespaces)
+
+        if startStr.isEmpty {
+            // Suffix range: bytes=-N
+            guard let suffix = UInt64(endStr), suffix > 0 else {
+                return .failure(.unsatisfiable)
+            }
+            let clampedSuffix = min(suffix, totalLength)
+            return .success(HTTPByteRange(start: totalLength - clampedSuffix, end: totalLength - 1))
+        }
+
+        guard let start = UInt64(startStr), start < totalLength else {
+            return .failure(.unsatisfiable)
+        }
+
+        if endStr.isEmpty {
+            return .success(HTTPByteRange(start: start, end: totalLength - 1))
+        }
+
+        guard let rawEnd = UInt64(endStr), rawEnd >= start else {
+            return .failure(.unsatisfiable)
+        }
+        let end = min(rawEnd, totalLength - 1)
+        return .success(HTTPByteRange(start: start, end: end))
+    }
+}
+
+public enum RangeParseError: Error, Equatable {
+    case unsatisfiable
+}
+
+/// 单个注册资源的有界预读缓冲与在途任务控制器。
+private actor RegisteredStreamResource {
+    let handle: any VFSFileHandle
+    let filename: String
+    let chunkSize: Int
+    let maxCacheBytes: Int
+
+    private struct CacheEntry {
+        let offset: UInt64
+        let data: Data
+    }
+
+    private var cache: [UInt64: Data] = [:]
+    private var cacheOrder: [UInt64] = []
+    private var cachedBytes: Int = 0
+
+    private var activeTask: Task<Void, Never>?
+    private var prefetchTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    init(handle: any VFSFileHandle, filename: String, chunkSize: Int, maxCacheBytes: Int) {
+        self.handle = handle
+        self.filename = filename
+        self.chunkSize = max(16 * 1024, chunkSize)
+        self.maxCacheBytes = max(self.chunkSize, maxCacheBytes)
+    }
+
+    /// 新请求到来时取消前一次未完成的流式传输和预读，避免连续拖动堆积请求。
+    func beginNewRequest(_ operation: @escaping @Sendable (UInt64) async -> Void) {
+        generation &+= 1
+        let currentGen = generation
+        activeTask?.cancel()
+        prefetchTask?.cancel()
+
+        let h = handle
+        activeTask = Task {
+            await h.cancel()
+            await operation(currentGen)
+        }
+    }
+
+    func isCurrent(generation gen: UInt64) -> Bool {
+        gen == generation
+    }
+
+    func readBytes(at offset: UInt64, count: Int) async throws -> Data {
+        guard count > 0, offset < handle.length else { return Data() }
+
+        let alignedOffset = (offset / UInt64(chunkSize)) * UInt64(chunkSize)
+        let chunkData: Data
+
+        if let hit = cache[alignedOffset] {
+            chunkData = hit
+        } else {
+            let fetched = try await handle.read(at: alignedOffset, length: chunkSize)
+            storeInBoundedCache(offset: alignedOffset, data: fetched)
+            chunkData = fetched
+        }
+
+        // 触发有界异步预读下一块
+        let nextOffset = alignedOffset + UInt64(chunkSize)
+        if nextOffset < handle.length && cache[nextOffset] == nil {
+            scheduleBoundedPrefetch(at: nextOffset)
+        }
+
+        let innerStart = Int(offset - alignedOffset)
+        guard innerStart < chunkData.count else { return Data() }
+        let available = min(count, chunkData.count - innerStart)
+        return chunkData.subdata(in: innerStart..<(innerStart + available))
+    }
+
+    func close() async {
+        generation &+= 1
+        activeTask?.cancel()
+        prefetchTask?.cancel()
+        cache.removeAll()
+        cacheOrder.removeAll()
+        cachedBytes = 0
+        await handle.cancel()
+        await handle.close()
+    }
+
+    private func scheduleBoundedPrefetch(at nextOffset: UInt64) {
+        prefetchTask?.cancel()
+        let h = handle
+        let size = chunkSize
+        prefetchTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            if let data = try? await h.read(at: nextOffset, length: size), !Task.isCancelled {
+                await self?.storeInBoundedCache(offset: nextOffset, data: data)
+            }
+        }
+    }
+
+    private func storeInBoundedCache(offset: UInt64, data: Data) {
+        guard !data.isEmpty else { return }
+        if let existing = cache.removeValue(forKey: offset) {
+            cachedBytes -= existing.count
+            cacheOrder.removeAll { $0 == offset }
+        }
+        cache[offset] = data
+        cacheOrder.append(offset)
+        cachedBytes += data.count
+
+        while cachedBytes > maxCacheBytes, !cacheOrder.isEmpty {
+            let evictedKey = cacheOrder.removeFirst()
+            if let removed = cache.removeValue(forKey: evictedKey) {
+                cachedBytes -= removed.count
+            }
+        }
+    }
+}
+
+/// 绑定 `127.0.0.1` 的轻量级回环 HTTP/1.1 Range 代理：
+/// - 随机会话令牌限定单个资源
+/// - 支持 HEAD / 200 / 206 / 416 / 403
+/// - 连续 Seek 自动取消旧在途读取，内置有界预读缓冲
+public actor LocalHTTPStreamProxy {
+    public private(set) var port: UInt16 = 0
+    public private(set) var isRunning = false
+
+    private let chunkSize: Int
+    private let maxCacheBytesPerResource: Int
+    private let queue = DispatchQueue(label: "com.orbiray.vfskit.loopback-proxy", qos: .userInitiated)
+    private var listener: NWListener?
+    private var resources: [String: RegisteredStreamResource] = [:]
+
+    public init(chunkSize: Int = 256 * 1024, maxCacheBytesPerResource: Int = 2 * 1024 * 1024) {
+        self.chunkSize = chunkSize
+        self.maxCacheBytesPerResource = maxCacheBytesPerResource
+    }
+
+    public func start() async throws -> UInt16 {
+        if isRunning, port != 0 {
+            return port
+        }
+
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host.ipv4(.loopback),
+            port: .any
+        )
+        let nwListener = try NWListener(using: params)
+        self.listener = nwListener
+
+        let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            final class ResumeGuard: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func tryResume() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+            }
+            let guardFlag = ResumeGuard()
+            nwListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let assigned = nwListener.port?.rawValue, assigned > 0, guardFlag.tryResume() {
+                        continuation.resume(returning: assigned)
+                    }
+                case .failed(let err):
+                    if guardFlag.tryResume() {
+                        continuation.resume(throwing: err)
+                    }
+                default:
+                    break
+                }
+            }
+
+            nwListener.newConnectionHandler = { [weak self] connection in
+                Task { [weak self] in
+                    await self?.handleConnection(connection)
+                }
+            }
+
+            nwListener.start(queue: queue)
+        }
+
+        self.port = boundPort
+        self.isRunning = true
+        return boundPort
+    }
+
+    public func stop() async {
+        listener?.cancel()
+        listener = nil
+        isRunning = false
+        port = 0
+        let allResources = resources.values
+        resources.removeAll()
+        for res in allResources {
+            await res.close()
+        }
+    }
+
+    public func register(handle: any VFSFileHandle, filename: String = "media.bin") async throws -> StreamRegistration {
+        let activePort = try await start()
+        let token = Self.generateRandomToken()
+        let resource = RegisteredStreamResource(
+            handle: handle,
+            filename: filename,
+            chunkSize: chunkSize,
+            maxCacheBytes: maxCacheBytesPerResource
+        )
+        resources[token] = resource
+
+        let encodedName = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "media.bin"
+        guard let url = URL(string: "http://127.0.0.1:\(activePort)/stream/\(token)/\(encodedName)") else {
+            throw VFSError.invalidPath("Unable to construct loopback URL")
+        }
+        return StreamRegistration(token: token, url: url)
+    }
+
+    public func unregister(token: String) async {
+        if let resource = resources.removeValue(forKey: token) {
+            await resource.close()
+        }
+    }
+
+    // MARK: - HTTP Connection Handling
+
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+
+        receiveRequestHeader(on: connection, buffer: Data()) { [weak self] requestData in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            Task {
+                await self.processRequest(data: requestData, on: connection)
+            }
+        }
+    }
+
+    private nonisolated func receiveRequestHeader(
+        on connection: NWConnection,
+        buffer: Data,
+        completion: @escaping @Sendable (Data?) -> Void
+    ) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { data, _, isComplete, error in
+            if error != nil {
+                completion(nil)
+                return
+            }
+            var nextBuffer = buffer
+            if let data {
+                nextBuffer.append(data)
+            }
+            let separator = Data("\r\n\r\n".utf8)
+            if nextBuffer.range(of: separator) != nil {
+                completion(nextBuffer)
+            } else if isComplete || nextBuffer.count > 64 * 1024 {
+                completion(nextBuffer.isEmpty ? nil : nextBuffer)
+            } else {
+                self.receiveRequestHeader(on: connection, buffer: nextBuffer, completion: completion)
+            }
+        }
+    }
+
+    private func processRequest(data: Data?, on connection: NWConnection) async {
+        guard let data, let text = String(data: data, encoding: .utf8) else {
+            sendSimpleResponse(on: connection, status: "400 Bad Request")
+            return
+        }
+
+        let lines = text.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            sendSimpleResponse(on: connection, status: "400 Bad Request")
+            return
+        }
+
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else {
+            sendSimpleResponse(on: connection, status: "400 Bad Request")
+            return
+        }
+
+        let method = String(parts[0]).uppercased()
+        let path = String(parts[1])
+
+        guard method == "GET" || method == "HEAD" else {
+            sendSimpleResponse(on: connection, status: "405 Method Not Allowed", extraHeaders: ["Allow": "GET, HEAD"])
+            return
+        }
+
+        // Expect /stream/<token> or /stream/<token>/<filename>
+        let pathComponents = path.split(separator: "/").map(String.init)
+        guard pathComponents.count >= 2, pathComponents[0] == "stream" else {
+            sendSimpleResponse(on: connection, status: "404 Not Found")
+            return
+        }
+
+        let token = pathComponents[1]
+        guard let resource = resources[token] else {
+            sendSimpleResponse(on: connection, status: "403 Forbidden")
+            return
+        }
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if line.isEmpty { break }
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[key] = value
+            }
+        }
+
+        let totalLength = resource.handle.length
+        let contentType = resource.handle.contentType
+
+        if method == "HEAD" {
+            let headHeaders: [String: String] = [
+                "Content-Type": contentType,
+                "Content-Length": "\(totalLength)",
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+                "Connection": "close"
+            ]
+            sendResponseHeader(on: connection, status: "200 OK", headers: headHeaders, closeAfter: true)
+            return
+        }
+
+        let targetRange: HTTPByteRange
+        let isPartial: Bool
+        if let rangeHeader = headers["range"] {
+            switch HTTPByteRange.parse(rangeHeader, totalLength: totalLength) {
+            case .success(let parsed):
+                targetRange = parsed
+                isPartial = true
+            case .failure:
+                sendSimpleResponse(
+                    on: connection,
+                    status: "416 Range Not Satisfiable",
+                    extraHeaders: ["Content-Range": "bytes */\(totalLength)"]
+                )
+                return
+            }
+        } else {
+            if totalLength == 0 {
+                let emptyHeaders: [String: String] = [
+                    "Content-Type": contentType,
+                    "Content-Length": "0",
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "no-store",
+                    "Connection": "close"
+                ]
+                sendResponseHeader(on: connection, status: "200 OK", headers: emptyHeaders, closeAfter: true)
+                return
+            }
+            targetRange = HTTPByteRange(start: 0, end: totalLength - 1)
+            isPartial = false
+        }
+
+        let status = isPartial ? "206 Partial Content" : "200 OK"
+        var responseHeaders: [String: String] = [
+            "Content-Type": contentType,
+            "Content-Length": "\(targetRange.length)",
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "Connection": "close"
+        ]
+        if isPartial {
+            responseHeaders["Content-Range"] = "bytes \(targetRange.start)-\(targetRange.end)/\(totalLength)"
+        }
+
+        let finalResponseHeaders = responseHeaders
+        let streamChunkSize = chunkSize
+        await resource.beginNewRequest { gen in
+            await self.sendHeaderAsync(on: connection, status: status, headers: finalResponseHeaders)
+            var cursor = targetRange.start
+            let endInclusive = targetRange.end
+
+            while cursor <= endInclusive {
+                if Task.isCancelled {
+                    connection.cancel()
+                    return
+                }
+                let stillCurrentBeforeRead = await resource.isCurrent(generation: gen)
+                if !stillCurrentBeforeRead {
+                    connection.cancel()
+                    return
+                }
+                let remaining = endInclusive - cursor + 1
+                let toRead = Int(min(UInt64(streamChunkSize), remaining))
+                do {
+                    let chunk = try await resource.readBytes(at: cursor, count: toRead)
+                    if chunk.isEmpty { break }
+                    if Task.isCancelled {
+                        connection.cancel()
+                        return
+                    }
+                    let stillCurrentAfterRead = await resource.isCurrent(generation: gen)
+                    if !stillCurrentAfterRead {
+                        connection.cancel()
+                        return
+                    }
+                    let sentOK = await self.sendBodyChunkAsync(on: connection, data: chunk)
+                    if !sentOK {
+                        connection.cancel()
+                        return
+                    }
+                    cursor += UInt64(chunk.count)
+                } catch {
+                    connection.cancel()
+                    return
+                }
+            }
+
+            connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+
+    private nonisolated func sendSimpleResponse(
+        on connection: NWConnection,
+        status: String,
+        extraHeaders: [String: String] = [:]
+    ) {
+        var headers = extraHeaders
+        headers["Content-Length"] = "0"
+        headers["Connection"] = "close"
+        sendResponseHeader(on: connection, status: status, headers: headers, closeAfter: true)
+    }
+
+    private nonisolated func sendResponseHeader(
+        on connection: NWConnection,
+        status: String,
+        headers: [String: String],
+        closeAfter: Bool
+    ) {
+        var raw = "HTTP/1.1 \(status)\r\n"
+        for (k, v) in headers {
+            raw += "\(k): \(v)\r\n"
+        }
+        raw += "\r\n"
+        let data = Data(raw.utf8)
+        connection.send(content: data, isComplete: closeAfter, completion: .contentProcessed { _ in
+            if closeAfter {
+                connection.cancel()
+            }
+        })
+    }
+
+    private nonisolated func sendHeaderAsync(
+        on connection: NWConnection,
+        status: String,
+        headers: [String: String]
+    ) async {
+        var raw = "HTTP/1.1 \(status)\r\n"
+        for (k, v) in headers {
+            raw += "\(k): \(v)\r\n"
+        }
+        raw += "\r\n"
+        let data = Data(raw.utf8)
+        await withCheckedContinuation { continuation in
+            connection.send(content: data, isComplete: false, completion: .contentProcessed { _ in
+                continuation.resume()
+            })
+        }
+    }
+
+    private nonisolated func sendBodyChunkAsync(on connection: NWConnection, data: Data) async -> Bool {
+        await withCheckedContinuation { continuation in
+            connection.send(content: data, isComplete: false, completion: .contentProcessed { error in
+                continuation.resume(returning: error == nil)
+            })
+        }
+    }
+
+    private static func generateRandomToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
+}

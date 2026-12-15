@@ -1,0 +1,57 @@
+#!/bin/bash
+# Local, native-architecture development preview. Nothing is installed or launched.
+set -euo pipefail
+cd "$(dirname "$0")"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+export PATH="$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="$PWD/target" SQLX_OFFLINE=true
+out="$CARGO_TARGET_DIR/preview"
+mkdir -p "$out"
+bundle="$out/Orbiray.app"
+identifier=dev.orbiray.localpreview
+if [[ -e "$bundle" ]]; then
+    [[ "$(plutil -extract CFBundleIdentifier raw "$bundle/Contents/Info.plist")" == "$identifier" ]] ||
+        { echo "Cannot replace a different application." >&2; exit 1; }
+    if pgrep -f "^$bundle/Contents/MacOS/Orbiray( |$)" >/dev/null; then
+        echo "Quit this Orbiray preview before rebuilding." >&2
+        exit 1
+    fi
+fi
+cargo build -p media-server --locked
+xcodebuild -quiet -project ../apple/PlayerApp.xcodeproj -scheme Orbiray \
+    -configuration Debug -destination "platform=macOS,arch=$(uname -m)" \
+    -derivedDataPath "$out/DerivedData" CODE_SIGNING_ALLOWED=NO \
+    PRODUCT_BUNDLE_IDENTIFIER="$identifier" ENABLE_DEBUG_DYLIB=NO build
+staging=$(mktemp -d "$out/staging.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+app="$staging/Orbiray.app"
+ditto "$out/DerivedData/Build/Products/Debug/Orbiray.app" "$app"
+[[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == "$identifier" ]]
+[[ -s "$app/Contents/Resources/Assets.car" && -s "$app/Contents/Resources/AppIcon.icns" ]]
+[[ -x "$app/Contents/MacOS/Orbiray" ]]
+for name in LibmpvDynamic Libsmb2; do
+    xc="../apple/.build/Frameworks/$name.xcframework"
+    src="$xc/macos-$(uname -m)/$name.framework"
+    if [[ ! -d "$src" ]]; then
+        echo "Skipping unavailable optional $name for $(uname -m)" >&2
+        continue
+    fi
+    ../apple/Scripts/verify_lgpl_xcframework.sh "$xc"
+    dst="$app/Contents/Frameworks/$name.framework"
+    mkdir -p "$app/Contents/Frameworks"
+    ditto "$src" "$dst"
+    [[ -s "$dst/Resources/LICENSE-LGPL-3.0.txt" || -s "$dst/Resources/LICENSE-LGPL-2.1.txt" ]]
+    codesign --force --sign - --timestamp=none "$dst"
+done
+helper="$app/Contents/Helpers/media-server"
+mkdir -p "$app/Contents/Helpers"
+install -m 755 "$CARGO_TARGET_DIR/debug/media-server" "$helper"
+codesign --force --sign - --timestamp=none "$helper"
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --strict --deep "$app"
+python3 -I integration/preview.py "$helper"
+if [[ -d "$bundle" ]]; then mv "$bundle" "$staging/previous.app"; fi
+if ! mv "$app" "$bundle"; then
+    if [[ -d "$staging/previous.app" ]]; then mv "$staging/previous.app" "$bundle"; fi
+    exit 1
+fi
+printf 'Built %s\n' "$bundle"

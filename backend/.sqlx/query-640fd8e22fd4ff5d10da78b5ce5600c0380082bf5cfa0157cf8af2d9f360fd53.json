@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT cursor,kind,resource_id,revision FROM sync_changes\n                 WHERE user_id=? AND cursor>? ORDER BY cursor",
+  "describe": {
+    "columns": [
+      {
+        "name": "cursor",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "kind",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "resource_id",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "revision",
+        "ordinal": 3,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "640fd8e22fd4ff5d10da78b5ce5600c0380082bf5cfa0157cf8af2d9f360fd53"
+}

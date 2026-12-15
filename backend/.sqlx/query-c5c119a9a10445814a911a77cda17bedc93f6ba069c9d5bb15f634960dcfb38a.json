@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO media_files(id,source_id,relative_path)\n             SELECT ?,id,?\n             FROM media_sources\n             WHERE id=? AND user_id=? ON CONFLICT(source_id,relative_path) DO UPDATE\n             SET relative_path=excluded.relative_path\n             RETURNING id,source_id,relative_path",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "source_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "relative_path",
+        "ordinal": 2,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c5c119a9a10445814a911a77cda17bedc93f6ba069c9d5bb15f634960dcfb38a"
+}
