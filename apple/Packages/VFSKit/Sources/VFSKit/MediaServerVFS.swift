@@ -554,6 +554,92 @@ public actor NetworkSourceSession {
         }
     }
 
+    /// 递归扫描当前网络源内的可播视频、同目录 `.nfo` 与本地海报相对路径（用于海报墙入库）。
+    public func scan(maxDepth: Int = 6) async throws -> [ScannedVFSFile] {
+        let vfs: any VFSFileSystem
+        switch config.protocolKind {
+        case .smb:
+            vfs = try getOrCreateSMBVFS()
+        case .webdav:
+            vfs = try getOrCreateWebDAVVFS()
+        case .http:
+            vfs = try getOrCreateHTTPVFS()
+        case .emby, .jellyfin:
+            vfs = try getOrCreateEmbyVFS()
+        case .plex:
+            vfs = try getOrCreatePlexVFS()
+        case .local:
+            throw VFSError.unsupported("Use LocalVFS for local sources")
+        }
+        return try await VFSScanner().scan(fileSystem: vfs, maxDepth: maxDepth)
+    }
+
+    /// 读取远端小文件（如海报图片）以缓存至本机海报墙，限制单文件最大字节数。
+    public func fetchFileData(relativePath: String, maxBytes: Int = 4 * 1024 * 1024) async -> Data? {
+        let vfs: any VFSFileSystem
+        switch config.protocolKind {
+        case .smb:
+            guard let s = try? getOrCreateSMBVFS() else { return nil }
+            vfs = s
+        case .webdav:
+            guard let w = try? getOrCreateWebDAVVFS() else { return nil }
+            vfs = w
+        case .http:
+            guard let h = try? getOrCreateHTTPVFS() else { return nil }
+            vfs = h
+        default:
+            return nil
+        }
+
+        guard let handle = try? await vfs.openFile(at: relativePath) else { return nil }
+        defer { Task { await handle.close() } }
+        guard handle.length > 0, handle.length <= UInt64(maxBytes) else { return nil }
+
+        var result = Data()
+        result.reserveCapacity(Int(handle.length))
+        var offset: UInt64 = 0
+        let chunkSize = 256 * 1024
+        while offset < handle.length {
+            let remaining = Int(min(UInt64(chunkSize), handle.length - offset))
+            guard let chunk = try? await handle.read(at: offset, length: remaining), !chunk.isEmpty else {
+                break
+            }
+            result.append(chunk)
+            offset += UInt64(chunk.count)
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    /// 按媒体库记录的 `relativePath` 直接构造点播目标（供海报墙与详情页续播使用）。
+    public func preparePlaybackTarget(relativePath: String, title: String? = nil) async throws -> RemotePlaybackTarget {
+        let resolvedName: String
+        if relativePath.hasPrefix("item:") || relativePath.hasPrefix("part:") {
+            let parts = relativePath.split(separator: "|", maxSplits: 1).map(String.init)
+            let ext = parts.count > 1 ? parts[1] : "mp4"
+            resolvedName = title.map { "\($0).\(ext)" } ?? "media.\(ext)"
+        } else {
+            let last = URL(fileURLWithPath: relativePath).lastPathComponent
+            resolvedName = last.isEmpty ? (title ?? "media.bin") : last
+        }
+        let syntheticEntry = VFSEntry(
+            name: resolvedName,
+            relativePath: relativePath,
+            isDirectory: false,
+            size: 0,
+            contentType: VFSMimeType.forFilename(resolvedName)
+        )
+        let target = try await preparePlaybackTarget(for: syntheticEntry)
+        guard let customTitle = title, !customTitle.isEmpty else {
+            return target
+        }
+        switch target {
+        case .directURL(let url, let headers, _, let hintsExt, let onRelease):
+            return .directURL(url: url, headers: headers, title: customTitle, hintsExtension: hintsExt, onRelease: onRelease)
+        case .proxiedFile(let handle, let filename, _, let hintsExt, let onRelease):
+            return .proxiedFile(handle: handle, filename: filename, title: customTitle, hintsExtension: hintsExt, onRelease: onRelease)
+        }
+    }
+
     /// 为点播条目构造播放目标：
     /// - SMB：建立独立只读 SMB 连接与句柄，交由 `LocalHTTPStreamProxy` 代理并在关窗时关闭句柄与断开连接
     /// - WebDAV / HTTP(HLS) / Emby / Jellyfin / Plex：返回带认证头的直连播放 URL

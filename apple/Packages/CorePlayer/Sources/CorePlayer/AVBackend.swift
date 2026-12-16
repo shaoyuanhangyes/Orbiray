@@ -201,21 +201,8 @@ public final class AVBackend: PlayerProtocol {
     }
 
     public func loadExternalSubtitle(url: URL) {
-        if !externalSubtitleURLs.contains(url) {
-            externalSubtitleURLs.append(url)
-            let nextId = (subtitleTracks.map(\.id).max() ?? -1) + 1
-            let track = MediaTrack(
-                id: nextId,
-                kind: .subtitle,
-                title: url.lastPathComponent,
-                language: nil,
-                codec: url.pathExtension.lowercased(),
-                isDefault: false,
-                isSelected: false
-            )
-            subtitleTracks.append(track)
-            onTracksChange?(audioTracks, subtitleTracks)
-        }
+        // AVPlayer cannot render a loose ASS/SRT file. PlayerRouter handles the
+        // switch to MPV. Do not advertise an unplayable track in the native menu.
     }
 
     public func stop() {

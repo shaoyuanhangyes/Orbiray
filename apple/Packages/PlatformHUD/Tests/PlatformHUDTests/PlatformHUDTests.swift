@@ -22,6 +22,22 @@ final class PlatformHUDTests: XCTestCase {
     }
 
     @MainActor
+    func testFullScreenIdleDelayResetsWithoutChangingWindowedDelay() async throws {
+        let controller = HUDVisibilityController(autoHideDelay: 2.5)
+        controller.reveal(isPlaying: true, isFullScreen: true)
+        try await Task.sleep(for: .milliseconds(300))
+        controller.reveal(isPlaying: true, isFullScreen: true)
+        try await Task.sleep(for: .milliseconds(320))
+        XCTAssertTrue(controller.isVisible)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(controller.isVisible)
+        controller.reveal(isPlaying: true)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(controller.isVisible)
+        controller.hide()
+    }
+
+    @MainActor
     func testHUDVisibilityController() async throws {
         let controller = HUDVisibilityController(autoHideDelay: 0.5)
         XCTAssertTrue(controller.isVisible)

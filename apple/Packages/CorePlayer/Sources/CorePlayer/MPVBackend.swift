@@ -203,10 +203,11 @@ public protocol MPVEngineDriver: AnyObject {
     func setSubtitleTrack(id: Int)
     func setSubtitleDelay(_ seconds: Double)
     func setAudioDelay(_ seconds: Double)
-    func addExternalSubtitle(url: URL)
+    func replaceExternalSubtitle(url: URL) -> (tracks: [MediaTrack], loaded: Bool)
     func stop()
 
     /// 可选实时时钟与终止状态查询（提供默认实现以兼容所有轻量 mock driver）。
+    func queryPresentationSize() -> CGSize?
     func queryCurrentTime() -> Double?
     func queryDuration() -> Double?
     func queryDidReachEnd() -> Bool
@@ -217,6 +218,7 @@ public extension MPVEngineDriver {
     func waitForSurface() async throws {}
     func setVolume(_ volume: Float) {}
     func setMuted(_ muted: Bool) {}
+    func queryPresentationSize() -> CGSize? { nil }
     func queryCurrentTime() -> Double? { nil }
     func queryDuration() -> Double? { nil }
     func queryDidReachEnd() -> Bool { false }
@@ -263,7 +265,7 @@ public final class UnlinkedLGPLMPVDriver: MPVEngineDriver {
     public func setSubtitleTrack(id: Int) {}
     public func setSubtitleDelay(_ seconds: Double) {}
     public func setAudioDelay(_ seconds: Double) {}
-    public func addExternalSubtitle(url: URL) {}
+    public func replaceExternalSubtitle(url: URL) -> (tracks: [MediaTrack], loaded: Bool) { ([], false) }
     public func stop() {}
 }
 
@@ -434,22 +436,10 @@ public final class MPVBackend: PlayerProtocol {
     }
 
     public func loadExternalSubtitle(url: URL) {
-        driver.addExternalSubtitle(url: url)
-        if !externalSubtitleURLs.contains(url) {
-            externalSubtitleURLs.append(url)
-            let nextId = (subtitleTracks.map(\.id).max() ?? 0) + 1
-            subtitleTracks.append(
-                MediaTrack(
-                    id: nextId,
-                    kind: .subtitle,
-                    title: url.lastPathComponent,
-                    codec: url.pathExtension.lowercased(),
-                    isDefault: false,
-                    isSelected: true
-                )
-            )
-            onTracksChange?(audioTracks, subtitleTracks)
-        }
+        let result = driver.replaceExternalSubtitle(url: url)
+        externalSubtitleURLs = result.loaded ? [url] : []
+        subtitleTracks = result.tracks
+        onTracksChange?(audioTracks, subtitleTracks)
     }
 
     public func stop() {
@@ -460,6 +450,7 @@ public final class MPVBackend: PlayerProtocol {
         duration = 0
         audioTracks = []
         subtitleTracks = []
+        externalSubtitleURLs = []
         state = .idle
     }
 

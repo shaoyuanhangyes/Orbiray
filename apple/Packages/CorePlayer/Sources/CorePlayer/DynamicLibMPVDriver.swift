@@ -188,6 +188,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     private var lastSeekUptime: TimeInterval = 0
     private var lastObservedTimePos: Double?
     private var lastObservedDuration: Double?
+    private var transcodedSubtitleTempURLs: [URL] = []
 
     public init(candidatePaths: [String]? = nil, headlessMode: Bool = false) {
         let resolvedPaths = candidatePaths ?? LibMPVDynamicSymbols.defaultCandidatePaths()
@@ -228,10 +229,40 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             throw PlayerError.loadFailed("mpv_create() returned NULL")
         }
 
-        // 基本配置：硬解、ASS 特效字幕与网络缓冲
+        // 基本配置：全编码硬解、杜比视界/HDR 色彩管线、中文简体字幕字体与编码回退、网络缓冲
         _ = setOption(ctx, sym: sym, key: "hwdec", value: configuration.hwdec)
+        _ = setOption(ctx, sym: sym, key: "hwdec-codecs", value: "all")
+        _ = setOption(ctx, sym: sym, key: "audio-channels", value: "auto-safe")
+        if configuration.enableHDR {
+            _ = setOption(ctx, sym: sym, key: "target-colorspace-hint", value: "yes")
+            _ = setOption(ctx, sym: sym, key: "tone-mapping", value: "auto")
+            _ = setOption(ctx, sym: sym, key: "hdr-compute-peak", value: configuration.targetPeakAuto ? "yes" : "no")
+        }
+        let resolvedSubFont = Self.prepareSubtitleFontConfiguration()
         _ = setOption(ctx, sym: sym, key: "sub-ass", value: "yes")
+        // On macOS CoreText can select an unreadable PingFangUI file for missing
+        // glyphs. sub-font alone does not affect ASS styles. Override only Fontname.
+        #if os(macOS)
+        if resolvedSubFont.fontsDirectoryPath != nil {
+            _ = setOption(ctx, sym: sym, key: "sub-ass-override", value: "yes")
+            _ = setOption(ctx, sym: sym, key: "sub-ass-style-overrides",
+                          value: "Fontname=" + resolvedSubFont.familyName)
+        } else {
+            _ = setOption(ctx, sym: sym, key: "sub-ass-override", value: "no")
+        }
+        #else
         _ = setOption(ctx, sym: sym, key: "sub-ass-override", value: "no")
+        #endif
+        _ = setOption(ctx, sym: sym, key: "sub-font", value: resolvedSubFont.familyName)
+        _ = setOption(ctx, sym: sym, key: "osd-font", value: resolvedSubFont.familyName)
+        if let fontsDir = resolvedSubFont.fontsDirectoryPath {
+            _ = setOption(ctx, sym: sym, key: "sub-fonts-dir", value: fontsDir)
+        }
+        _ = setOption(ctx, sym: sym, key: "sub-font-provider", value: "auto")
+        _ = setOption(ctx, sym: sym, key: "sub-codepage", value: "utf8:gb18030")
+        _ = setOption(ctx, sym: sym, key: "sub-auto", value: "no")
+        _ = setOption(ctx, sym: sym, key: "sub-fix-timing", value: "yes")
+        _ = setOption(ctx, sym: sym, key: "embeddedfonts", value: "yes")
         _ = setOption(ctx, sym: sym, key: "keep-open", value: "yes")
         _ = setOption(ctx, sym: sym, key: "cache", value: "yes")
         _ = setOption(ctx, sym: sym, key: "demuxer-readahead-secs", value: String(Int(configuration.cacheSeconds)))
@@ -344,7 +375,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         if let initialTime = getDoubleProperty(ctx, sym: sym, key: "time-pos"), initialTime.isFinite, initialTime >= 0 {
             lastObservedTimePos = initialTime
         }
-        updateVideoAspect(ctx, sym: sym)
+        updateVideoAspect()
         self.lastLoadedVideoCodec = getStringProperty(ctx, sym: sym, key: "video-codec")
         self.lastLoadedWidth = Int(getDoubleProperty(ctx, sym: sym, key: "width") ?? 0)
         self.lastLoadedHeight = Int(getDoubleProperty(ctx, sym: sym, key: "height") ?? 0)
@@ -419,12 +450,19 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         return getStringProperty(ctx, sym: sym, key: name)
     }
 
-    private func updateVideoAspect(_ ctx: OpaquePointer, sym: LibMPVDynamicSymbols) {
+    public func queryPresentationSize() -> CGSize? {
+        guard let sym = symbols, let ctx = mpvHandle,
+              let width = getDoubleProperty(ctx, sym: sym, key: "dwidth"),
+              let height = getDoubleProperty(ctx, sym: sym, key: "dheight"),
+              width > 0, height > 0 else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    private func updateVideoAspect() {
         #if os(macOS)
         guard let view = attachedMetalLayer?.superlayer?.delegate as? MetalHostNSView,
-              let width = getDoubleProperty(ctx, sym: sym, key: "dwidth"),
-              let height = getDoubleProperty(ctx, sym: sym, key: "dheight"), height > 0 else { return }
-        view.setVideoAspect(width / height)
+              let size = queryPresentationSize() else { return }
+        view.setVideoAspect(size.width / size.height)
         #endif
     }
 
@@ -441,7 +479,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
                 }
                 pendingEndFileEvent = nil
             case MPVEventID.videoReconfig.rawValue, MPVEventID.playbackRestart.rawValue:
-                updateVideoAspect(ctx, sym: sym)
+                updateVideoAspect()
                 if ev.eventId == MPVEventID.playbackRestart.rawValue { isSeekPending = false }
             case MPVEventID.seek.rawValue:
                 isSeekPending = true
@@ -552,10 +590,22 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         _ = setProperty(ctx, sym: sym, key: "audio-delay", value: String(format: "%.3f", seconds))
     }
 
-    public func addExternalSubtitle(url: URL) {
-        guard let sym = symbols, let ctx = mpvHandle else { return }
-        let target = url.isFileURL ? url.path : url.absoluteString
-        _ = runCommand(ctx, sym: sym, args: ["sub-add", target, "select"])
+    public func replaceExternalSubtitle(url: URL) -> (tracks: [MediaTrack], loaded: Bool) {
+        guard let sym = symbols, let ctx = mpvHandle else { return ([], false) }
+        let count = Int(getStringProperty(ctx, sym: sym, key: "track-list/count") ?? "") ?? 0
+        for i in (0..<count).reversed() {
+            let path = "track-list/\(i)"
+            guard getStringProperty(ctx, sym: sym, key: "\(path)/type") == "sub",
+                  getFlagProperty(ctx, sym: sym, key: "\(path)/external"),
+                  let id = getStringProperty(ctx, sym: sym, key: "\(path)/id") else { continue }
+            guard runCommand(ctx, sym: sym, args: ["sub-remove", id]) >= 0 else {
+                return (parseTrackList(ctx, sym: sym).1, false)
+            }
+        }
+        let prepared = prepareUTF8SubtitleIfNeeded(url)
+        let target = prepared.isFileURL ? prepared.path : prepared.absoluteString
+        let status = runCommand(ctx, sym: sym, args: ["sub-add", target, "select", "外挂 · " + url.lastPathComponent])
+        return (parseTrackList(ctx, sym: sym).1, status >= 0)
     }
 
     public func stop() {
@@ -564,6 +614,67 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         sym.terminateDestroy(ctx)
         mpvHandle = nil
         resetPlaybackTrackingState()
+        cleanupTranscodedSubtitles()
+    }
+
+    /// 检测本地外挂字幕编码（GB18030/GBK/Big5/UTF-16），若非标准 UTF-8 则自动转为 UTF-8 临时文件，
+    /// 彻底避免简体中文字幕出现乱码或豆腐块（□□□）。
+    public func prepareUTF8SubtitleIfNeeded(_ url: URL) -> URL {
+        guard url.isFileURL,
+              let rawData = try? Data(contentsOf: url),
+              !rawData.isEmpty else {
+            return url
+        }
+        // 已是合法 UTF-8（含可选 UTF-8 BOM）则直接加载
+        if String(data: rawData, encoding: .utf8) != nil {
+            return url
+        }
+
+        let hasUTF16LEBOM = rawData.count >= 2 && rawData[0] == 0xFF && rawData[1] == 0xFE
+        let hasUTF16BEBOM = rawData.count >= 2 && rawData[0] == 0xFE && rawData[1] == 0xFF
+        let hasNullByte = rawData.prefix(256).contains(0x00)
+
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        let big5 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.big5.rawValue)
+            )
+        )
+
+        var candidateEncodings: [String.Encoding] = []
+        if hasUTF16LEBOM || hasUTF16BEBOM || hasNullByte {
+            candidateEncodings.append(contentsOf: [.utf16, .utf16LittleEndian, .utf16BigEndian])
+        }
+        candidateEncodings.append(contentsOf: [gb18030, big5])
+
+        guard let decoded = candidateEncodings.lazy.compactMap({ String(data: rawData, encoding: $0) }).first,
+              let utf8Data = decoded.data(using: .utf8) else {
+            return url
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-subtitles", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let ext = url.pathExtension.isEmpty ? "srt" : url.pathExtension
+        let tempURL = tempDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        do {
+            try utf8Data.write(to: tempURL, options: .atomic)
+            transcodedSubtitleTempURLs.append(tempURL)
+            return tempURL
+        } catch {
+            return url
+        }
+    }
+
+    private func cleanupTranscodedSubtitles() {
+        for tempURL in transcodedSubtitleTempURLs {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+        transcodedSubtitleTempURLs.removeAll()
     }
 
     // MARK: - Helpers
@@ -682,5 +793,44 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             }
         }
         return (audio, subs)
+    }
+
+    /// 准备 libmpv / libass 简体中文字体配置：
+    /// 在 macOS 上将系统自带的物理 CJK 字体（Hiragino Sans GB / STHeiti Medium）软链至独立缓存目录供 `sub-fonts-dir` 直接加载，
+    /// 避免 PingFang SC 移至私有 Asset 目录或 fontconfig 未命中导致的中英双语字幕简体中文显示为方块。
+    public static func prepareSubtitleFontConfiguration() -> (familyName: String, fontsDirectoryPath: String?) {
+        #if os(macOS)
+        let fm = FileManager.default
+        let candidates: [(path: String, family: String)] = [
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", "Hiragino Sans GB"),
+            ("/System/Library/Fonts/STHeiti Medium.ttc", "Heiti SC"),
+            ("/System/Library/Fonts/STHeiti Light.ttc", "Heiti SC")
+        ]
+        let existing = candidates.filter { fm.fileExists(atPath: $0.path) }
+        guard let primary = existing.first else {
+            return ("PingFang SC", nil)
+        }
+
+        let cacheRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        let fontsDir = cacheRoot
+            .appendingPathComponent("Orbiray", isDirectory: true)
+            .appendingPathComponent("sub-fonts", isDirectory: true)
+        do {
+            try fm.createDirectory(at: fontsDir, withIntermediateDirectories: true)
+            for item in existing {
+                let srcURL = URL(fileURLWithPath: item.path)
+                let dstURL = fontsDir.appendingPathComponent(srcURL.lastPathComponent)
+                if !fm.fileExists(atPath: dstURL.path) {
+                    try? fm.removeItem(at: dstURL)
+                    try fm.createSymbolicLink(at: dstURL, withDestinationURL: srcURL)
+                }
+            }
+            return (primary.family, fontsDir.path)
+        } catch {
+            return (primary.family, "/System/Library/Fonts")
+        }
+        #else
+        return ("PingFang SC", nil)
+        #endif
     }
 }

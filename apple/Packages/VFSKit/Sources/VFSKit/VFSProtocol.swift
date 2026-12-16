@@ -89,7 +89,9 @@ public protocol VFSFileSystem: Sendable {
 
 public enum VFSMimeType {
     public static let videoExtensions: Set<String> = [
-        "mp4", "m4v", "mov", "mkv", "avi", "webm", "ts", "m2ts", "flv", "wmv", "rmvb", "mpg", "mpeg", "m3u8"
+        "mp4", "m4v", "mov", "mkv", "avi", "webm", "ts", "m2ts", "mts",
+        "flv", "f4v", "wmv", "asf", "rm", "rmvb", "mpg", "mpeg", "vob",
+        "ogm", "ogv", "3gp", "divx", "iso", "m3u8"
     ]
 
     public static func forFilename(_ name: String) -> String {
@@ -98,8 +100,14 @@ public enum VFSMimeType {
         case "mov": return "video/quicktime"
         case "mkv": return "video/x-matroska"
         case "webm": return "video/webm"
-        case "ts", "m2ts": return "video/mp2t"
-        case "avi": return "video/x-msvideo"
+        case "ts", "m2ts", "mts": return "video/mp2t"
+        case "avi", "divx": return "video/x-msvideo"
+        case "flv", "f4v": return "video/x-flv"
+        case "wmv", "asf": return "video/x-ms-wmv"
+        case "mpg", "mpeg", "vob": return "video/mpeg"
+        case "rm", "rmvb": return "application/vnd.rn-realmedia-vbr"
+        case "ogm", "ogv": return "video/ogg"
+        case "3gp": return "video/3gpp"
         case "m3u8": return "application/vnd.apple.mpegurl"
         case "srt": return "application/x-subrip"
         case "ass", "ssa": return "text/x-ssa"

@@ -13,6 +13,19 @@ public struct FileBrowserView: View {
     public let onNavigateUp: () -> Void
     public let onPlayFile: (VFSEntry) -> Void
     public let onPickLocalFolder: (() -> Void)?
+    public let onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)?
+    public let onLoadSiblingPoster: ((VFSEntry) async -> Data?)?
+    public let onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)?
+    public let onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)?
+    public let onSearchMetadataCandidates: ((String, String) async -> [MetadataSearchCandidate])?
+    public let onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)?
+    public let onInvalidateMetadata: ((VFSEntry) async -> Void)?
+
+    @State private var selectedEntry: VFSEntry?
+    @State private var isAutoEnteredDetail: Bool = false
+    @State private var isGridView: Bool = true
+    @State private var entryCardInfos: [String: FolderPosterCardInfo] = [:]
+    @State private var editingMetadataEntry: VFSEntry?
 
     public init(
         title: String = "文件直连",
@@ -23,7 +36,14 @@ public struct FileBrowserView: View {
         onOpenDirectory: @escaping (VFSEntry) -> Void,
         onNavigateUp: @escaping () -> Void,
         onPlayFile: @escaping (VFSEntry) -> Void,
-        onPickLocalFolder: (() -> Void)? = nil
+        onPickLocalFolder: (() -> Void)? = nil,
+        onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)? = nil,
+        onLoadSiblingPoster: ((VFSEntry) async -> Data?)? = nil,
+        onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)? = nil,
+        onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)? = nil,
+        onSearchMetadataCandidates: ((String, String) async -> [MetadataSearchCandidate])? = nil,
+        onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)? = nil,
+        onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil
     ) {
         self.title = title
         self.entries = entries
@@ -34,50 +54,229 @@ public struct FileBrowserView: View {
         self.onNavigateUp = onNavigateUp
         self.onPlayFile = onPlayFile
         self.onPickLocalFolder = onPickLocalFolder
+        self.onLoadEntryMetadata = onLoadEntryMetadata
+        self.onLoadSiblingPoster = onLoadSiblingPoster
+        self.onLoadCardInfo = onLoadCardInfo
+        self.onLoadEpisodeStill = onLoadEpisodeStill
+        self.onSearchMetadataCandidates = onSearchMetadataCandidates
+        self.onApplyMetadataCandidate = onApplyMetadataCandidate
+        self.onInvalidateMetadata = onInvalidateMetadata
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
+        DetailSlide(visible: selectedEntry != nil) {
+            directoryListView
+        } detail: {
+            if let entry = selectedEntry {
+                let folderName = currentPath.split(separator: "/").last.map(String.init) ?? title
+                VideoEntryDetailView(
+                    entry: entry,
+                    siblingEntries: entries,
+                    sourceLabel: "本机",
+                    folderTitle: folderName,
+                    onBack: {
+                        let shouldPopDir = isAutoEnteredDetail
+                        selectedEntry = nil
+                        isAutoEnteredDetail = false
+                        if shouldPopDir && !currentPath.isEmpty {
+                            onNavigateUp()
+                        }
+                    },
+                    onPlay: { chosen in
+                        onPlayFile(chosen)
+                    },
+                    onLoadMetadata: onLoadEntryMetadata,
+                    onLoadSiblingPoster: onLoadSiblingPoster,
+                    onLoadEpisodeStill: onLoadEpisodeStill,
+                    onSearchMetadataCandidates: onSearchMetadataCandidates,
+                    onApplyMetadataCandidate: onApplyMetadataCandidate,
+                    onInvalidateMetadata: onInvalidateMetadata
+                )
+            }
+        }
+        .sheet(item: $editingMetadataEntry) { targetEntry in
+            MetadataMatchEditorSheet(
+                entry: targetEntry,
+                onSearch: { keyword, filter in
+                    await onSearchMetadataCandidates?(keyword, filter) ?? []
+                },
+                onSelectCandidate: { candidate in
+                    let updated = await onApplyMetadataCandidate?(candidate, targetEntry)
+                    if let updated {
+                        entryCardInfos[targetEntry.relativePath] = FolderPosterCardInfo(
+                            posterData: updated.posterData ?? updated.backdropData,
+                            year: updated.year,
+                            displayTitle: updated.displayTitle
+                        )
+                    }
+                    guard updated != nil else { return false }
+                    editingMetadataEntry = nil
+                    return true
+                },
+                onCancel: {
+                    editingMetadataEntry = nil
+                }
+            )
+        }
+        .onChange(of: currentPath) { _, _ in
+            selectedEntry = nil
+            isAutoEnteredDetail = false
+        }
+        .onChange(of: entries) { _, newEntries in
+            autoEnterDetailIfSingleItemFolder(newEntries)
+        }
+        // The directory listing can arrive before poster indexing finishes.
+        .onChange(of: isLoading) { _, loading in
+            if !loading { autoEnterDetailIfSingleItemFolder(entries) }
+        }
+        .onAppear {
+            autoEnterDetailIfSingleItemFolder(entries)
+        }
+    }
+
+    private func autoEnterDetailIfSingleItemFolder(_ list: [VFSEntry]) {
+        guard !isLoading, selectedEntry == nil, !currentPath.isEmpty else { return }
+        if let primaryVideo = FolderPosterGridHelper.autoDetailPrimaryVideo(in: list) {
+            isAutoEnteredDetail = true
+            selectedEntry = primaryVideo
+        }
+    }
+
+    private var displayEntries: [VFSEntry] {
+        entries.filter { $0.isDirectory || $0.isPlayableVideo }
+    }
+
+    private var directoryListView: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
                 if !currentPath.isEmpty {
                     Button(action: onNavigateUp) {
-                        Label("上一级", systemImage: "chevron.left")
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.75))
+                            Text(currentPath.split(separator: "/").last.map(String.init) ?? title)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.94))
+                                .lineLimit(1)
+                        }
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.94))
                 }
-                Text(currentPath.isEmpty ? title : "/\(currentPath)")
-                    .font(.headline)
-                    .lineLimit(1)
+
                 Spacer()
-                if let onPickLocalFolder {
-                    Button("选择目录", action: onPickLocalFolder)
+
+                HStack(spacing: 14) {
+                    if let onPickLocalFolder {
+                        Button("选择目录", action: onPickLocalFolder)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    Button {
+                        isGridView.toggle()
+                    } label: {
+                        Image(systemName: isGridView ? "list.bullet" : "square.grid.2x2")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal)
-            .padding(.top, 12)
+            .padding(.horizontal, 18)
+            .frame(height: 38)
+            .background(Color(white: 0.08))
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
+            }
 
             if let errorMessage {
                 Text(errorMessage)
                     .font(.callout)
-                    .foregroundStyle(.red)
-                    .padding(.horizontal)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
             }
 
             if isLoading {
                 ProgressView("加载目录中…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if entries.isEmpty {
+            } else if displayEntries.isEmpty {
                 ContentUnavailableView(
                     "空目录",
                     systemImage: "folder",
-                    description: Text("选择本地文件夹或配置媒体源后即可直连播放。")
+                    description: Text("选择本地文件夹或配置媒体源后即可浏览海报与播放。")
                 )
+            } else if isGridView {
+                ScrollView {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 148, maximum: 176), spacing: 18)],
+                        alignment: .leading,
+                        spacing: 22
+                    ) {
+                        ForEach(displayEntries) { entry in
+                            FolderPosterCard(
+                                entry: entry,
+                                cardInfo: entryCardInfos[entry.relativePath]
+                            )
+                            .onTapGesture {
+                                if entry.isDirectory {
+                                    onOpenDirectory(entry)
+                                } else if entry.isPlayableVideo {
+                                    isAutoEnteredDetail = false
+                                    selectedEntry = entry
+                                }
+                            }
+                            .contextMenu {
+                                let isCollection = entryCardInfos[entry.relativePath]?.isCollectionFolder == true
+                                if !isCollection, onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
+                                    Button {
+                                        editingMetadataEntry = entry
+                                    } label: {
+                                        Label("修改元数据 / 重新匹配…", systemImage: "magnifyingglass")
+                                    }
+                                }
+                                if !isCollection, let onInvalidateMetadata {
+                                    Button {
+                                        Task {
+                                            await onInvalidateMetadata(entry)
+                                            entryCardInfos.removeValue(forKey: entry.relativePath)
+                                            if let infoLoader = onLoadCardInfo {
+                                                entryCardInfos[entry.relativePath] = await infoLoader(entry)
+                                            } else if let loader = onLoadSiblingPoster,
+                                                      let data = await loader(entry) {
+                                                entryCardInfos[entry.relativePath] = FolderPosterCardInfo(posterData: data)
+                                            }
+                                        }
+                                    } label: {
+                                        Label("清除缓存并重新刮削", systemImage: "arrow.clockwise")
+                                    }
+                                }
+                            }
+                            .task(id: entry.relativePath) {
+                                guard entryCardInfos[entry.relativePath] == nil else { return }
+                                if let infoLoader = onLoadCardInfo {
+                                    entryCardInfos[entry.relativePath] = await infoLoader(entry)
+                                } else if let loader = onLoadSiblingPoster,
+                                          let data = await loader(entry) {
+                                    entryCardInfos[entry.relativePath] = FolderPosterCardInfo(posterData: data)
+                                }
+                            }
+                        }
+                    }
+                    .padding(22)
+                }
             } else {
                 List(entries) { entry in
                     Button {
                         if entry.isDirectory {
                             onOpenDirectory(entry)
-                        } else {
-                            onPlayFile(entry)
+                        } else if entry.isPlayableVideo {
+                            isAutoEnteredDetail = false
+                            selectedEntry = entry
                         }
                     } label: {
                         HStack(spacing: 12) {
@@ -93,9 +292,10 @@ public struct FileBrowserView: View {
                                 }
                             }
                             Spacer()
-                            if entry.isPlayableVideo {
-                                Image(systemName: "play.circle")
-                                    .foregroundStyle(.secondary)
+                            if entry.isDirectory || entry.isPlayableVideo {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
                             }
                         }
                     }
@@ -103,6 +303,7 @@ public struct FileBrowserView: View {
                 }
             }
         }
+        .background(Color(white: 0.08))
     }
 }
 
@@ -117,6 +318,7 @@ public struct SettingsView: View {
     public let mpvAvailable: Bool
     public let pendingOfflineEventsCount: Int
     public let conflicts: [ProgressConflictRecord]
+    public let onRestoreSession: (() -> Void)?
     public let onLogin: (String, String) -> Void
     public let onRegister: (String, String) -> Void
     public let onLogout: () -> Void
@@ -124,9 +326,15 @@ public struct SettingsView: View {
     public let onResolveConflictUseServer: (String) -> Void
     public let onResolveConflictForceLocal: (ProgressConflictRecord) -> Void
     public let onResetServerURL: () -> Void
+    public let hasSavedTMDBAPIKey: Bool
+    public let metadataCacheSummary: String
+    public let onSaveTMDBAPIKey: (String) -> Void
+    public let onClearTMDBAPIKey: () -> Void
+    public let onClearMetadataCache: () -> Void
 
     @State private var usernameInput: String = ""
     @State private var passwordInput: String = ""
+    @State private var tmdbAPIKeyInput: String = ""
 
     public init(
         serverBaseURL: Binding<String>,
@@ -139,13 +347,19 @@ public struct SettingsView: View {
         mpvAvailable: Bool,
         pendingOfflineEventsCount: Int,
         conflicts: [ProgressConflictRecord] = [],
+        onRestoreSession: (() -> Void)? = nil,
         onLogin: @escaping (String, String) -> Void = { _, _ in },
         onRegister: @escaping (String, String) -> Void = { _, _ in },
         onLogout: @escaping () -> Void = {},
         onSyncNow: @escaping () -> Void,
         onResolveConflictUseServer: @escaping (String) -> Void = { _ in },
         onResolveConflictForceLocal: @escaping (ProgressConflictRecord) -> Void = { _ in },
-        onResetServerURL: @escaping () -> Void = {}
+        onResetServerURL: @escaping () -> Void = {},
+        hasSavedTMDBAPIKey: Bool = false,
+        metadataCacheSummary: String = "尚未缓存影片元数据",
+        onSaveTMDBAPIKey: @escaping (String) -> Void = { _ in },
+        onClearTMDBAPIKey: @escaping () -> Void = {},
+        onClearMetadataCache: @escaping () -> Void = {}
     ) {
         self._serverBaseURL = serverBaseURL
         self._preferNativeDolbyMode = preferNativeDolbyMode
@@ -157,6 +371,7 @@ public struct SettingsView: View {
         self.mpvAvailable = mpvAvailable
         self.pendingOfflineEventsCount = pendingOfflineEventsCount
         self.conflicts = conflicts
+        self.onRestoreSession = onRestoreSession
         self.onLogin = onLogin
         self.onRegister = onRegister
         self.onLogout = onLogout
@@ -164,6 +379,11 @@ public struct SettingsView: View {
         self.onResolveConflictUseServer = onResolveConflictUseServer
         self.onResolveConflictForceLocal = onResolveConflictForceLocal
         self.onResetServerURL = onResetServerURL
+        self.hasSavedTMDBAPIKey = hasSavedTMDBAPIKey
+        self.metadataCacheSummary = metadataCacheSummary
+        self.onSaveTMDBAPIKey = onSaveTMDBAPIKey
+        self.onClearTMDBAPIKey = onClearTMDBAPIKey
+        self.onClearMetadataCache = onClearMetadataCache
     }
 
     public var body: some View {
@@ -189,6 +409,9 @@ public struct SettingsView: View {
                         .foregroundStyle(isRealtimeSyncConnected ? .green : .secondary)
                     }
                 } else {
+                    if let onRestoreSession {
+                        Button("从钥匙串恢复登录", action: onRestoreSession).disabled(isAuthBusy)
+                    }
                     TextField("用户名", text: $usernameInput)
                         .adaptiveTextFieldStyle()
                     SecureField("密码（至少 8 位）", text: $passwordInput)
@@ -263,6 +486,44 @@ public struct SettingsView: View {
                 }
             }
 
+            Section("TMDB 元数据刮削与本地缓存（保存在用户数据目录）") {
+                SecureField(
+                    hasSavedTMDBAPIKey ? "已保存在 Keychain（输入新 Key 可覆盖）" : "输入 TMDB API Key 或 Read Access Token",
+                    text: $tmdbAPIKeyInput
+                )
+                .adaptiveTextFieldStyle()
+
+                HStack(spacing: 12) {
+                    Button("保存 TMDB Key") {
+                        let key = tmdbAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !key.isEmpty {
+                            onSaveTMDBAPIKey(key)
+                            tmdbAPIKeyInput = ""
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(tmdbAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if hasSavedTMDBAPIKey {
+                        Button("清除 Key", role: .destructive, action: onClearTMDBAPIKey)
+                            .buttonStyle(.bordered)
+                    }
+                }
+
+                HStack {
+                    Text(metadataCacheSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("清空缓存", action: onClearMetadataCache)
+                        .buttonStyle(.bordered)
+                }
+
+                Text("刮削的海报、背景图、评分与演员表均持久化保存在本机用户数据目录，二次打开零网络秒加载。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("服务端地址（高级）") {
                 HStack {
                     TextField("API 基址", text: $serverBaseURL)
@@ -294,7 +555,7 @@ public struct SettingsView: View {
     }
 }
 
-private extension View {
+extension View {
     @ViewBuilder
     func adaptiveTextFieldStyle() -> some View {
         #if os(tvOS)

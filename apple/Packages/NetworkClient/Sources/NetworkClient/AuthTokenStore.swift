@@ -1,5 +1,8 @@
 import Foundation
 import Security
+#if os(macOS)
+import LocalAuthentication
+#endif
 
 public struct StoredAuthSession: Codable, Equatable, Sendable {
     public let userId: String
@@ -46,7 +49,25 @@ public final class KeychainAuthTokenStore: AuthTokenStoreProtocol, @unchecked Se
     }
 
     public func load() throws -> StoredAuthSession? {
-        let query: [String: Any] = [
+        try read(interactive: true)
+    }
+
+    #if os(macOS)
+    /// The macOS login keychain uses legacy ACLs. Scope the interaction flag to
+    /// this synchronous read and restore the prior setting before any await.
+    @MainActor public func loadSilently() throws -> StoredAuthSession? {
+        var allowed: DarwinBoolean = true
+        guard SecKeychainGetUserInteractionAllowed(&allowed) == errSecSuccess,
+              SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
+            throw AuthTokenStoreError.keychainFailure(errSecInteractionNotAllowed)
+        }
+        defer { SecKeychainSetUserInteractionAllowed(allowed.boolValue) }
+        return try read(interactive: false)
+    }
+    #endif
+
+    private func read(interactive: Bool) throws -> StoredAuthSession? {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
@@ -54,6 +75,13 @@ public final class KeychainAuthTokenStore: AuthTokenStoreProtocol, @unchecked Se
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
 
+        #if os(macOS)
+        if !interactive {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
+        #endif
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound {

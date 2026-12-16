@@ -34,6 +34,8 @@ public struct MediaSourcesView: View {
     public let isSignedIn: Bool
     public let sources: [MediaSourceRowViewModel]
     public let networkSources: [NetworkMediaSourceConfig]
+    public let networkScanSummaries: [String: String]
+    public let scanningNetworkSourceIDs: Set<String>
     public let isBusy: Bool
     public let statusMessage: String?
     public let errorMessage: String?
@@ -52,12 +54,20 @@ public struct MediaSourcesView: View {
     public let onSaveNetworkSource: (NetworkMediaSourceConfig, NetworkSourceSecret?, Bool) -> Void
     public let onDeleteNetworkSource: (String) -> Void
     public let onConnectNetworkSource: (NetworkMediaSourceConfig) -> Void
+    public let onScanNetworkSource: (String) -> Void
     public let onOpenRemoteDirectory: (VFSEntry) -> Void
     public let onPlayRemoteEntry: (VFSEntry) -> Void
     public let onNavigateRemoteUp: () -> Void
     public let onSelectRemoteBreadcrumb: (Int) -> Void
     public let onRefreshRemoteDirectory: () -> Void
     public let onCloseRemoteBrowser: () -> Void
+    public let onLoadRemoteEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)?
+    public let onLoadSiblingPoster: ((VFSEntry) async -> Data?)?
+    public let onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)?
+    public let onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)?
+    public let onSearchMetadataCandidates: ((String, String) async -> [MetadataSearchCandidate])?
+    public let onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)?
+    public let onInvalidateMetadata: ((VFSEntry) async -> Void)?
 
     @State private var isPresentingEditor = false
     @State private var editingNetworkSource: NetworkMediaSourceConfig?
@@ -66,6 +76,8 @@ public struct MediaSourcesView: View {
         isSignedIn: Bool,
         sources: [MediaSourceRowViewModel],
         networkSources: [NetworkMediaSourceConfig] = [],
+        networkScanSummaries: [String: String] = [:],
+        scanningNetworkSourceIDs: Set<String> = [],
         isBusy: Bool = false,
         statusMessage: String? = nil,
         errorMessage: String? = nil,
@@ -84,16 +96,26 @@ public struct MediaSourcesView: View {
         onSaveNetworkSource: @escaping (NetworkMediaSourceConfig, NetworkSourceSecret?, Bool) -> Void = { _, _, _ in },
         onDeleteNetworkSource: @escaping (String) -> Void = { _ in },
         onConnectNetworkSource: @escaping (NetworkMediaSourceConfig) -> Void = { _ in },
+        onScanNetworkSource: @escaping (String) -> Void = { _ in },
         onOpenRemoteDirectory: @escaping (VFSEntry) -> Void = { _ in },
         onPlayRemoteEntry: @escaping (VFSEntry) -> Void = { _ in },
         onNavigateRemoteUp: @escaping () -> Void = {},
         onSelectRemoteBreadcrumb: @escaping (Int) -> Void = { _ in },
         onRefreshRemoteDirectory: @escaping () -> Void = {},
-        onCloseRemoteBrowser: @escaping () -> Void = {}
+        onCloseRemoteBrowser: @escaping () -> Void = {},
+        onLoadRemoteEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)? = nil,
+        onLoadSiblingPoster: ((VFSEntry) async -> Data?)? = nil,
+        onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)? = nil,
+        onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)? = nil,
+        onSearchMetadataCandidates: ((String, String) async -> [MetadataSearchCandidate])? = nil,
+        onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)? = nil,
+        onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil
     ) {
         self.isSignedIn = isSignedIn
         self.sources = sources
         self.networkSources = networkSources
+        self.networkScanSummaries = networkScanSummaries
+        self.scanningNetworkSourceIDs = scanningNetworkSourceIDs
         self.isBusy = isBusy
         self.statusMessage = statusMessage
         self.errorMessage = errorMessage
@@ -112,12 +134,20 @@ public struct MediaSourcesView: View {
         self.onSaveNetworkSource = onSaveNetworkSource
         self.onDeleteNetworkSource = onDeleteNetworkSource
         self.onConnectNetworkSource = onConnectNetworkSource
+        self.onScanNetworkSource = onScanNetworkSource
         self.onOpenRemoteDirectory = onOpenRemoteDirectory
         self.onPlayRemoteEntry = onPlayRemoteEntry
         self.onNavigateRemoteUp = onNavigateRemoteUp
         self.onSelectRemoteBreadcrumb = onSelectRemoteBreadcrumb
         self.onRefreshRemoteDirectory = onRefreshRemoteDirectory
         self.onCloseRemoteBrowser = onCloseRemoteBrowser
+        self.onLoadRemoteEntryMetadata = onLoadRemoteEntryMetadata
+        self.onLoadSiblingPoster = onLoadSiblingPoster
+        self.onLoadCardInfo = onLoadCardInfo
+        self.onLoadEpisodeStill = onLoadEpisodeStill
+        self.onSearchMetadataCandidates = onSearchMetadataCandidates
+        self.onApplyMetadataCandidate = onApplyMetadataCandidate
+        self.onInvalidateMetadata = onInvalidateMetadata
     }
 
     public var body: some View {
@@ -134,7 +164,14 @@ public struct MediaSourcesView: View {
                     onNavigateUp: onNavigateRemoteUp,
                     onSelectBreadcrumb: onSelectRemoteBreadcrumb,
                     onRefresh: onRefreshRemoteDirectory,
-                    onClose: onCloseRemoteBrowser
+                    onClose: onCloseRemoteBrowser,
+                    onLoadEntryMetadata: onLoadRemoteEntryMetadata,
+                    onLoadSiblingPoster: onLoadSiblingPoster,
+                    onLoadCardInfo: onLoadCardInfo,
+                    onLoadEpisodeStill: onLoadEpisodeStill,
+                    onSearchMetadataCandidates: onSearchMetadataCandidates,
+                    onApplyMetadataCandidate: onApplyMetadataCandidate,
+                    onInvalidateMetadata: onInvalidateMetadata
                 )
             } else {
                 sourceManagementList
@@ -242,12 +279,21 @@ public struct MediaSourcesView: View {
                                                     .foregroundStyle(.secondary)
                                             }
                                             Spacer()
+                                            if scanningNetworkSourceIDs.contains(src.id) {
+                                                ProgressView().controlSize(.small)
+                                            }
                                         }
 
                                         Text(src.displayAddress)
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+
+                                        if let summary = networkScanSummaries[src.id] {
+                                            Text(summary)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                     .contentShape(Rectangle())
                                 }
@@ -261,6 +307,16 @@ public struct MediaSourcesView: View {
                                         Label("连接浏览", systemImage: "arrow.right.circle.fill")
                                     }
                                     .buttonStyle(.borderedProminent)
+
+                                    if isSignedIn {
+                                        Button {
+                                            onScanNetworkSource(src.id)
+                                        } label: {
+                                            Label(networkScanSummaries[src.id] == nil ? "扫描入库" : "再次扫描", systemImage: "magnifyingglass")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .disabled(scanningNetworkSourceIDs.contains(src.id))
+                                    }
 
                                     Button {
                                         editingNetworkSource = src

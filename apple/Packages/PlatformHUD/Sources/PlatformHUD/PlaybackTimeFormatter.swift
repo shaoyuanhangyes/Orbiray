@@ -75,7 +75,7 @@ public final class HUDVisibilityController: ObservableObject {
     public func scheduleAutoHide(isPlaying: Bool, isFullScreen: Bool = false) {
         hideTask?.cancel()
         guard isPlaying || isFullScreen else { return }
-        let delayNs = UInt64(max(0.5, autoHideDelay) * 1_000_000_000)
+        let delayNs = UInt64((isFullScreen ? 0.5 : max(0.5, autoHideDelay)) * 1_000_000_000)
         hideTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled, let self, !self.isInteractionLocked else { return }

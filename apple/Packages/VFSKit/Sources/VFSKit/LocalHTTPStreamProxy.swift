@@ -467,7 +467,10 @@ public actor LocalHTTPStreamProxy {
         await resource.beginNewRequest(onCancelled: {
             connection.cancel()
         }) { gen in
-            await self.sendHeaderAsync(on: connection, status: status, headers: finalResponseHeaders)
+            guard await self.sendHeaderAsync(on: connection, status: status, headers: finalResponseHeaders) else {
+                connection.cancel()
+                return
+            }
             var cursor = targetRange.start
             let endInclusive = targetRange.end
 
@@ -495,7 +498,7 @@ public actor LocalHTTPStreamProxy {
                         connection.cancel()
                         return
                     }
-                    let sentOK = await self.sendBodyChunkAsync(on: connection, data: chunk)
+                    let sentOK = await self.sendChunkAsync(on: connection, data: chunk)
                     if !sentOK {
                         connection.cancel()
                         return
@@ -547,21 +550,16 @@ public actor LocalHTTPStreamProxy {
         on connection: NWConnection,
         status: String,
         headers: [String: String]
-    ) async {
+    ) async -> Bool {
         var raw = "HTTP/1.1 \(status)\r\n"
         for (k, v) in headers {
             raw += "\(k): \(v)\r\n"
         }
         raw += "\r\n"
-        let data = Data(raw.utf8)
-        await withCheckedContinuation { continuation in
-            connection.send(content: data, isComplete: false, completion: .contentProcessed { _ in
-                continuation.resume()
-            })
-        }
+        return await sendChunkAsync(on: connection, data: Data(raw.utf8))
     }
 
-    private nonisolated func sendBodyChunkAsync(on connection: NWConnection, data: Data) async -> Bool {
+    private nonisolated func sendChunkAsync(on connection: NWConnection, data: Data) async -> Bool {
         await withCheckedContinuation { continuation in
             connection.send(content: data, isComplete: false, completion: .contentProcessed { error in
                 continuation.resume(returning: error == nil)

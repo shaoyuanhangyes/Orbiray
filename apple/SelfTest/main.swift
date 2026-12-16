@@ -56,7 +56,7 @@ private final class MockMPVDriver: MPVEngineDriver {
     func setSubtitleTrack(id: Int) {}
     func setSubtitleDelay(_ seconds: Double) {}
     func setAudioDelay(_ seconds: Double) {}
-    func addExternalSubtitle(url: URL) {}
+    func replaceExternalSubtitle(url: URL) -> (tracks: [MediaTrack], loaded: Bool) { ([], false) }
     func stop() { paused = true }
 }
 
@@ -408,7 +408,15 @@ struct OrbiraySelfTestMain {
             mpv.seek(to: 1.5, exact: true)
             mpv.setRate(1.25)
             mpv.setSubtitleDelay(0.2)
+            let embeddedCount = mpv.subtitleTracks.count
             mpv.loadExternalSubtitle(url: assURL)
+            let second = assURL.deletingLastPathComponent().appendingPathComponent("replacement.ass")
+            try FileManager.default.copyItem(at: assURL, to: second)
+            mpv.loadExternalSubtitle(url: second)
+            try expectEqual(mpv.subtitleTracks.count, embeddedCount + 1, "only one external track")
+            try expectEqual(mpv.subtitleTracks.filter(\.isSelected).map(\.title), ["外挂 · replacement.ass"], "actual MPV selection")
+            mpv.selectSubtitleTrack(id: -1)
+            try expect(!mpv.subtitleTracks.contains(where: \.isSelected), "subtitle off")
             mpv.stop()
             try expectEqual(mpv.state, .idle, "MPV stop() should reset to idle and release handle")
             print("       (dylib: \(driver.loadedDylibPath ?? "unknown"), api: \(driver.clientAPIVersion), 4K HEVC MKV+ASS load: \(loadMs) ms, clock advanced \(String(format: "%.2f", timeAtPlayStart))s -> \(String(format: "%.2f", timeAtPause))s)")

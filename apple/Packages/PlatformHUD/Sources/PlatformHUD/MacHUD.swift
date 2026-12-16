@@ -13,6 +13,7 @@ public struct MacHUD: View {
     @ObservedObject public var visibility: HUDVisibilityController
     public var isFullScreen: Bool
     public var onToggleFullScreen: (() -> Void)?
+    public var onLoadExternalSubtitle: (() -> Void)?
 
     @State private var isScrubbing = false
     @State private var scrubPosition: Double = 0
@@ -24,12 +25,14 @@ public struct MacHUD: View {
         visibility: HUDVisibilityController,
         title: String = "",
         isFullScreen: Bool = false,
-        onToggleFullScreen: (() -> Void)? = nil
+        onToggleFullScreen: (() -> Void)? = nil,
+        onLoadExternalSubtitle: (() -> Void)? = nil
     ) {
         self.controller = controller
         self.visibility = visibility
         self.isFullScreen = isFullScreen
         self.onToggleFullScreen = onToggleFullScreen
+        self.onLoadExternalSubtitle = onLoadExternalSubtitle
         _ = title
     }
 
@@ -136,14 +139,20 @@ public struct MacHUD: View {
                             .buttonStyle(.plain)
                             #if os(tvOS)
                             .sheet(isPresented: $showSettingsPopover) {
-                                TrackAndDelayPanel(controller: controller)
-                                    .padding()
+                                TrackAndDelayPanel(
+                                    controller: controller,
+                                    onLoadExternalSubtitle: onLoadExternalSubtitle
+                                )
+                                .padding()
                             }
                             #else
                             .popover(isPresented: $showSettingsPopover) {
-                                TrackAndDelayPanel(controller: controller)
-                                    .frame(width: 290)
-                                    .padding()
+                                TrackAndDelayPanel(
+                                    controller: controller,
+                                    onLoadExternalSubtitle: onLoadExternalSubtitle
+                                )
+                                .frame(width: 290)
+                                .padding()
                             }
                             #endif
 
@@ -237,9 +246,14 @@ public struct MacHUD: View {
 
 public struct TrackAndDelayPanel: View {
     @ObservedObject public var controller: PlayerSessionController
+    public var onLoadExternalSubtitle: (() -> Void)?
 
-    public init(controller: PlayerSessionController) {
+    public init(
+        controller: PlayerSessionController,
+        onLoadExternalSubtitle: (() -> Void)? = nil
+    ) {
         self.controller = controller
+        self.onLoadExternalSubtitle = onLoadExternalSubtitle
     }
 
     public var body: some View {
@@ -293,9 +307,21 @@ public struct TrackAndDelayPanel: View {
 
             Divider()
 
-            Text("字幕")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("字幕")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let onLoadExternalSubtitle {
+                    Button {
+                        onLoadExternalSubtitle()
+                    } label: {
+                        Label("加载外挂字幕…", systemImage: "plus.circle")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
 
             Button {
                 controller.selectSubtitleTrack(id: -1)
@@ -316,6 +342,9 @@ public struct TrackAndDelayPanel: View {
                 } label: {
                     HStack {
                         Text(track.title)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .help(track.title)
                         Spacer()
                         if track.isSelected {
                             Image(systemName: "checkmark")

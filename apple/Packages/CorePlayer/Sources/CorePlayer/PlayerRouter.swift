@@ -20,6 +20,8 @@ public final class PlayerSessionController: ObservableObject {
     @Published public private(set) var lastFallbackNotice: String?
     @Published public private(set) var currentMediaURL: URL?
 
+    private var currentHeaders: [String: String]?
+
     public let mpvBackend: MPVBackend
     public let avBackend: AVBackend
 
@@ -74,6 +76,7 @@ public final class PlayerSessionController: ObservableObject {
     ) async throws {
         lastFallbackNotice = nil
         currentMediaURL = url
+        currentHeaders = headers
         let resolvedHints = hints ?? MediaRoutingHints.inferred(from: url)
         let primary = Self.recommendedBackend(for: resolvedHints, mpvAvailable: mpvBackend.isAvailable)
         let fallback: PlayerBackendType = (primary == .avPlayer) ? .mpv : .avPlayer
@@ -177,6 +180,28 @@ public final class PlayerSessionController: ObservableObject {
     }
 
     public func loadExternalSubtitle(url: URL) {
+        if activeBackendType == .avPlayer, mpvBackend.isAvailable, let mediaURL = currentMediaURL {
+            // AVFoundation 无法直接渲染外挂 .srt/.ass，自动保留当前进度无缝切到 MPV 渲染中文字幕
+            let resumePos = currentTime
+            let wasPlaying = state.isPlaying
+            let savedHeaders = currentHeaders
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.avBackend.stop()
+                self.activeBackendType = .mpv
+                do {
+                    try await self.mpvBackend.load(url: mediaURL, startPosition: resumePos, headers: savedHeaders)
+                    self.mpvBackend.loadExternalSubtitle(url: url)
+                    self.syncStateFromActivePlayer()
+                    if wasPlaying {
+                        self.play()
+                    }
+                } catch {
+                    self.lastFallbackNotice = "加载外挂字幕切换内核失败：\(error.localizedDescription)"
+                }
+            }
+            return
+        }
         activePlayer.loadExternalSubtitle(url: url)
         subtitleTracks = activePlayer.subtitleTracks
     }

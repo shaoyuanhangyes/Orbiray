@@ -221,6 +221,19 @@ public final class KeychainNetworkSourceCredentialStore: NetworkSourceCredential
         }
     }
 
+    /// Checking a badge must not read the stored password or API token.
+    public func containsSecret(for sourceId: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: sourceId,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var attributes: CFTypeRef?
+        return SecItemCopyMatching(query as CFDictionary, &attributes) == errSecSuccess
+    }
+
     public func loadSecret(for sourceId: String) throws -> NetworkSourceSecret? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

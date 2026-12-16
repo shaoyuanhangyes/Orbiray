@@ -193,6 +193,25 @@ public struct LibraryItemViewModel: Identifiable, Hashable, Sendable {
     }
 }
 
+private struct ShelfButton<Label: View>: View {
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        #if os(macOS)
+        // A native button can still fire when the dragged poster follows the pointer.
+        label()
+            .contentShape(Rectangle())
+            .onTapGesture(perform: action)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
+        #else
+        Button(action: action, label: label)
+        #endif
+    }
+}
+
 public struct PosterWallView: View {
     public let continueWatching: [LibraryItemViewModel]
     public let recentlyAdded: [LibraryItemViewModel]
@@ -208,9 +227,11 @@ public struct PosterWallView: View {
     public let onRefresh: (() -> Void)?
     public let onGoToSettings: (() -> Void)?
 
-    private let columns = [
-        GridItem(.adaptive(minimum: 165, maximum: 220), spacing: 18)
-    ]
+    let gallery: [GalleryTitle]
+    let onSelectGallery: (GalleryTitle) -> Void
+    let onBrowseSources: () -> Void
+    @State private var expanded: Set<String> = []
+    @State private var genre: String?
 
     public init(
         continueWatching: [LibraryItemViewModel],
@@ -221,12 +242,18 @@ public struct PosterWallView: View {
         isLoading: Bool = false,
         statusBanner: String? = nil,
         errorMessage: String? = nil,
+        gallery: [GalleryTitle] = [],
+        onSelectGallery: @escaping (GalleryTitle) -> Void = { _ in },
+        onBrowseSources: @escaping () -> Void = {},
         onSelectItem: @escaping (LibraryItemViewModel) -> Void,
         onOpenLocalFile: @escaping () -> Void,
         onAddFolderSource: (() -> Void)? = nil,
         onRefresh: (() -> Void)? = nil,
         onGoToSettings: (() -> Void)? = nil
     ) {
+        self.gallery = gallery
+        self.onSelectGallery = onSelectGallery
+        self.onBrowseSources = onBrowseSources
         self.continueWatching = continueWatching
         self.recentlyAdded = recentlyAdded
         self.movies = movies
@@ -242,217 +269,170 @@ public struct PosterWallView: View {
         self.onGoToSettings = onGoToSettings
     }
 
-    private var hasAnyLibraryItems: Bool {
-        !continueWatching.isEmpty || !recentlyAdded.isEmpty || !movies.isEmpty || !tvShows.isEmpty
+    private struct Card: Identifiable {
+        let id: String
+        let title: String
+        let caption: String
+        let poster: URL?
+        let wide: URL?
+        let progress: Double?
+        let series: Bool
+        let genres: [String]
+        let select: () -> Void
+    }
+
+    private func card(_ item: LibraryItemViewModel) -> Card {
+        Card(id: item.id, title: item.title, caption: item.subtitle.isEmpty ? item.releaseYear.map(String.init) ?? "" : item.subtitle,
+             poster: item.posterFileURL, wide: nil, progress: item.progressFraction,
+             series: item.mediaType != "movie", genres: [], select: { onSelectItem(item) })
+    }
+
+    private func card(_ item: GalleryTitle) -> Card {
+        Card(id: item.id, title: item.title, caption: item.isSeries ? "\(item.seasons.count) 季" : item.year ?? "",
+             poster: item.poster, wide: item.backdrop, progress: nil, series: item.isSeries,
+             genres: item.genres, select: { onSelectGallery(item) })
     }
 
     public var body: some View {
+        let recent = recentlyAdded.map(card) + gallery.map(card)
+        let all = unique(recent + (movies + tvShows + continueWatching).map(card))
+        let picks = daily(all)
+        let watching = unique(continueWatching.map(card))
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                headerToolbar
-
-                if let errorMessage {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(errorMessage)
-                            .font(.callout)
-                        Spacer()
+            LazyVStack(alignment: .leading, spacing: 26) {
+                if let errorMessage { Text(errorMessage).foregroundStyle(.orange) }
+                if all.isEmpty {
+                    if isLoading { ProgressView() }
+                    else {
+                        VStack(spacing: 16) {
+                            Image(systemName: "film.stack").font(.largeTitle)
+                            Text("添加媒体源，开始浏览海报").font(.headline)
+                            Button("浏览媒体源", action: onBrowseSources).buttonStyle(.borderedProminent)
+                            #if os(macOS)
+                            Button("打开本地文件", action: onOpenLocalFile)
+                            #endif
+                            if !isSignedIn, let onGoToSettings { Button("登录媒体库", action: onGoToSettings) }
+                        }.frame(maxWidth: .infinity).padding(.top, 100)
                     }
-                    .padding(12)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                } else if let statusBanner {
-                    HStack(spacing: 10) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                        Text(statusBanner)
-                            .font(.callout)
-                        Spacer()
-                    }
-                    .padding(12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                if !continueWatching.isEmpty {
-                    sectionHeader("继续观看")
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 16) {
-                            ForEach(continueWatching) { item in
-                                posterCard(item)
-                                    .frame(width: 240)
-                            }
-                        }
-                        .padding(.horizontal, 2)
-                    }
-                }
-
-                if !hasAnyLibraryItems {
-                    emptyStateCard
                 } else {
-                    if !recentlyAdded.isEmpty {
-                        sectionHeader("最近添加")
-                        LazyVGrid(columns: columns, spacing: 20) {
-                            ForEach(recentlyAdded) { item in
-                                posterCard(item)
-                            }
-                        }
-                    }
-
-                    if !movies.isEmpty {
-                        sectionHeader("电影")
-                        LazyVGrid(columns: columns, spacing: 20) {
-                            ForEach(movies) { item in
-                                posterCard(item)
-                            }
-                        }
-                    }
-
-                    if !tvShows.isEmpty {
-                        sectionHeader("剧集")
-                        LazyVGrid(columns: columns, spacing: 20) {
-                            ForEach(tvShows) { item in
-                                posterCard(item)
-                            }
-                        }
-                    }
+                    let featured = picks.filter { $0.wide != nil }
+                    if !watching.isEmpty { shelf("继续观看", watching, wide: true) }
+                    else if !featured.isEmpty { shelf("今日推荐", Array(featured.suffix(10)), wide: true) }
+                    if all.count > 5 { shelf("每日精选", Array(picks.prefix(20))) }
+                    categories(all)
+                    shelf("电影", all.filter { !$0.series })
+                    shelf("电视剧", all.filter { $0.series })
                 }
-            }
-            .padding(24)
+            }.padding(22)
+        }
+        .background(Color(white: 0.095).ignoresSafeArea())
+        .environment(\.colorScheme, .dark)
+        .toolbar {
+            if let onRefresh { Button(action: onRefresh) { Label("刷新", systemImage: "arrow.clockwise") } }
+            #if os(macOS)
+            Menu {
+                Button("浏览媒体源", action: onBrowseSources)
+                Button("打开本地文件", action: onOpenLocalFile)
+                if let onAddFolderSource { Button("添加文件夹", action: onAddFolderSource) }
+            } label: { Label("添加", systemImage: "plus") }
+            #endif
         }
     }
 
-    private var headerToolbar: some View {
-        HStack(spacing: 12) {
-            Text("海报墙")
-                .font(.largeTitle.weight(.bold))
-            if isLoading {
-                ProgressView()
-                    .controlSize(.small)
+    private func unique(_ cards: [Card]) -> [Card] {
+        var seen = Set<String>()
+        return cards.filter { seen.insert($0.id).inserted }
+    }
+
+    private func daily(_ cards: [Card]) -> [Card] {
+        let day = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
+        func rank(_ card: Card) -> UInt64 {
+            card.id.utf8.reduce(UInt64(day)) { ($0 ^ UInt64($1)) &* 1099511628211 }
+        }
+        return cards.sorted { rank($0) < rank($1) }
+    }
+
+    @ViewBuilder private func shelf(_ title: String, _ cards: [Card], wide: Bool = false) -> some View {
+        if !cards.isEmpty {
+            let width: CGFloat = wide ? 284 : 116
+            if expanded.contains(title) {
+                VStack(alignment: .leading, spacing: 12) {
+                    shelfHeader(title, count: cards.count)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 18)], spacing: 20) {
+                        ForEach(cards) { tile($0, wide: false) }
+                    }
+                }
+            } else {
+                PagedShelf(ids: cards.map(\.id), cardWidth: width, label: title) {
+                    shelfHeader(title, count: cards.count)
+                } content: {
+                    ForEach(cards) { card in
+                        tile(card, wide: wide).frame(width: width).id(card.id)
+                    }
+                }
             }
+        }
+    }
+
+    private func shelfHeader(_ title: String, count: Int) -> some View {
+        HStack {
+            Text(title).font(.title3.bold())
             Spacer()
-            if isSignedIn {
-                if let onAddFolderSource {
-                    Button {
-                        onAddFolderSource()
-                    } label: {
-                        Label("添加文件夹", systemImage: "folder.badge.plus")
-                    }
-                }
-                if let onRefresh {
-                    Button {
-                        onRefresh()
-                    } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                    }
-                }
-            } else if let onGoToSettings {
-                Button {
-                    onGoToSettings()
-                } label: {
-                    Label("登录以启用海报墙与同步", systemImage: "person.crop.circle")
-                }
-                .buttonStyle(.bordered)
+            if count > 1 {
+                Button(expanded.contains(title) ? "收起" : "查看全部") {
+                    if expanded.contains(title) { expanded.remove(title) } else { expanded.insert(title) }
+                }.buttonStyle(.plain).foregroundStyle(.orange)
             }
-            Button {
-                onOpenLocalFile()
-            } label: {
-                Label("打开本地视频", systemImage: "play.circle")
-            }
-            .buttonStyle(.borderedProminent)
         }
     }
 
-    private var emptyStateCard: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "film.stack")
-                .font(.system(size: 38))
-                .foregroundStyle(.secondary)
-            Text(isSignedIn ? "媒体库暂无影片" : "离线模式就绪")
-                .font(.headline)
-            Text(
-                isSignedIn
-                    ? "点击「添加文件夹」将本地影片目录绑定为媒体源并自动扫描生成海报墙；离线也可随时打开本地视频秒开。"
-                    : "无需登录即可直接打开本地视频秒开播放，或前往「设置」注册/登录并扫描本地文件夹生成海报墙。"
-            )
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 460)
-
-            HStack(spacing: 12) {
-                if isSignedIn, let onAddFolderSource {
-                    Button("添加本地文件夹", action: onAddFolderSource)
-                        .buttonStyle(.borderedProminent)
-                } else if let onGoToSettings {
-                    Button("前往登录 / 注册", action: onGoToSettings)
-                        .buttonStyle(.borderedProminent)
-                }
-                Button("打开本地视频", action: onOpenLocalFile)
-                    .buttonStyle(.bordered)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(36)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-
-    private func sectionHeader(_ text: String) -> some View {
-        Text(text)
-            .font(.title2.weight(.bold))
-    }
-
-    @ViewBuilder
-    private func posterCard(_ item: LibraryItemViewModel) -> some View {
-        let card = Button {
-            onSelectItem(item)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                ZStack(alignment: .bottomLeading) {
-                    LocalPosterImage(fileURL: item.posterFileURL)
-                        .frame(maxWidth: .infinity)
-                        .aspectRatio(16 / 10, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                    if let progress = item.progressFraction, progress > 0 {
-                        ProgressView(value: min(max(progress, 0), 1))
-                            .padding(.horizontal, 10)
-                            .padding(.bottom, 8)
+    private func tile(_ card: Card, wide: Bool) -> some View {
+        let button = ShelfButton(action: card.select) {
+            VStack(alignment: .leading, spacing: 5) {
+                Color.gray.opacity(0.16).aspectRatio(wide ? 16/9 : 2/3, contentMode: .fit)
+                    .overlay { LocalPosterImage(fileURL: wide ? card.wide ?? card.poster : card.poster) }
+                    .overlay(alignment: .bottomLeading) {
+                        if let progress = card.progress, progress > 0 {
+                            GeometryReader { g in
+                                Color.orange.frame(width: g.size.width * min(progress, 1))
+                            }.frame(height: 4).background(.black.opacity(0.5))
+                        }
                     }
-                }
-
-                Text(item.title)
-                    .font(.headline)
-                    .lineLimit(1)
-
-                if !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                if !item.isSourceBoundLocally {
-                    Label("需在本机重新映射目录", systemImage: "folder.badge.questionmark")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-
-                MediaSpecBadges(
-                    resolution: item.resolution,
-                    hdrType: item.hdrType,
-                    videoCodec: item.videoCodec,
-                    audioCodec: item.audioCodec
-                )
-            }
-            .padding(10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                Text(card.title).font(.headline).lineLimit(1)
+                Text(card.caption).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }.contentShape(Rectangle())
         }
-
         #if os(tvOS)
-        card.buttonStyle(.card)
+        return button.buttonStyle(.card)
         #else
-        card.buttonStyle(.plain)
+        return button.buttonStyle(.plain)
         #endif
+    }
+
+    @ViewBuilder private func categories(_ cards: [Card]) -> some View {
+        let names = Array(Set(cards.flatMap(\.genres))).sorted()
+        let colors: [Color] = [.purple, .orange, .teal, .indigo, .pink, .blue]
+        if !names.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                PagedShelf(ids: names, cardWidth: 220, label: "影视类型") {
+                    Text("影视类型").font(.title3.bold())
+                } content: {
+                    ForEach(Array(names.enumerated()), id: \.element) { index, name in
+                        let sample = cards.first { $0.genres.contains(name) }
+                        ShelfButton(action: { genre = genre == name ? nil : name }) {
+                            Color.black.frame(width: 220, height: 112)
+                                .overlay { LocalPosterImage(fileURL: sample?.wide ?? sample?.poster) }
+                                .overlay(colors[index % colors.count].opacity(0.58))
+                                .overlay { Text(name).font(.title2.bold()).shadow(radius: 4) }
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .overlay { RoundedRectangle(cornerRadius: 10).stroke(genre == name ? Color.orange : .clear, lineWidth: 3) }
+                        }.buttonStyle(.plain).id(name)
+                    }
+                }
+                if let genre { shelf(genre, cards.filter { $0.genres.contains(genre) }) }
+            }
+        }
     }
 }
 

@@ -65,7 +65,11 @@ private final class MockMPVDriver: MPVEngineDriver {
     func setSubtitleTrack(id: Int) { selectedSubId = id }
     func setSubtitleDelay(_ seconds: Double) { subtitleDelay = seconds }
     func setAudioDelay(_ seconds: Double) { audioDelay = seconds }
-    func addExternalSubtitle(url: URL) { addedExternalSubtitles.append(url) }
+    func replaceExternalSubtitle(url: URL) -> (tracks: [MediaTrack], loaded: Bool) {
+        addedExternalSubtitles.append(url)
+        return ([MediaTrack(id: 1, kind: .subtitle, title: "简体中文 ASS"),
+                 MediaTrack(id: 8, kind: .subtitle, title: url.lastPathComponent, isSelected: true)], true)
+    }
     func stop() { paused = true }
     func queryCurrentTime() -> Double? { stubbedCurrentTime }
     func queryDuration() -> Double? { stubbedDuration }
@@ -162,6 +166,14 @@ final class CorePlayerTests: XCTestCase {
         mpv.setAudioDelay(-0.1)
         mpv.loadExternalSubtitle(url: URL(fileURLWithPath: "/tmp/ext.ass"))
         XCTAssertEqual(mpv.subtitleTracks.count, 2)
+        let replacement = URL(fileURLWithPath: "/tmp/second.srt")
+        mpv.loadExternalSubtitle(url: replacement)
+        XCTAssertEqual(mpv.externalSubtitleURLs, [replacement])
+        XCTAssertEqual(mpv.subtitleTracks.filter(\.isSelected).map(\.id), [8])
+        mpv.selectSubtitleTrack(id: 1)
+        XCTAssertEqual(mpv.subtitleTracks.filter(\.isSelected).map(\.id), [1])
+        mpv.selectSubtitleTrack(id: -1)
+        XCTAssertFalse(mpv.subtitleTracks.contains(where: \.isSelected))
         XCTAssertEqual(mpv.subtitleDelay, 0.4)
         XCTAssertEqual(mpv.audioDelay, -0.1)
 
@@ -350,6 +362,34 @@ final class CorePlayerTests: XCTestCase {
         XCTAssertEqual(mpv.state, .ended)
         XCTAssertEqual(mpv.currentTime, 180.0, accuracy: 0.01)
         mpv.stop()
+    }
+
+    @MainActor
+    func testExternalChineseGB18030SubtitleTranscodesCleanlyToUTF8() throws {
+        let srtText = "1\n00:00:00,000 --> 00:00:03,000\n复仇者联盟：终局之战\n"
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        let gbkData = try XCTUnwrap(srtText.data(using: gb18030))
+        XCTAssertNil(String(data: gbkData, encoding: .utf8), "Test fixture must be non-UTF-8 GB18030")
+
+        let gbkURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-gbk-\(UUID().uuidString).srt")
+        try gbkData.write(to: gbkURL)
+        defer { try? FileManager.default.removeItem(at: gbkURL) }
+
+        let driver = DynamicLibMPVDriver(headlessMode: true)
+        let preparedURL = driver.prepareUTF8SubtitleIfNeeded(gbkURL)
+        defer {
+            if preparedURL != gbkURL {
+                try? FileManager.default.removeItem(at: preparedURL)
+            }
+        }
+        XCTAssertNotEqual(preparedURL, gbkURL)
+        let utf8Decoded = try String(contentsOf: preparedURL, encoding: .utf8)
+        XCTAssertTrue(utf8Decoded.contains("复仇者联盟：终局之战"))
     }
 
     @MainActor

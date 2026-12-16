@@ -708,4 +708,111 @@ final class VFSKitTests: XCTestCase {
             XCTFail("Expected directURL for Plex item")
         }
     }
+
+    func testNetworkSourceSessionScanPosterFetchAndLibraryPlaybackTarget() async throws {
+        final class ScanStubURLProtocol: URLProtocol {
+            nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let h = Self.handler else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    let (resp, data) = try h(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ScanStubURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { ScanStubURLProtocol.handler = nil }
+
+        let nfoBody = Data("<movie><title>Dune</title><year>2021</year></movie>".utf8)
+        let posterBody = Data("FAKEJPEGDATA".utf8)
+
+        ScanStubURLProtocol.handler = { req in
+            let url = req.url!
+            if req.httpMethod == "PROPFIND" {
+                let normalizedPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let xml: String
+                if normalizedPath == "dav/Dune" {
+                    xml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/Dune/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+                      <D:response><D:href>/dav/Dune/Dune.2021.mkv</D:href><D:propstat><D:prop><D:getcontentlength>2048</D:getcontentlength><D:resourcetype/></D:prop></D:propstat></D:response>
+                      <D:response><D:href>/dav/Dune/Dune.2021.nfo</D:href><D:propstat><D:prop><D:getcontentlength>\(nfoBody.count)</D:getcontentlength><D:resourcetype/></D:prop></D:propstat></D:response>
+                      <D:response><D:href>/dav/Dune/poster.jpg</D:href><D:propstat><D:prop><D:getcontentlength>\(posterBody.count)</D:getcontentlength><D:resourcetype/></D:prop></D:propstat></D:response>
+                    </D:multistatus>
+                    """
+                } else {
+                    xml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+                      <D:response><D:href>/dav/Dune/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+                    </D:multistatus>
+                    """
+                }
+                return (HTTPURLResponse(url: url, statusCode: 207, httpVersion: nil, headerFields: nil)!, Data(xml.utf8))
+            }
+            if url.path.hasSuffix(".nfo") {
+                if req.httpMethod == "HEAD" {
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length": "\(nfoBody.count)"])!, Data())
+                }
+                return (HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: nil)!, nfoBody)
+            }
+            if url.path.hasSuffix("poster.jpg") {
+                if req.httpMethod == "HEAD" {
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length": "\(posterBody.count)"])!, Data())
+                }
+                return (HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: nil)!, posterBody)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let config = NetworkMediaSourceConfig(
+            id: "src-dav-1",
+            name: "NAS WebDAV",
+            protocolKind: .webdav,
+            host: "https://dav.example.local",
+            rootPath: "/dav",
+            username: "viewer",
+            isSyncedWithBackend: true
+        )
+        let netSession = NetworkSourceSession(
+            config: config,
+            secret: NetworkSourceSecret(password: "pw"),
+            urlSession: session
+        )
+
+        let scanned = try await netSession.scan(maxDepth: 4)
+        XCTAssertEqual(scanned.count, 1)
+        XCTAssertEqual(scanned[0].relativePath, "Dune/Dune.2021.mkv")
+        XCTAssertEqual(scanned[0].posterPath, "Dune/poster.jpg")
+        XCTAssertEqual(scanned[0].nfoXML?.contains("<title>Dune</title>"), true)
+
+        let fetchedPoster = await netSession.fetchFileData(relativePath: "Dune/poster.jpg")
+        XCTAssertEqual(fetchedPoster, posterBody)
+
+        let target = try await netSession.preparePlaybackTarget(relativePath: "Dune/Dune.2021.mkv", title: "Dune")
+        if case .directURL(let playURL, let headers, let title, let ext, _) = target {
+            XCTAssertEqual(playURL.absoluteString, "https://dav.example.local/dav/Dune/Dune.2021.mkv")
+            XCTAssertTrue(headers["Authorization"]?.hasPrefix("Basic ") == true)
+            XCTAssertEqual(title, "Dune")
+            XCTAssertEqual(ext, "mkv")
+        } else {
+            XCTFail("Expected directURL target for WebDAV library playback")
+        }
+        await netSession.disconnect()
+    }
 }

@@ -1,3 +1,4 @@
+import SharedUI
 import CorePlayer
 import PlatformHUD
 import SwiftUI
@@ -5,13 +6,117 @@ import UniformTypeIdentifiers
 
 #if os(macOS)
 import AppKit
+import AVFoundation
 
-/// macOS 无边框透明标题栏桥接（对标 IINA 悬浮播放窗）：
-/// - 同步系统窗口标题、控制红黄绿交通灯按钮随 HUD 显隐
-/// - 监听全屏进入/退出通知，全屏后自动隐藏标题栏与播控条
-private struct BorderlessWindowBridge: NSViewRepresentable {
-    var title: String
-    var showWindowChrome: Bool
+private struct PlaybackWindowButtons: NSViewRepresentable {
+    final class Controls: NSView {
+        func install() {
+            let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+            let actions: [(NSWindow.ButtonType, Selector)] = [
+                (.closeButton, #selector(closeWindow)),
+                (.miniaturizeButton, #selector(minimize)),
+                (.zoomButton, #selector(fullScreen))
+            ]
+            for (index, action) in actions.enumerated() {
+                guard let button = NSWindow.standardWindowButton(action.0, for: style) else { continue }
+                button.target = self
+                button.action = action.1
+                button.setFrameOrigin(NSPoint(x: index * 20, y: 0))
+                addSubview(button)
+            }
+        }
+
+        @objc private func closeWindow() { window?.performClose(nil) }
+        @objc private func minimize() { window?.miniaturize(nil) }
+        @objc private func fullScreen() { window?.toggleFullScreen(nil) }
+    }
+
+    func makeNSView(context: Context) -> Controls {
+        let controls = Controls()
+        controls.install()
+        return controls
+    }
+
+    func updateNSView(_ view: Controls, context: Context) {}
+}
+
+@MainActor
+final class PlaybackWindowSizing: NSObject, ObservableObject {
+    private weak var window: NSWindow?
+    private var original: NSRect?
+    private var fitting: Task<Void, Never>?
+    private var waitingForExit = false
+    func attach(_ host: NSWindow) {
+        guard window !== host else { return }
+        NotificationCenter.default.removeObserver(self)
+        window = host
+        NotificationCenter.default.addObserver(self, selector: #selector(didExit),
+            name: NSWindow.didExitFullScreenNotification, object: host)
+    }
+
+    func fit(_ player: PlayerSessionController) {
+        fitting?.cancel()
+        fitting = Task { [weak self, weak player] in
+            for _ in 0..<60 {
+                guard !Task.isCancelled, let self, let player else { return }
+                let size = player.activeBackendType == .mpv
+                    ? player.mpvBackend.driver.queryPresentationSize()
+                    : player.avBackend.avPlayer.currentItem?.presentationSize
+                if let size, size.width > 0, size.height > 0, let window, let screen = window.screen {
+                    guard !window.styleMask.contains(.fullScreen), !window.inLiveResize else { return }
+                    let visible = screen.visibleFrame
+                    let chrome: CGFloat = 0
+                    let scale = min(1 / screen.backingScaleFactor, visible.width / size.width,
+                                    (visible.height - chrome) / size.height)
+                    let width = max(window.minSize.width, (size.width * scale).rounded())
+                    let height = max(window.minSize.height, (size.height * scale).rounded() + chrome)
+                    let frame = window.frame
+                    if original == nil { original = frame }
+                    let x = max(visible.minX, min(frame.midX - width / 2, visible.maxX - width))
+                    let y = max(visible.minY, min(frame.maxY - height, visible.maxY - height))
+                    animate(window, to: NSRect(x: x, y: y, width: width, height: height))
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(80))
+            }
+        }
+    }
+
+    func restore() {
+        fitting?.cancel()
+        guard let window, let original else { return }
+        if window.styleMask.contains(.fullScreen) {
+            waitingForExit = true
+            window.toggleFullScreen(nil)
+            return
+        }
+        self.original = nil
+        animate(window, to: original)
+    }
+
+    @objc private func didExit() {
+        guard waitingForExit else { return }
+        waitingForExit = false
+        restore()
+    }
+
+    private func animate(_ window: NSWindow, to frame: NSRect) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            window.setFrame(frame, display: true)
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.32
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                window.animator().setFrame(frame, display: true)
+            }
+        }
+    }
+}
+
+
+/// Observe the host window without changing the library's title or window controls.
+private struct PlaybackWindowObserver: NSViewRepresentable {
+    let sizing: PlaybackWindowSizing
     var onFullScreenChange: (Bool) -> Void
 
     final class Coordinator: NSObject {
@@ -26,6 +131,9 @@ private struct BorderlessWindowBridge: NSViewRepresentable {
             guard observedWindow !== window else { return }
             detach()
             observedWindow = window
+            if window.styleMask.contains(.fullScreen) {
+                DispatchQueue.main.async { [weak self] in self?.onFullScreenChange(true) }
+            }
             let nc = NotificationCenter.default
             nc.addObserver(self, selector: #selector(handleWillEnterFullScreen), name: NSWindow.willEnterFullScreenNotification, object: window)
             nc.addObserver(self, selector: #selector(handleDidEnterFullScreen), name: NSWindow.didEnterFullScreenNotification, object: window)
@@ -81,31 +189,18 @@ private struct BorderlessWindowBridge: NSViewRepresentable {
     }
 
     private func configure(window: NSWindow, coordinator: Coordinator) {
-        // 对标 Infuse：不在窗口导航栏/标题栏显示任何文件名
-        window.title = ""
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.styleMask.insert(.fullSizeContentView)
-        window.isMovableByWindowBackground = true
-        window.backgroundColor = .black
-        // 禁止独立播放窗被 macOS Saved Application State 持久化或冷启动恢复
-        window.isRestorable = false
-        window.restorationClass = nil
-
-        let isFS = window.styleMask.contains(.fullScreen)
-        let shouldShowButtons = showWindowChrome && !isFS
-        for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
-            if let btn = window.standardWindowButton(buttonType) {
-                btn.isHidden = !shouldShowButtons
-                btn.alphaValue = shouldShowButtons ? 1.0 : 0.0
-            }
-        }
+        sizing.attach(window)
         coordinator.attach(to: window)
     }
 }
 #endif
 
 public struct PlayerWindowView: View {
+    #if os(macOS)
+    @State private var pointerAtTop = false
+    @State private var mouseMonitor: Any?
+    @EnvironmentObject private var playbackSize: PlaybackWindowSizing
+    #endif
     @StateObject private var controller: PlayerSessionController
     @StateObject private var hudVisibility = HUDVisibilityController(autoHideDelay: 2.5)
     @State private var currentTitle: String = ""
@@ -119,6 +214,7 @@ public struct PlayerWindowView: View {
     private let preferNativeDolbyMode: Bool
     private let onSaveProgress: ((String, Double, Double, Int?, Int?) -> Void)?
     private let resolveHeaders: ((String) -> [String: String]?)?
+    private let resolveExternalSubtitles: ((String) -> [URL])?
     private let onReleaseSession: ((String) async -> Void)?
     private let onDismiss: (() -> Void)?
 
@@ -128,6 +224,7 @@ public struct PlayerWindowView: View {
         preferNativeDolbyMode: Bool = false,
         onSaveProgress: ((String, Double, Double, Int?, Int?) -> Void)? = nil,
         resolveHeaders: ((String) -> [String: String]?)? = nil,
+        resolveExternalSubtitles: ((String) -> [URL])? = nil,
         onReleaseSession: ((String) async -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
@@ -136,6 +233,7 @@ public struct PlayerWindowView: View {
         self.preferNativeDolbyMode = preferNativeDolbyMode
         self.onSaveProgress = onSaveProgress
         self.resolveHeaders = resolveHeaders
+        self.resolveExternalSubtitles = resolveExternalSubtitles
         self.onReleaseSession = onReleaseSession
         self.onDismiss = onDismiss
     }
@@ -147,6 +245,7 @@ public struct PlayerWindowView: View {
         preferNativeDolbyMode: Bool = false,
         onSaveProgress: ((String, Double, Double, Int?, Int?) -> Void)? = nil,
         resolveHeaders: ((String) -> [String: String]?)? = nil,
+        resolveExternalSubtitles: ((String) -> [URL])? = nil,
         onReleaseSession: ((String) async -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
@@ -156,6 +255,7 @@ public struct PlayerWindowView: View {
             preferNativeDolbyMode: preferNativeDolbyMode,
             onSaveProgress: onSaveProgress,
             resolveHeaders: resolveHeaders,
+            resolveExternalSubtitles: resolveExternalSubtitles,
             onReleaseSession: onReleaseSession,
             onDismiss: onDismiss
         )
@@ -164,17 +264,16 @@ public struct PlayerWindowView: View {
     public var body: some View {
         ZStack {
             VideoPlayerSurfaceView(controller: controller)
+                #if !os(macOS)
                 .ignoresSafeArea()
+                #endif
 
             #if os(macOS)
-            BorderlessWindowBridge(
-                title: currentTitle,
-                showWindowChrome: hudVisibility.isVisible,
+            PlaybackWindowObserver(
+                sizing: playbackSize,
                 onFullScreenChange: { enteringFullScreen in
                     isFullScreen = enteringFullScreen
-                    if enteringFullScreen {
-                        hudVisibility.hide()
-                    }
+                    hudVisibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: enteringFullScreen)
                 }
             )
             .frame(width: 0, height: 0)
@@ -185,6 +284,9 @@ public struct PlayerWindowView: View {
                 isFullScreen: isFullScreen,
                 onToggleFullScreen: {
                     NSApp.keyWindow?.toggleFullScreen(nil)
+                },
+                onLoadExternalSubtitle: {
+                    openExternalSubtitlePanel()
                 }
             )
             #elseif os(iOS)
@@ -214,11 +316,53 @@ public struct PlayerWindowView: View {
         }
         .background(Color.black)
         #if os(macOS)
+        .overlay(alignment: .topLeading) {
+            if hudVisibility.isVisible || pointerAtTop, let onDismiss {
+                VStack(alignment: .leading, spacing: 14) {
+                    PlaybackWindowButtons()
+                        .frame(width: 54, height: 14)
+                    Button {
+                        controller.pause()
+                        onDismiss()
+                    } label: {
+                        Label("关闭", systemImage: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .frame(height: 32)
+                            .background(Color(white: 0.13).opacity(0.9), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.leading, 12)
+                .padding(.top, 12)
+                .transition(.opacity)
+            }
+        }
+        .onAppear {
+            guard mouseMonitor == nil else { return }
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { event in
+                if let window = event.window, window == NSApp.keyWindow {
+                    let top = event.locationInWindow.y > window.frame.height - 90
+                    if top != pointerAtTop { pointerAtTop = top }
+                }
+                return event
+            }
+        }
+        .onDisappear {
+            if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+            mouseMonitor = nil
+        }
+        .onExitCommand {
+            if isFullScreen { NSApp.keyWindow?.toggleFullScreen(nil) }
+            else { onDismiss?() }
+        }
         .onContinuousHover { phase in
             switch phase {
             case .active:
                 hudVisibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
             case .ended:
+                pointerAtTop = false
                 hudVisibility.hideAfterMouseExit()
             }
         }
@@ -319,12 +463,21 @@ public struct PlayerWindowView: View {
                 hints: hints,
                 autoPlay: true
             )
-            errorMessage = nil
-            if isFullScreen {
-                hudVisibility.hide()
-            } else {
-                hudVisibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
+            #if os(macOS)
+            if !Task.isCancelled {
+                playbackSize.fit(controller)
             }
+            #endif
+            let subtitle: URL?
+            if let sessionId = request.playbackSessionId {
+                subtitle = resolveExternalSubtitles?(sessionId).first
+            } else {
+                subtitle = await VideoFilenameMetadataParser.localSubtitle(for: request.url)
+            }
+            guard !Task.isCancelled, controller.currentMediaURL == request.url else { return }
+            if let subtitle { controller.loadExternalSubtitle(url: subtitle) }
+            errorMessage = nil
+            hudVisibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
         } catch is CancellationError {
             return
         } catch {
@@ -353,4 +506,25 @@ public struct PlayerWindowView: View {
         }
         return baseTitle
     }
+
+    #if os(macOS)
+    @MainActor
+    private func openExternalSubtitlePanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择外挂字幕文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "srt"),
+            UTType(filenameExtension: "ass"),
+            UTType(filenameExtension: "ssa"),
+            UTType(filenameExtension: "vtt"),
+            UTType(filenameExtension: "sub")
+        ].compactMap { $0 }
+        if panel.runModal() == .OK, let subURL = panel.url {
+            controller.loadExternalSubtitle(url: subURL)
+        }
+    }
+    #endif
 }
