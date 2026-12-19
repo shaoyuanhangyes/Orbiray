@@ -31,6 +31,11 @@ let package = Package(
             ],
             path: "App/Sources"
         ),
+        .testTarget(
+            name: "LibraryTests",
+            dependencies: ["OrbirayApp", .product(name: "VFSKit", package: "VFSKit")],
+            path: "Tests"
+        ),
         .executableTarget(
             name: "OrbiraySelfTest",
             dependencies: [

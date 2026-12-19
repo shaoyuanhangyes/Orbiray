@@ -1,3 +1,4 @@
+import CorePlayer
 import NetworkClient
 import SwiftUI
 
@@ -161,7 +162,7 @@ public struct LibraryItemViewModel: Identifiable, Hashable, Sendable {
         } else if let y = card.releaseYear {
             sub = "\(y)"
         } else {
-            sub = card.mediaType == "tv_show" ? "剧集" : "电影"
+            sub = card.mediaType == "tv_show" ? uiText("剧集") : uiText("电影")
         }
 
         return LibraryItemViewModel(
@@ -213,19 +214,11 @@ private struct ShelfButton<Label: View>: View {
 }
 
 public struct PosterWallView: View {
-    public let continueWatching: [LibraryItemViewModel]
-    public let recentlyAdded: [LibraryItemViewModel]
-    public let movies: [LibraryItemViewModel]
-    public let tvShows: [LibraryItemViewModel]
-    public let isSignedIn: Bool
     public let isLoading: Bool
-    public let statusBanner: String?
+    let watching: [String: Double]
     public let errorMessage: String?
-    public let onSelectItem: (LibraryItemViewModel) -> Void
     public let onOpenLocalFile: () -> Void
-    public let onAddFolderSource: (() -> Void)?
     public let onRefresh: (() -> Void)?
-    public let onGoToSettings: (() -> Void)?
 
     let gallery: [GalleryTitle]
     let onSelectGallery: (GalleryTitle) -> Void
@@ -234,44 +227,29 @@ public struct PosterWallView: View {
     @State private var genre: String?
 
     public init(
-        continueWatching: [LibraryItemViewModel],
-        recentlyAdded: [LibraryItemViewModel],
-        movies: [LibraryItemViewModel] = [],
-        tvShows: [LibraryItemViewModel] = [],
-        isSignedIn: Bool = false,
         isLoading: Bool = false,
-        statusBanner: String? = nil,
+        watching: [String: Double] = [:],
         errorMessage: String? = nil,
         gallery: [GalleryTitle] = [],
         onSelectGallery: @escaping (GalleryTitle) -> Void = { _ in },
         onBrowseSources: @escaping () -> Void = {},
-        onSelectItem: @escaping (LibraryItemViewModel) -> Void,
         onOpenLocalFile: @escaping () -> Void,
-        onAddFolderSource: (() -> Void)? = nil,
-        onRefresh: (() -> Void)? = nil,
-        onGoToSettings: (() -> Void)? = nil
+        onRefresh: (() -> Void)? = nil
     ) {
         self.gallery = gallery
         self.onSelectGallery = onSelectGallery
         self.onBrowseSources = onBrowseSources
-        self.continueWatching = continueWatching
-        self.recentlyAdded = recentlyAdded
-        self.movies = movies
-        self.tvShows = tvShows
-        self.isSignedIn = isSignedIn
         self.isLoading = isLoading
-        self.statusBanner = statusBanner
+        self.watching = watching
         self.errorMessage = errorMessage
-        self.onSelectItem = onSelectItem
         self.onOpenLocalFile = onOpenLocalFile
-        self.onAddFolderSource = onAddFolderSource
         self.onRefresh = onRefresh
-        self.onGoToSettings = onGoToSettings
     }
 
     private struct Card: Identifiable {
         let id: String
         let title: String
+        var originalTitle: String?
         let caption: String
         let poster: URL?
         let wide: URL?
@@ -281,60 +259,64 @@ public struct PosterWallView: View {
         let select: () -> Void
     }
 
-    private func card(_ item: LibraryItemViewModel) -> Card {
-        Card(id: item.id, title: item.title, caption: item.subtitle.isEmpty ? item.releaseYear.map(String.init) ?? "" : item.subtitle,
-             poster: item.posterFileURL, wide: nil, progress: item.progressFraction,
-             series: item.mediaType != "movie", genres: [], select: { onSelectItem(item) })
-    }
-
     private func card(_ item: GalleryTitle) -> Card {
-        Card(id: item.id, title: item.title, caption: item.isSeries ? "\(item.seasons.count) 季" : item.year ?? "",
-             poster: item.poster, wide: item.backdrop, progress: nil, series: item.isSeries,
+        Card(id: item.id, title: item.title, originalTitle: item.originalTitle, caption: item.isSeries ? uiText("\(item.seasons.count) 季", "\(item.seasons.count) seasons") : item.year ?? "",
+             poster: item.poster, wide: item.backdrop, progress: watching[item.id], series: item.isSeries,
              genres: item.genres, select: { onSelectGallery(item) })
     }
 
     public var body: some View {
-        let recent = recentlyAdded.map(card) + gallery.map(card)
-        let all = unique(recent + (movies + tvShows + continueWatching).map(card))
+        let all = unique(gallery.map(card))
         let picks = daily(all)
-        let watching = unique(continueWatching.map(card))
+
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 26) {
                 if let errorMessage { Text(errorMessage).foregroundStyle(.orange) }
                 if all.isEmpty {
-                    if isLoading { ProgressView() }
+                    if isLoading { ProgressView(uiText("正在扫描媒体源…")) }
                     else {
                         VStack(spacing: 16) {
                             Image(systemName: "film.stack").font(.largeTitle)
-                            Text("添加媒体源，开始浏览海报").font(.headline)
-                            Button("浏览媒体源", action: onBrowseSources).buttonStyle(.borderedProminent)
+                            Text(uiText("在「文件」中添加来源，开始浏览海报")).font(.headline)
+                            Button(uiText("前往文件"), action: onBrowseSources).buttonStyle(.borderedProminent)
                             #if os(macOS)
-                            Button("打开本地文件", action: onOpenLocalFile)
+                            Button(uiText("打开本地文件"), action: onOpenLocalFile)
                             #endif
-                            if !isSignedIn, let onGoToSettings { Button("登录媒体库", action: onGoToSettings) }
-                        }.frame(maxWidth: .infinity).padding(.top, 100)
+                        }
+                        .frame(maxWidth: .infinity)
+                        #if os(iOS)
+                        .multilineTextAlignment(.center)
+                        .padding(.vertical, 12)
+                        #else
+                        .padding(.top, 100)
+                        #endif
                     }
                 } else {
                     let featured = picks.filter { $0.wide != nil }
-                    if !watching.isEmpty { shelf("继续观看", watching, wide: true) }
-                    else if !featured.isEmpty { shelf("今日推荐", Array(featured.suffix(10)), wide: true) }
-                    if all.count > 5 { shelf("每日精选", Array(picks.prefix(20))) }
+                    let ongoing = all.filter { $0.progress != nil }
+                    if !ongoing.isEmpty { shelf(uiText("继续观看"), ongoing, wide: true) }
+                    else if !featured.isEmpty { shelf(uiText("今日推荐"), Array(featured.suffix(10)), wide: true) }
+                    if all.count > 5 { shelf(uiText("每日精选"), Array(picks.prefix(20))) }
                     categories(all)
-                    shelf("电影", all.filter { !$0.series })
-                    shelf("电视剧", all.filter { $0.series })
+                    shelf(uiText("电影"), all.filter { !$0.series })
+                    shelf(uiText("电视剧"), all.filter { $0.series })
                 }
             }.padding(22)
         }
+        #if os(iOS)
+        .defaultScrollAnchor(all.isEmpty ? .center : .top)
+        .scrollBounceBehavior(.basedOnSize)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .background(Color(white: 0.095).ignoresSafeArea())
         .environment(\.colorScheme, .dark)
         .toolbar {
-            if let onRefresh { Button(action: onRefresh) { Label("刷新", systemImage: "arrow.clockwise") } }
+            if let onRefresh { Button(action: onRefresh) { Label(uiText("刷新"), systemImage: "arrow.clockwise") } }
             #if os(macOS)
             Menu {
-                Button("浏览媒体源", action: onBrowseSources)
-                Button("打开本地文件", action: onOpenLocalFile)
-                if let onAddFolderSource { Button("添加文件夹", action: onAddFolderSource) }
-            } label: { Label("添加", systemImage: "plus") }
+                Button(uiText("前往文件"), action: onBrowseSources)
+                Button(uiText("打开本地文件"), action: onOpenLocalFile)
+            } label: { Label(uiText("添加"), systemImage: "plus") }
             #endif
         }
     }
@@ -379,7 +361,7 @@ public struct PosterWallView: View {
             Text(title).font(.title3.bold())
             Spacer()
             if count > 1 {
-                Button(expanded.contains(title) ? "收起" : "查看全部") {
+                Button(expanded.contains(title) ? uiText("收起") : uiText("查看全部")) {
                     if expanded.contains(title) { expanded.remove(title) } else { expanded.insert(title) }
                 }.buttonStyle(.plain).foregroundStyle(.orange)
             }
@@ -399,7 +381,7 @@ public struct PosterWallView: View {
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 10))
-                Text(card.title).font(.headline).lineLimit(1)
+                MediaTitleLabel(title: card.title)
                 Text(card.caption).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
             }.contentShape(Rectangle())
         }
@@ -415,8 +397,8 @@ public struct PosterWallView: View {
         let colors: [Color] = [.purple, .orange, .teal, .indigo, .pink, .blue]
         if !names.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
-                PagedShelf(ids: names, cardWidth: 220, label: "影视类型") {
-                    Text("影视类型").font(.title3.bold())
+                PagedShelf(ids: names, cardWidth: 220, label: uiText("影视类型")) {
+                    Text(uiText("影视类型")).font(.title3.bold())
                 } content: {
                     ForEach(Array(names.enumerated()), id: \.element) { index, name in
                         let sample = cards.first { $0.genres.contains(name) }
@@ -505,8 +487,8 @@ public struct MediaDetailView: View {
                     } label: {
                         Label(
                             activeItem.resumePositionSec > 1
-                                ? "继续播放（\(formatSeconds(activeItem.resumePositionSec))）"
-                                : "立即播放",
+                                ? uiText("继续播放（\(formatSeconds(activeItem.resumePositionSec))）", "Resume (\(formatSeconds(activeItem.resumePositionSec)))")
+                                : uiText("立即播放"),
                             systemImage: "play.fill"
                         )
                         .font(.headline)
@@ -522,7 +504,7 @@ public struct MediaDetailView: View {
                         Button {
                             onRebindSource(sourceId)
                         } label: {
-                            Label("在本机重新指定目录…", systemImage: "folder.badge.gearshape")
+                            Label(uiText("在本机重新指定目录…"), systemImage: "folder.badge.gearshape")
                         }
                         .buttonStyle(.bordered)
                     }
@@ -534,7 +516,7 @@ public struct MediaDetailView: View {
                 }
 
                 if !activeItem.isSourceBoundLocally {
-                    Text("此媒体源尚未绑定本机文件夹（或目录已移动），出于安全策略不会直接信任服务端路径。请先点击「在本机重新指定目录…」。")
+                    Text(uiText("此媒体源尚未绑定本机文件夹（或目录已移动），出于安全策略不会直接信任服务端路径。请先点击「在本机重新指定目录…」。"))
                         .font(.callout)
                         .foregroundStyle(.orange)
                 }
@@ -547,7 +529,7 @@ public struct MediaDetailView: View {
 
                 if !activeItem.episodes.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(activeItem.mediaType == "tv_show" ? "分集（按季集排序）" : "版本 / 文件")
+                        Text(activeItem.mediaType == "tv_show" ? uiText("分集（按季集排序）") : uiText("版本 / 文件"))
                             .font(.title3.weight(.semibold))
                         ForEach(activeItem.episodes, id: \.fileId) { ep in
                             Button {

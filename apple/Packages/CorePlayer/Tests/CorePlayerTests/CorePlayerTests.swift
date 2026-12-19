@@ -9,6 +9,7 @@ import XCTest
 private final class MockMPVDriver: MPVEngineDriver {
     var isDynamicLibraryAvailable: Bool = true
     var unavailableReason: String? = nil
+    var failHardware = false
     var shouldFailLoad: Bool = false
     var configured: MPVConfiguration?
     var loadedURL: URL?
@@ -35,7 +36,7 @@ private final class MockMPVDriver: MPVEngineDriver {
     func attachMetalLayer(_ layer: CAMetalLayer) {}
 
     func load(url: URL, startPosition: Double, headers: [String: String]?) async throws -> MPVLoadedMetadata {
-        if shouldFailLoad {
+        if shouldFailLoad || (failHardware && configured?.hwdec != "no") {
             throw PlayerError.loadFailed("Simulated MPV load failure")
         }
         loadedURL = url
@@ -80,6 +81,19 @@ private final class MockMPVDriver: MPVEngineDriver {
 final class CorePlayerTests: XCTestCase {
     #if os(macOS)
     @MainActor
+    func testReloadRestoresDrawableWithoutChangingViewport() {
+        let view = MetalHostNSView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+        let layer = view.metalLayer
+        layer.bounds = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        layer.contentsScale = 2
+        layer.drawableSize = CGSize(width: 1, height: 1)
+        let frame = layer.frame
+        view.restoreDrawableSize()
+        XCTAssertEqual(layer.drawableSize, CGSize(width: 2560, height: 1440))
+        XCTAssertEqual(layer.frame, frame)
+    }
+
+    @MainActor
     func testMetalResizeUsesVisibleVideoAndRestoresAfterFullscreen() {
         let view = MetalHostNSView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
         view.metalLayer.bounds = CGRect(x: 0, y: 0, width: 2560, height: 1440)
@@ -116,6 +130,28 @@ final class CorePlayerTests: XCTestCase {
         XCTAssertNil(driver.configured)
         XCTAssertNil(controller.lastFallbackNotice)
         XCTAssertEqual(backend.state, .idle)
+    }
+
+    @MainActor
+    func testMatroskaSoftwareStartup() async throws {
+        let driver = MockMPVDriver()
+        let controller = PlayerSessionController(mpvBackend: MPVBackend(driver: driver))
+        let tagged = URL(fileURLWithPath: "/tmp/[GB][1080P][H.264-10bit flac].mkv")
+        try await controller.load(url: tagged, autoPlay: false)
+        XCTAssertEqual(driver.configured?.hwdec, "no")
+        driver.failHardware = true
+        let plain = URL(fileURLWithPath: "/tmp/video.mkv")
+        try await controller.load(url: plain, startPosition: 3, autoPlay: false)
+        XCTAssertEqual(driver.configured?.hwdec, "no")
+        XCTAssertEqual(driver.loadedStartPosition, 3)
+        driver.shouldFailLoad = true
+        do {
+            try await controller.load(url: tagged)
+            XCTFail("Expected MPV error")
+        } catch {
+            XCTAssertEqual(error as? PlayerError, .loadFailed("Simulated MPV load failure"))
+        }
+        XCTAssertEqual(controller.activeBackendType, .mpv)
     }
 
     @MainActor
@@ -393,6 +429,24 @@ final class CorePlayerTests: XCTestCase {
     }
 
     @MainActor
+    func testStoppedAVLoadCannotRestartOrFallBack() async throws {
+        let url = try await Self.generateSyntheticMP4(durationSeconds: 1)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let driver = MockMPVDriver()
+        let controller = PlayerSessionController(mpvBackend: MPVBackend(driver: driver))
+        let load = Task { try await controller.load(url: url) }
+        while controller.avBackend.state == .idle { await Task.yield() }
+        controller.stop()
+        do {
+            try await load.value
+            XCTFail("Stopped AV load resumed")
+        } catch is CancellationError {}
+        XCTAssertNil(controller.avBackend.avPlayer.currentItem)
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertNil(driver.loadedURL)
+    }
+
+    @MainActor
     func testRealLocalMP4PlaybackWithAVBackendAndRouterFallback() async throws {
         let sampleURL = try await Self.generateSyntheticMP4(durationSeconds: 2)
         defer { try? FileManager.default.removeItem(at: sampleURL) }
@@ -488,5 +542,25 @@ final class CorePlayerTests: XCTestCase {
         }
         XCTAssertEqual(writer.status, .completed)
         return url
+    }
+}
+
+final class AppLanguageTests: XCTestCase {
+    func testEnglishCatalogLoads() {
+        XCTAssertEqual(AppLanguage.translations["手动填写"], "Enter manually")
+        XCTAssertEqual(AppLanguage.translations["设置"], "Settings")
+        XCTAssertEqual(AppLanguage.translations["主屏幕"], "Home")
+        XCTAssertEqual(AppLanguage.translations["字幕"], "Subtitles")
+    }
+}
+
+final class MediaLanguageTests: XCTestCase {
+    func testLanguageTagsAndSidecars() {
+        XCTAssertEqual(MediaLanguage.normalized("eng"), "en")
+        XCTAssertEqual(MediaLanguage.normalized("chi"), "zh")
+        XCTAssertEqual(MediaLanguage.normalized("jpn"), "ja")
+        XCTAssertTrue(MediaLanguage.matchesFilename("Film.ENG.ass", "en-CN"))
+        XCTAssertTrue(MediaLanguage.matchesFilename("Film.chs.ass", "zh-CN"))
+        XCTAssertFalse(MediaLanguage.matchesFilename("Film.chs.ass", "zh-TW"))
     }
 }

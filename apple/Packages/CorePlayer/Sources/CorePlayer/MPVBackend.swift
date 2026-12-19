@@ -337,8 +337,23 @@ public final class MPVBackend: PlayerProtocol {
             try await driver.waitForSurface()
             guard revision == loadRevision else { throw CancellationError() }
             try Task.checkCancellation()
-            try driver.configure(configuration)
-            let metadata = try await driver.load(url: url, startPosition: startPosition, headers: headers)
+            var options = configuration
+            let matroska = url.pathExtension.lowercased() == "mkv"
+            let high10 = #"(?i)(?:hi10p|(?:[hx]\.?264|avc)[ ._\-]*10[ ._\-]*bit)"#
+            if matroska && url.lastPathComponent.range(of: high10, options: .regularExpression) != nil {
+                options.hwdec = "no"
+            }
+            try driver.configure(options)
+            let metadata: MPVLoadedMetadata
+            do {
+                metadata = try await driver.load(url: url, startPosition: startPosition, headers: headers)
+            } catch PlayerError.loadFailed where matroska && options.hwdec != "no" {
+                guard revision == loadRevision else { throw CancellationError() }
+                try Task.checkCancellation()
+                options.hwdec = "no"
+                try driver.configure(options)
+                metadata = try await driver.load(url: url, startPosition: startPosition, headers: headers)
+            }
             guard revision == loadRevision else { throw CancellationError() }
             duration = metadata.duration
             if let liveTime = driver.queryCurrentTime(), liveTime.isFinite, liveTime >= 0 {
@@ -346,6 +361,8 @@ public final class MPVBackend: PlayerProtocol {
             }
             audioTracks = metadata.audioTracks
             subtitleTracks = metadata.subtitleTracks
+            if let id = MediaLanguage.audio.preferred(audioTracks) { selectAudioTrack(id: id) }
+            if let id = MediaLanguage.subtitles.preferred(subtitleTracks) { selectSubtitleTrack(id: id) }
             state = .ready
             onTracksChange?(audioTracks, subtitleTracks)
             onTimeUpdate?(currentTime, duration)
@@ -435,9 +452,19 @@ public final class MPVBackend: PlayerProtocol {
         driver.setAudioDelay(seconds)
     }
 
+    public func appendExternalTrack(_ url: URL, audio: Bool) -> Bool {
+        guard let driver = driver as? DynamicLibMPVDriver,
+              let tracks = driver.addTrack(url, audio: audio) else { return false }
+        audioTracks = tracks.0
+        subtitleTracks = tracks.1
+        if !audio { externalSubtitleURLs.append(url) }
+        onTracksChange?(audioTracks, subtitleTracks)
+        return true
+    }
+
     public func loadExternalSubtitle(url: URL) {
         let result = driver.replaceExternalSubtitle(url: url)
-        externalSubtitleURLs = result.loaded ? [url] : []
+        if result.loaded { externalSubtitleURLs = [url] }
         subtitleTracks = result.tracks
         onTracksChange?(audioTracks, subtitleTracks)
     }

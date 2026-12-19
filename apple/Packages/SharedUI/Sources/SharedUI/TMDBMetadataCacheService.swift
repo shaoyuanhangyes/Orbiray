@@ -1,15 +1,25 @@
+import CorePlayer
 import CryptoKit
+import ImageIO
+
+public struct MetadataSearchReport: Sendable {
+    public let items: [MetadataSearchCandidate]
+    public let message: String
+    var seasons: (@Sendable (MetadataSearchCandidate) async -> [MetadataSearchCandidate])?
+}
 import Foundation
 import VFSKit
 
 /// 手动修改元数据时返回的候选影视条目（支持 TMDB 与免 Key 公开库 Cinemeta）。
 public struct MetadataSearchCandidate: Identifiable, Equatable, Hashable, Sendable {
     public enum Provider: String, Codable, Sendable, Equatable, Hashable {
+        case manual = "手动填写"
         case tmdb = "TMDB"
         case cinemeta = "Cinemeta"
     }
 
-    public let id: String
+    public var season: Int?
+    public var id: String { "\(provider.rawValue)#\(mediaType)#\(remoteId)#\(season ?? -1)" }
     public let provider: Provider
     public let remoteId: String
     public let mediaType: String // "movie" | "tv" | "series"
@@ -31,7 +41,7 @@ public struct MetadataSearchCandidate: Identifiable, Equatable, Hashable, Sendab
         overview: String? = nil,
         posterURLString: String? = nil
     ) {
-        self.id = "\(provider.rawValue)#\(mediaType)#\(remoteId)"
+
         self.provider = provider
         self.remoteId = remoteId
         self.mediaType = mediaType
@@ -60,6 +70,7 @@ private struct CachedTMDBRecord: Codable, Sendable {
     var originalTitle: String? = nil
 
     struct CachedCastMember: Codable, Sendable {
+        var profilePath: String? = nil
         let name: String
         let role: String
         let kind: String
@@ -80,6 +91,7 @@ private struct CachedTMDBRecord: Codable, Sendable {
 public struct FolderPosterCardInfo: Equatable, Sendable {
     public let posterData: Data?
     public let year: String?
+    public let originalTitle: String?
     public let displayTitle: String?
     public let isCollectionFolder: Bool
     public let needsReview: Bool
@@ -89,12 +101,14 @@ public struct FolderPosterCardInfo: Equatable, Sendable {
         posterData: Data?,
         year: String? = nil,
         displayTitle: String? = nil,
+        originalTitle: String? = nil,
         isCollectionFolder: Bool = false,
         needsReview: Bool = false,
         subtitleOverride: String? = nil
     ) {
         self.posterData = posterData
         self.year = year
+        self.originalTitle = originalTitle
         self.displayTitle = displayTitle
         self.isCollectionFolder = isCollectionFolder
         self.needsReview = needsReview
@@ -113,17 +127,32 @@ public actor TMDBMetadataCacheService {
         let provider: MetadataSearchCandidate.Provider
         let remoteId: String
         let isTV: Bool
+        var season: Int?
         var key: String { "\(provider.rawValue)-\(isTV ? "tv" : "movie")-\(remoteId)" }
     }
 
     // Store only opaque identifiers, separately from disposable artwork and metadata.
     private var bindings: [String: Binding] = [:]
     private var bindingURL: URL { cacheDirectory.appendingPathExtension("matches.json") }
-    private func storageKey(_ query: SearchQuery) -> String {
+    private func match(_ query: SearchQuery, _ local: Int?) -> Binding? {
         let key = Self.cacheKey(for: query)
-        return bindings[key]?.key ?? key
+        return bindings[key + "#s" + String(local ?? 1)] ?? bindings[key]
     }
 
+    private func storageKey(_ query: SearchQuery, _ local: Int? = nil) -> String {
+        match(query, local)?.key ?? Self.cacheKey(for: query)
+    }
+
+    private struct ParsedVideo {
+        let file: VFSEntry
+        let query: SearchQuery
+        let season: Int
+        let key: String
+    }
+    private var parsedSources: [String: [ParsedVideo]] = [:]
+    private var cachedIndex: [String: [String: VFSEntry]]?
+    // Share the first season response between the episode list and season artwork.
+    private var seasonResponses: [String: Data] = [:]
     private var memoryCache: [String: VideoEntryDetailMetadata] = [:]
     private var episodeStillCache: [String: Data] = [:]
     private var inFlightTasks: [String: Task<VideoEntryDetailMetadata?, Never>] = [:]
@@ -133,16 +162,200 @@ public actor TMDBMetadataCacheService {
         self.session = urlSession
         if let bytes = try? Data(contentsOf: cacheDirectory.appendingPathExtension("matches.json")),
            let saved = try? JSONDecoder().decode([String: Binding].self, from: bytes) {
-            bindings = saved.filter { $0.value.remoteId.range(of: #"^(tt)?[0-9]+$"#, options: .regularExpression) != nil }
+            bindings = saved.filter { _, binding in
+                if binding.provider == .manual { return UUID(uuidString: binding.remoteId) != nil }
+                return binding.remoteId.range(of: #"^(tt)?[0-9]+$"#, options: .regularExpression) != nil
+            }
         }
     }
 
     /// 解析元数据：剧集文件在剧集级元数据基础上叠加「当前季」的海报、年份、简介与分集列表（按季单独持久化）。
     public func resolveMetadata(for filename: String, apiKey: String?, folderSeason: Int? = nil) async -> VideoEntryDetailMetadata? {
-        guard let base = await resolveShowMetadata(for: filename, apiKey: apiKey) else { return nil }
+        let local = folderSeason ?? Self.extractSeasonNumber(from: filename)
         let query = Self.extractSearchQuery(from: filename)
-        guard bindings[Self.cacheKey(for: query)]?.isTV ?? query.isTV, let season = folderSeason ?? Self.extractSeasonNumber(from: filename) else { return base }
-        return await applySeasonOverlay(base: base, cacheKey: storageKey(query), season: season, apiKey: apiKey)
+        let binding = match(query, local)
+        guard var base = await resolveShowMetadata(for: filename, apiKey: apiKey, local: local) else { return nil }
+        let key = storageKey(query, local)
+        if binding?.isTV ?? query.isTV, let season = binding?.season ?? local {
+            base = await applySeasonOverlay(base: base, cacheKey: key, season: season, apiKey: apiKey)
+        }
+        base.originalTitle = loadRecord(cacheKey: key)?.originalTitle
+        return await localized(base, key: key, apiKey: apiKey)
+    }
+
+    private struct TranslationJob: Hashable {
+        let key: String
+        let season: Int?
+    }
+    private var pendingTranslations = Set<TranslationJob>()
+    private var translationWorker: Task<Void, Never>?
+    private var translationKey: String?
+    private var onTranslation: (@Sendable () async -> Void)?
+
+    public func configureTranslations(apiKey: String?, changed: @escaping @Sendable () async -> Void) {
+        translationWorker?.cancel()
+        translationWorker = nil
+        pendingTranslations.removeAll()
+        translationKey = apiKey
+        onTranslation = changed
+        guard let apiKey, !apiKey.isEmpty else { return }
+        for dir in (try? FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? [] {
+            enqueueTranslation(dir.lastPathComponent)
+        }
+    }
+
+    private func enqueueTranslation(_ key: String, season: Int? = nil) {
+        guard let token = translationKey, !token.isEmpty else { return }
+        pendingTranslations.insert(TranslationJob(key: key, season: season))
+        guard translationWorker == nil else { return }
+        translationWorker = Task(priority: .utility) {
+            var dirty = false
+            var last = ContinuousClock.now
+            while !Task.isCancelled, let job = pendingTranslations.popFirst() {
+                if await cacheEnglish(job, token: token) { dirty = true }
+                if dirty && ContinuousClock.now - last > .seconds(2) {
+                    await onTranslation?()
+                    dirty = false
+                    last = .now
+                }
+                await Task.yield()
+            }
+            guard !Task.isCancelled else { return }
+            translationWorker = nil
+            if dirty { await onTranslation?() }
+        }
+    }
+
+    func waitForTranslations() async { await translationWorker?.value }
+
+    private func cacheEnglish(_ job: TranslationJob, token: String) async -> Bool {
+        let key = job.key
+        guard let record = loadRecord(cacheKey: key), record.tmdbId > 0 else { return false }
+        let root = entryDirectory(for: key)
+        let dir = job.season.map { root.appendingPathComponent("seasons/s\($0)") } ?? root
+        let json = variant(record, dir, "en-US", "json")
+        let image = variant(record, dir, "en-US", "jpg")
+        if job.season == nil && record.mediaType != "movie" {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("seasons").path)) ?? [] {
+                if name.hasPrefix("s"), let number = Int(name.dropFirst()) { enqueueTranslation(key, season: number) }
+            }
+        }
+        let existing = localText(record, dir, "en-US")
+        let hasImage = FileManager.default.fileExists(atPath: image.path)
+        if existing != nil && (hasImage || existing?.noPoster == true) { return false }
+        let type = record.mediaType == "movie" ? "movie" : "tv"
+        let path = "\(type)/\(record.tmdbId)" + (job.season.map { "/season/\($0)" } ?? "")
+        guard let req = buildRequest(path: path, queryItems: [.init(name: "language", value: "en-US")], apiKey: token),
+              let bytes = await searchData(req), !Task.isCancelled,
+              let response = try? JSONDecoder().decode(EnglishResponse.self, from: bytes) else { return false }
+        let title = response.title ?? response.name
+        guard job.season != nil || title?.isEmpty == false else { return false }
+        let copy = LocalText(title: title, overview: response.overview, language: response.original_language,
+                             genres: response.genres?.map { $0.name }, episodes: response.episodes,
+                             noPoster: response.poster_path == nil)
+        let poster = hasImage ? nil : await downloadTMDBImage(path: response.poster_path, size: "w500")
+        guard !Task.isCancelled, loadRecord(cacheKey: key)?.cachedAt == record.cachedAt else { return false }
+        do {
+            if let poster, !poster.isEmpty { try poster.write(to: image, options: .atomic) }
+            try JSONEncoder().encode(copy).write(to: json, options: .atomic)
+            return true
+        } catch { return false }
+    }
+
+    private struct EnglishResponse: Decodable {
+        let name, title, overview, original_language, poster_path: String?
+        struct Genre: Decodable { let name: String }
+        let genres: [Genre]?
+        let episodes: [EnglishEpisode]?
+    }
+    private struct EnglishEpisode: Codable {
+        let episode_number: Int
+        let name, overview: String?
+    }
+
+    private func cacheLanguage(_ selection: String) -> String {
+        switch selection {
+        case "zh-CN": "auto"
+        case "en-CN", "en", "en-GB": "en-US"
+        default: selection
+        }
+    }
+
+    private struct LocalText: Codable {
+        let title: String?
+        let overview: String?
+        let language: String?
+        var genres: [String]?
+        var episodes: [EnglishEpisode]?
+        var noPoster: Bool?
+    }
+
+    private func variant(_ record: CachedTMDBRecord, _ dir: URL, _ choice: String, _ ext: String) -> URL {
+        dir.appendingPathComponent("localized-\(record.tmdbId)-\(choice).\(ext)")
+    }
+
+    private func localText(_ record: CachedTMDBRecord, _ dir: URL, _ choice: String) -> LocalText? {
+        guard choice != "auto", let bytes = try? Data(contentsOf: variant(record, dir, choice, "json")) else { return nil }
+        return try? JSONDecoder().decode(LocalText.self, from: bytes)
+    }
+
+    private func localized(_ base: VideoEntryDetailMetadata, key: String, apiKey: String?) async -> VideoEntryDetailMetadata {
+        let text = cacheLanguage(MediaLanguage.metadata.selection)
+        let art = cacheLanguage(MediaLanguage.artwork.selection)
+        guard text != "auto" || art != "auto", let record = loadRecord(cacheKey: key) else { return base }
+        let dir = entryDirectory(for: key)
+        var result = base
+        if text == "original", let original = record.originalTitle { result.displayTitle = original }
+        guard record.tmdbId > 0 else { return result }
+        let path = (record.mediaType == "movie" ? "movie/" : "tv/") + String(record.tmdbId)
+        func details(_ language: String) async -> [String: Any]? {
+            guard let apiKey, !apiKey.isEmpty, !Task.isCancelled,
+                  let req = buildRequest(path: path, queryItems: [.init(name: "language", value: language)], apiKey: apiKey),
+                  let data = await searchData(req) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        let poster = variant(record, dir, art, "jpg")
+        var copy = localText(record, dir, text)
+        var original = copy?.language ?? localText(record, dir, "original")?.language
+        let needsArt = art != "auto" && !FileManager.default.fileExists(atPath: poster.path)
+        if original == nil && ((text == "original" && copy == nil) || (art == "original" && needsArt)) {
+            original = await details("zh-CN")?["original_language"] as? String
+        }
+        let language = text == "original" ? original : text
+        let cover = art == "original" ? original : art
+        var posterPath: String?
+        if text != "auto", text != "en-US", copy == nil, let language, let json = await details(language),
+           let title = (json["title"] ?? json["name"]) as? String, !title.isEmpty {
+            copy = LocalText(title: title, overview: json["overview"] as? String, language: json["original_language"] as? String ?? original)
+            if language == cover { posterPath = json["poster_path"] as? String }
+            try? JSONEncoder().encode(copy).write(to: variant(record, dir, text, "json"), options: .atomic)
+        }
+        if let copy {
+            if let genres = copy.genres, !genres.isEmpty { result.genres = genres }
+            result.displayTitle = copy.title ?? result.displayTitle
+            if let overview = copy.overview, !overview.isEmpty { result.overview = overview }
+        }
+        if needsArt, art != "en-US", let cover {
+            if posterPath == nil { posterPath = await details(cover)?["poster_path"] as? String }
+            if let data = await downloadTMDBImage(path: posterPath, size: "w500") {
+                try? data.write(to: poster, options: .atomic)
+            }
+        }
+        if art != "auto", let data = try? Data(contentsOf: poster) { result.posterData = data }
+        if let season = base.matchedSeason {
+            let folder = dir.appendingPathComponent("seasons/s\(season)")
+            if text == "en-US", let seasonCopy = localText(record, folder, text) {
+                if let overview = seasonCopy.overview, !overview.isEmpty { result.overview = overview }
+                for ep in seasonCopy.episodes ?? [] {
+                    if let i = result.episodes.firstIndex(where: { $0.season == season && $0.episode == ep.episode_number }) {
+                        if let name = ep.name, !name.isEmpty { result.episodes[i].title = name }
+                        if let summary = ep.overview, !summary.isEmpty { result.episodes[i].overview = summary }
+                    }
+                }
+            }
+            if art == "en-US", let data = try? Data(contentsOf: variant(record, folder, art, "jpg")) { result.posterData = data }
+        }
+        return result
     }
 
     /// 从文件名提取季号（S02E01 / Season 2 / S02 / 第2季）。
@@ -172,7 +385,7 @@ public actor TMDBMetadataCacheService {
 
     public static func explicitSeason(in filename: String) -> Int? {
         let stem = normalizedSeasonName(URL(fileURLWithPath: filename).lastPathComponent)
-        guard let regex = try? NSRegularExpression(pattern: #"(?i)(?:\bSeason[ ._-]*(\d{1,2})(?!\d)|(?:^|[\s._\[(-])S(\d{1,2})(?=E\d|$|[\s._\])\-])|第\s*(\d{1,2})\s*季)"#) else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: #"(?i)(?:\bSeason[ ._-]*(\d{1,2})(?!\d)|(?:^|(?<=\p{Han})|[\s._\[(-])S(\d{1,2})(?=EP?\d|$|[\s._\])\-])|第\s*(\d{1,2})\s*季)"#) else { return nil }
         let ns = stem as NSString
         guard let m = regex.firstMatch(in: stem, range: NSRange(location: 0, length: ns.length)) else { return nil }
         for i in 1..<m.numberOfRanges where m.range(at: i).location != NSNotFound {
@@ -210,10 +423,15 @@ public actor TMDBMetadataCacheService {
                 if !trimmedKey.isEmpty, let show = loadRecord(cacheKey: cacheKey), show.mediaType == "tv", show.tmdbId > 0 {
                     fetched = await fetchTMDBSeason(tvId: show.tmdbId, seasonNumber: season, apiKey: trimmedKey)
                 }
-                if fetched == nil, record == nil {
-                    // 免 Key 回退：TVmaze 公开 API 提供每季独立海报与首播日期
-                    let showRecord = loadRecord(cacheKey: cacheKey)
-                    fetched = await fetchTVmazeSeason(imdbId: showRecord?.imdbId, title: showRecord?.displayTitle ?? base.displayTitle, seasonNumber: season)
+                if fetched?.poster == nil, poster?.isEmpty != false, !cacheKey.hasPrefix("手动填写-"),
+                   Date().timeIntervalSince(posterAttempts[memKey] ?? .distantPast) > 120 {
+                    posterAttempts[memKey] = Date()
+                    let show = loadRecord(cacheKey: cacheKey)
+                    let fallback = await fetchTVmazeSeason(imdbId: show?.imdbId, title: show?.displayTitle ?? base.displayTitle, seasonNumber: season)
+                    if let fallback {
+                        // Keep the original episode list when only artwork is missing.
+                        fetched = (fetched?.record ?? record ?? fallback.record, fallback.poster)
+                    }
                 }
                 if let fetched {
                     record = fetched.record
@@ -222,6 +440,7 @@ public actor TMDBMetadataCacheService {
                     if let enc = try? JSONEncoder().encode(fetched.record) {
                         try? enc.write(to: seasonDir.appendingPathComponent("season.json"), options: .atomic)
                     }
+                    enqueueTranslation(cacheKey, season: season)
                     if let p = fetched.poster, !p.isEmpty {
                         try? p.write(to: seasonDir.appendingPathComponent("poster.jpg"), options: .atomic)
                     }
@@ -248,7 +467,7 @@ public actor TMDBMetadataCacheService {
             .first?.airDate.flatMap { $0.count >= 4 ? String($0.prefix(4)) : nil }
 
         return VideoEntryDetailMetadata(
-            displayTitle: base.displayTitle,
+            displayTitle: base.displayTitle, originalTitle: base.originalTitle,
             year: seasonYear ?? base.year,
             runtimeText: base.runtimeText,
             contentRating: base.contentRating,
@@ -259,7 +478,7 @@ public actor TMDBMetadataCacheService {
             backdropData: base.backdropData,
             logoData: base.logoData,
             posterData: poster ?? (season == 1 ? base.posterData : nil),
-            episodes: mergedEpisodes
+            episodes: mergedEpisodes, matchedSeason: season
         )
     }
 
@@ -285,12 +504,13 @@ public actor TMDBMetadataCacheService {
         if let imdbId, !imdbId.isEmpty {
             show = await get("https://api.tvmaze.com/lookup/shows?imdb=\(imdbId)", Show.self)
         }
-        if show == nil, let q = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+        if show == nil, imdbId == nil, let q = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
             show = await get("https://api.tvmaze.com/singlesearch/shows?q=\(q)", Show.self)
         }
         guard let show, let seasons = await get("https://api.tvmaze.com/shows/\(show.id)/seasons", [Season].self),
               let s = seasons.first(where: { $0.number == seasonNumber }) else { return nil }
-        let poster = await downloadRawImage(urlString: s.image?.original ?? s.image?.medium)
+        var poster = await downloadRawImage(urlString: s.image?.original)
+        if poster == nil { poster = await downloadRawImage(urlString: s.image?.medium) }
         let summary = s.summary?.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let year = s.premiereDate.flatMap { $0.count >= 4 ? String($0.prefix(4)) : nil }
@@ -298,9 +518,15 @@ public actor TMDBMetadataCacheService {
     }
 
     private func fetchTMDBSeason(tvId: Int, seasonNumber: Int, apiKey: String) async -> (record: CachedSeasonRecord, poster: Data?)? {
-        guard let req = buildRequest(path: "tv/\(tvId)/season/\(seasonNumber)", queryItems: [URLQueryItem(name: "language", value: "zh-CN")], apiKey: apiKey),
-              let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+        let data: Data
+        if let shared = seasonResponses.removeValue(forKey: "\(tvId)/\(seasonNumber)") {
+            data = shared
+        } else {
+            guard let req = buildRequest(path: "tv/\(tvId)/season/\(seasonNumber)", queryItems: [URLQueryItem(name: "language", value: "zh-CN")], apiKey: apiKey),
+                  let (bytes, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+            data = bytes
+        }
         struct Resp: Decodable {
             struct Ep: Decodable {
                 let episode_number: Int?; let name: String?; let overview: String?
@@ -335,17 +561,85 @@ public actor TMDBMetadataCacheService {
     }
 
     /// 剧集级（不区分季）元数据：L1 内存 → L2 磁盘 → 在线刮削。
-    private func resolveShowMetadata(for filename: String, apiKey: String?) async -> VideoEntryDetailMetadata? {
+    // Missing artwork must not turn an otherwise valid metadata hit into a permanent miss.
+    private var posterAttempts: [String: Date] = [:]
+    private var repairs: [String: Task<Data?, Never>] = [:]
+
+    public func repairIndexedPoster(for file: VFSEntry, apiKey: String?) async -> Bool {
+        let filename = VideoFilenameMetadataParser.metadataFilename(for: file)
+        let key = storageKey(Self.extractSearchQuery(from: filename), VideoFilenameMetadataParser.extractSeasonEpisode(from: file)?.season)
+        guard let hit = loadFromDisk(cacheKey: key), hit.posterData == nil else { return false }
+        return await repairingPoster(hit, key: key, apiKey: apiKey).posterData != nil
+    }
+
+    private func repairingPoster(_ hit: VideoEntryDetailMetadata, key: String, apiKey: String?) async -> VideoEntryDetailMetadata {
+        guard hit.posterData?.isEmpty != false, !key.hasPrefix("手动填写-") else { return hit }
+        if let pending = repairs[key] {
+            _ = await pending.value
+            return loadFromDisk(cacheKey: key) ?? hit
+        }
+        guard Date().timeIntervalSince(posterAttempts[key] ?? .distantPast) > 120,
+              let record = loadRecord(cacheKey: key) else { return hit }
+        posterAttempts[key] = Date()
+        let task = Task { await self.recoverArtwork(record, apiKey: apiKey) }
+        repairs[key] = task
+        defer { repairs[key] = nil }
+        guard let data = await task.value, !task.isCancelled,
+              loadRecord(cacheKey: key)?.cachedAt == record.cachedAt else { return hit }
+        do {
+            try data.write(to: entryDirectory(for: key).appendingPathComponent("poster.jpg"), options: .atomic)
+            let updated = loadFromDisk(cacheKey: key) ?? hit
+            memoryCache[key] = updated
+            return updated
+        } catch { return hit }
+    }
+
+    private func recoverArtwork(_ record: CachedTMDBRecord, apiKey: String?) async -> Data? {
+        let movie = record.mediaType == "movie"
+        if let apiKey, !apiKey.isEmpty, record.tmdbId > 0,
+           let request = buildRequest(path: "\(movie ? "movie" : "tv")/\(record.tmdbId)/images",
+                                      queryItems: [], apiKey: apiKey),
+           let data = await searchData(request),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let posters = json["posters"] as? [[String: Any]] {
+            let ordered = posters.filter { $0["iso_639_1"] as? String == "zh" } + posters
+            var tried = Set<String>()
+            for row in ordered {
+                guard let path = row["file_path"] as? String, tried.insert(path).inserted else { continue }
+                if let bytes = await downloadTMDBImage(path: path, size: "w342"), validArtwork(bytes) { return bytes }
+                if tried.count >= 3 || Task.isCancelled { break }
+            }
+        }
+        var external = record.imdbId
+        if external == nil, record.tmdbId > 0, let apiKey, !apiKey.isEmpty,
+           let request = buildRequest(path: "\(movie ? "movie" : "tv")/\(record.tmdbId)/external_ids", queryItems: [], apiKey: apiKey),
+           let data = await searchData(request),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            external = json["imdb_id"] as? String
+        }
+        if let id = external, id.range(of: #"^tt[0-9]+$"#, options: .regularExpression) != nil,
+           let link = await imdbItem(id, type: movie ? "movie" : "series").first?.posterURLString,
+           let data = await downloadRawImage(urlString: link), validArtwork(data) { return data }
+        return nil
+    }
+
+    private func validArtwork(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 64] as CFDictionary) != nil
+    }
+
+    private func resolveShowMetadata(for filename: String, apiKey: String?, local: Int?) async -> VideoEntryDetailMetadata? {
         let query = Self.extractSearchQuery(from: filename)
         guard !query.title.isEmpty else { return nil }
-        let key = storageKey(query)
-        let binding = bindings[Self.cacheKey(for: query)]
+        let key = storageKey(query, local)
+        let binding = match(query, local)
         let isTV = binding?.isTV ?? query.isTV
-        let seasonNumber = Self.extractSeasonNumber(from: filename) ?? 1
+        let seasonNumber = binding?.season ?? local ?? 1
 
         // 1. L1 内存缓存（< 0.1ms）
         if let hit = memoryCache[key], (!isTV || !hit.episodes.isEmpty || binding != nil) {
-            return hit
+            return await repairingPoster(hit, key: key, apiKey: apiKey)
         }
 
         // 2. L2 用户数据目录磁盘缓存（~1-3ms，离线可用；若剧集旧缓存无分集列表则在线升级补全）
@@ -353,7 +647,7 @@ public actor TMDBMetadataCacheService {
         let wrongType = isTV && loadRecord(cacheKey: key)?.mediaType == "movie"
         if let diskHit, !wrongType, (!isTV || !diskHit.episodes.isEmpty || binding != nil) {
             memoryCache[key] = diskHit
-            return diskHit
+            return await repairingPoster(diskHit, key: key, apiKey: apiKey)
         }
 
         // 3. 在线刮削（合并并发请求）：已填 TMDB Key 优先走 TMDB（全中文），未填或未命中自动回退免 Key 公开影视元数据
@@ -378,6 +672,7 @@ public actor TMDBMetadataCacheService {
         inFlightTasks.removeValue(forKey: key)
         if let result {
             memoryCache[key] = result
+            return await repairingPoster(result, key: key, apiKey: apiKey)
         }
         return result
     }
@@ -392,8 +687,9 @@ public actor TMDBMetadataCacheService {
     public func resolveCardInfo(for filename: String, apiKey: String?, folderSeason: Int? = nil) async -> FolderPosterCardInfo {
         let meta = await resolveMetadata(for: filename, apiKey: apiKey, folderSeason: folderSeason)
         let query = Self.extractSearchQuery(from: filename)
-        let pinned = bindings[Self.cacheKey(for: query)] != nil
-        let record = loadRecord(cacheKey: storageKey(query))
+        let local = folderSeason ?? Self.extractSeasonNumber(from: filename)
+        let pinned = match(query, local) != nil
+        let record = loadRecord(cacheKey: storageKey(query, local))
         let names = [record?.displayTitle, record?.originalTitle].compactMap { $0 }
         let exact = Self.titleVariants(query.title).contains { title in
             names.contains { Self.matchScore(queryTitle: title, queryYear: nil, candidateTitle: $0, candidateYear: nil) >= 140 }
@@ -404,7 +700,7 @@ public actor TMDBMetadataCacheService {
         return FolderPosterCardInfo(
             posterData: meta?.posterData ?? meta?.backdropData,
             year: meta?.year,
-            displayTitle: meta?.displayTitle,
+            displayTitle: meta?.displayTitle, originalTitle: meta?.originalTitle,
             needsReview: review
         )
     }
@@ -418,7 +714,7 @@ public actor TMDBMetadataCacheService {
     ) async -> Data? {
         let query = Self.extractSearchQuery(from: filename)
         guard !query.title.isEmpty else { return nil }
-        let key = storageKey(query)
+        let key = storageKey(query, Self.extractSeasonNumber(from: filename))
         let memKey = "\(key)#s\(season)e\(episode)"
 
         if let mem = episodeStillCache[memKey] {
@@ -467,6 +763,14 @@ public actor TMDBMetadataCacheService {
     }
 
     public func clearCache() {
+        translationWorker?.cancel()
+        translationWorker = nil
+        pendingTranslations.removeAll()
+        repairs.values.forEach { $0.cancel() }
+        posterAttempts.removeAll()
+        parsedSources.removeAll()
+        cachedIndex = nil
+        seasonResponses.removeAll()
         memoryCache.removeAll()
         episodeStillCache.removeAll()
         seasonMemoryCache.removeAll()
@@ -477,14 +781,116 @@ public actor TMDBMetadataCacheService {
     public func invalidateCache(for filename: String) {
         let query = Self.extractSearchQuery(from: filename)
         guard !query.title.isEmpty else { return }
-        let key = storageKey(query)
+        let key = storageKey(query, Self.extractSeasonNumber(from: filename))
+        repairs[key]?.cancel()
+        posterAttempts[key] = nil
+        seasonResponses.removeAll()
         memoryCache.removeValue(forKey: key)
         episodeStillCache = episodeStillCache.filter { !$0.key.hasPrefix("\(key)#") }
         seasonMemoryCache = seasonMemoryCache.filter { !$0.key.hasPrefix("\(key)#") }
-        try? FileManager.default.removeItem(at: entryDirectory(for: key))
+        if !key.hasPrefix("手动填写-") { try? FileManager.default.removeItem(at: entryDirectory(for: key)) }
     }
 
-    /// 手动搜索候选影片/剧集列表（有 TMDB Key 时优先返回 TMDB 结果，同时回退免 Key 公开库）。
+    private actor Issues {
+        var messages = Set<String>()
+        func add(_ text: String) { messages.insert(text) }
+    }
+    @TaskLocal private static var issues: Issues?
+
+    private func searchData(_ request: URLRequest) async -> Data? {
+        let source = request.url?.host == "api.themoviedb.org" ? "TMDB" : "Cinemeta"
+        do {
+            let (data, response) = try await session.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            switch code {
+            case 200...299: return data
+            case 404: break
+            case 401, 403: await Self.issues?.add(source + uiText(" 授权失败，请检查密钥或访问权限", " authorization failed. Check the key and permissions."))
+            case 429: await Self.issues?.add(source + uiText(" 请求过多，请稍后重试", " rate limit reached. Try again later."))
+            default: await Self.issues?.add(source + uiText(" 服务异常（HTTP ", " service error (HTTP ") + String(code) + "）")
+            }
+        } catch {
+            await Self.issues?.add(source + uiText(" 网络连接失败，请检查网络后重试", " connection failed. Check your network."))
+        }
+        return nil
+    }
+
+    public func manualSearch(keyword: String, mediaTypeFilter: String, apiKey: String?) async -> MetadataSearchReport {
+        let issues = Issues()
+        let items = await Self.$issues.withValue(issues) {
+            await searchCandidates(keyword: keyword, mediaTypeFilter: mediaTypeFilter, apiKey: apiKey)
+        }
+        return MetadataSearchReport(items: items, message: await issues.messages.sorted().joined(separator: " · "),
+                                    seasons: { await self.seasonOptions($0, apiKey: apiKey) })
+    }
+
+    private func seasonOptions(_ show: MetadataSearchCandidate, apiKey: String?) async -> [MetadataSearchCandidate] {
+        var options: [MetadataSearchCandidate] = []
+        func add(_ n: Int, _ date: String?, _ count: Int?, _ poster: String?) {
+            guard n >= 0, !options.contains(where: { $0.season == n }) else { return }
+            var row = MetadataSearchCandidate(provider: show.provider, remoteId: show.remoteId,
+                mediaType: show.mediaType, title: show.title, year: date.map { String($0.prefix(4)) },
+                overview: count.map { uiText("\($0) 集", "\($0) episodes") }, posterURLString: poster)
+            row.season = n
+            options.append(row)
+        }
+        if show.provider == .tmdb, let apiKey, let id = Int(show.remoteId),
+           let request = buildRequest(path: "tv/\(id)", queryItems: [.init(name: "language", value: "zh-CN")], apiKey: apiKey),
+           let data = await searchData(request),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let seasons = object["seasons"] as? [[String: Any]] {
+            for item in seasons {
+                guard let n = item["season_number"] as? Int else { continue }
+                add(n, item["air_date"] as? String, item["episode_count"] as? Int,
+                    (item["poster_path"] as? String).map { "https://image.tmdb.org/t/p/w185" + $0 })
+            }
+        } else if show.provider == .cinemeta,
+                  show.remoteId.range(of: #"^tt[0-9]+$"#, options: .regularExpression) != nil,
+                  let url = URL(string: "https://v3-cinemeta.strem.io/meta/series/\(show.remoteId).json"),
+                  let data = await searchData(URLRequest(url: url, timeoutInterval: 10)),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let meta = object["meta"] as? [String: Any], let videos = meta["videos"] as? [[String: Any]] {
+            for (n, episodes) in Dictionary(grouping: videos, by: { $0["season"] as? Int ?? -1 }) {
+                add(n, episodes.compactMap { $0["released"] as? String }.min(), episodes.count, nil)
+            }
+        }
+        return options.sorted { ($0.season ?? 0) < ($1.season ?? 0) }
+    }
+
+    static func manualKeywords(_ text: String) -> [String] {
+        let stem = text.replacingOccurrences(of: #"(?i)\.(mkv|mp4|avi|mov|ts|m4v|webm)$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?:全\s*\d+\s*集|第[一二三四五六七八九十百\d]+[季集]|已完结|高码率|[48]K高码率).*$"#, with: "", options: .regularExpression)
+        let clean = extractSearchQuery(from: stem + ".mkv").title
+        let base = clean.isEmpty ? text : clean
+        var names = titleVariants(base)
+        let aliases = text.components(separatedBy: CharacterSet(charactersIn: "/／|｜（(【[")).compactMap { part -> String? in
+            let alias = part.components(separatedBy: CharacterSet(charactersIn: "）)】]")).first ?? ""
+            let name = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard name.count >= 2, name.range(of: #"\p{L}"#, options: .regularExpression) != nil,
+                  name.range(of: #"(?i)^(?:4k|8k|1080p|2160p|hdr|s\d+|字幕组)"#, options: .regularExpression) == nil else { return nil }
+            return extractSearchQuery(from: name + ".mkv").title
+        }
+        if aliases.count > 1 && !text.contains("/") { names += aliases.prefix(3) }
+        for transform in ["Hant-Hans", "Hans-Hant"] {
+            if let variant = base.applyingTransform(StringTransform(transform), reverse: false) {
+                names += titleVariants(variant)
+            }
+        }
+        var seen = Set<String>()
+        return names.filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
+    private func imdbItem(_ id: String, type: String) async -> [MetadataSearchCandidate] {
+        guard let url = URL(string: "https://v3-cinemeta.strem.io/meta/\(type)/\(id).json"),
+              let data = await searchData(URLRequest(url: url, timeoutInterval: 10)),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let meta = object["meta"] as? [String: Any], let title = meta["name"] as? String,
+              (meta["type"] as? String ?? type) == type else { return [] }
+        return [.init(provider: .cinemeta, remoteId: id, mediaType: type, title: title,
+                      year: (meta["releaseInfo"] as? String).map { String($0.prefix(4)) },
+                      overview: meta["description"] as? String, posterURLString: meta["poster"] as? String)]
+    }
+
     public func searchCandidates(
         keyword: String,
         mediaTypeFilter: String = "all", // "all" | "movie" | "tv"
@@ -497,7 +903,8 @@ public actor TMDBMetadataCacheService {
         let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         if trimmed.lowercased().hasPrefix("tmdb:") {
-            guard !trimmedKey.isEmpty, let id = Int(trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)), id > 0 else { return [] }
+            guard !trimmedKey.isEmpty else { await Self.issues?.add(uiText("请在设置中配置 TMDB 密钥", "Add a TMDB key in Settings.")); return [] }
+            guard let id = Int(trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)), id > 0 else { await Self.issues?.add(uiText("TMDB 编号格式示例 tmdb:1399", "TMDB ID example: tmdb:1399")); return [] }
             for type in ["tv", "movie"] where mediaTypeFilter == "all" || mediaTypeFilter == type {
                 guard let detail = await fetchTMDBDetail(id: id, mediaType: type, apiKey: trimmedKey) else { continue }
                 results.append(MetadataSearchCandidate(provider: .tmdb, remoteId: String(id), mediaType: type,
@@ -506,48 +913,113 @@ public actor TMDBMetadataCacheService {
             }
             return results
         }
-        if !trimmedKey.isEmpty {
-            if mediaTypeFilter == "all" || mediaTypeFilter == "movie" {
-                results.append(contentsOf: await searchTMDBCandidates(keyword: trimmed, type: "movie", apiKey: trimmedKey))
-            }
-            if mediaTypeFilter == "all" || mediaTypeFilter == "tv" {
-                results.append(contentsOf: await searchTMDBCandidates(keyword: trimmed, type: "tv", apiKey: trimmedKey))
-            }
+        let lower = trimmed.lowercased()
+        let imdb = lower.hasPrefix("imdb:") ? String(lower.dropFirst(5)).trimmingCharacters(in: .whitespaces) : lower
+        let exact = imdb.range(of: #"^tt[0-9]{7,10}$"#, options: .regularExpression) != nil
+        if lower.hasPrefix("imdb:") && !exact {
+            await Self.issues?.add(uiText("IMDb 编号格式示例 tt0944947", "IMDb ID example: tt0944947"))
+            return []
         }
-
-        if results.isEmpty {
-            if mediaTypeFilter == "all" || mediaTypeFilter == "movie" {
-                results.append(contentsOf: await searchPublicCatalogCandidates(keyword: trimmed, type: "movie"))
+        let types = ["movie", "tv"].filter { mediaTypeFilter == "all" || mediaTypeFilter == $0 }
+        var seen = Set<String>()
+        for name in exact ? [imdb] : Self.manualKeywords(trimmed) {
+            if Task.isCancelled { return [] }
+            let batch = await withTaskGroup(of: [MetadataSearchCandidate].self) { group in
+                for type in types {
+                    let catalog = type == "tv" ? "series" : "movie"
+                    if exact {
+                        group.addTask { await self.imdbItem(imdb, type: catalog) }
+                    } else {
+                        if !trimmedKey.isEmpty {
+                            group.addTask { await self.searchTMDBCandidates(keyword: name, type: type, apiKey: trimmedKey) }
+                        }
+                        group.addTask { await self.searchPublicCatalogCandidates(keyword: name, type: catalog) }
+                    }
+                }
+                var rows = [MetadataSearchCandidate]()
+                for await items in group { rows += items }
+                return rows.sorted { $0.provider == .tmdb && $1.provider != .tmdb }
             }
-            if mediaTypeFilter == "all" || mediaTypeFilter == "tv" {
-                results.append(contentsOf: await searchPublicCatalogCandidates(keyword: trimmed, type: "series"))
-            }
+            results += batch.filter { seen.insert($0.id).inserted }
+            if results.contains(where: { $0.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) { break }
+            if let issues = Self.issues, await issues.messages.count >= (trimmedKey.isEmpty ? 1 : 2) { break }
         }
-
         return results
     }
 
-    /// 将用户手动选中的候选数据源直接应用并覆盖写入该文件名对应的持久化用户数据缓存。
+    private func folderKey(_ source: NetworkMediaSourceConfig, _ path: String) -> String {
+        let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "folder:" + GalleryTitle.key(source) + ":" + digest
+    }
+
+    public func hasFolderOverride(source: NetworkMediaSourceConfig, path: String) -> Bool {
+        bindings[folderKey(source, path)] != nil
+    }
+
+    public func clearFolderOverride(source: NetworkMediaSourceConfig, path: String) throws {
+        var updated = bindings
+        updated.removeValue(forKey: folderKey(source, path))
+        try JSONEncoder().encode(updated).write(to: bindingURL, options: .atomic)
+        bindings = updated
+    }
+
+    public func folderOverride(source: NetworkMediaSourceConfig, path: String, apiKey: String?) async -> FolderPosterCardInfo? {
+        guard let binding = bindings[folderKey(source, path)] else { return nil }
+        let query = Self.extractSearchQuery(from: (path as NSString).lastPathComponent + ".mkv")
+        var base = memoryCache[binding.key] ?? loadFromDisk(cacheKey: binding.key)
+        if base == nil {
+            base = await loadBinding(binding, query: query, season: binding.season ?? 1, apiKey: apiKey ?? "")
+        }
+        guard var info = base else { return nil }
+        if let season = binding.season {
+            info = await applySeasonOverlay(base: info, cacheKey: binding.key, season: season, apiKey: apiKey)
+        }
+        info = await localized(info, key: binding.key, apiKey: apiKey)
+        return FolderPosterCardInfo(posterData: info.posterData ?? info.backdropData, year: info.year,
+                                    displayTitle: info.displayTitle, originalTitle: info.originalTitle)
+    }
+
     public func applyCandidate(
         _ candidate: MetadataSearchCandidate,
         forFilename filename: String,
         apiKey: String?,
-        folderSeason: Int? = nil
+        folderSeason: Int? = nil, folder: (source: NetworkMediaSourceConfig, path: String)? = nil
     ) async -> VideoEntryDetailMetadata? {
         let query = Self.extractSearchQuery(from: filename)
-        guard !query.title.isEmpty else { return nil }
-        let binding = Binding(provider: candidate.provider, remoteId: candidate.remoteId, isTV: candidate.isTV)
-        let season = folderSeason ?? Self.extractSeasonNumber(from: filename) ?? 1
+        guard folder != nil || !query.title.isEmpty else { return nil }
+        let binding = Binding(provider: candidate.provider, remoteId: candidate.remoteId, isTV: candidate.isTV, season: candidate.season)
+        let local = folderSeason ?? Self.extractSeasonNumber(from: filename) ?? 1
+        let season = candidate.season ?? local
+        if candidate.provider == .manual {
+            guard UUID(uuidString: candidate.remoteId) != nil, !candidate.title.isEmpty else { return nil }
+            var poster: Data?
+            if let link = candidate.posterURLString {
+                guard let url = URL(string: link), url.scheme == "https", url.user == nil, url.password == nil,
+                      let data = await downloadRawImage(urlString: link),
+                      let image = CGImageSourceCreateWithData(data as CFData, nil),
+                      CGImageSourceCreateThumbnailAtIndex(image, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 64] as CFDictionary) != nil else { return nil }
+                poster = data
+            }
+            let record = CachedTMDBRecord(tmdbId: 0, mediaType: candidate.mediaType, displayTitle: candidate.title,
+                year: candidate.year, runtimeText: nil, contentRating: nil, rating: nil, genres: [],
+                overview: candidate.overview, cast: [], episodes: [], cachedAt: Date())
+            saveToDisk(cacheKey: binding.key, record: record, backdrop: nil, poster: poster)
+            if poster != nil && loadFromDisk(cacheKey: binding.key)?.posterData == nil { return nil }
+        }
         guard let resolved = await loadBinding(binding, query: query, season: season, apiKey: apiKey ?? "") else { return nil }
         var updated = bindings
-        updated[Self.cacheKey(for: query)] = binding
+        if let folder {
+            updated[folderKey(folder.source, folder.path)] = binding
+        } else {
+            updated[Self.cacheKey(for: query) + (candidate.season == nil ? "" : "#s\(local)")] = binding
+        }
         do {
             try FileManager.default.createDirectory(at: bindingURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(updated).write(to: bindingURL, options: .atomic)
         } catch { return nil }
         bindings = updated
         memoryCache[binding.key] = resolved
-        if binding.isTV {
+        if binding.isTV && (folder == nil || binding.season != nil) {
             return await applySeasonOverlay(base: resolved, cacheKey: binding.key, season: season, apiKey: apiKey)
         }
         return resolved
@@ -555,6 +1027,8 @@ public actor TMDBMetadataCacheService {
 
     private func loadBinding(_ binding: Binding, query: SearchQuery, season: Int, apiKey: String) async -> VideoEntryDetailMetadata? {
         switch binding.provider {
+        case .manual:
+            return loadFromDisk(cacheKey: binding.key)
         case .tmdb:
             guard let id = Int(binding.remoteId), id > 0, !apiKey.isEmpty else { return nil }
             return await fetchAndSaveTMDBDetail(id: id, mediaType: binding.isTV ? "tv" : "movie",
@@ -584,6 +1058,9 @@ public actor TMDBMetadataCacheService {
     }
 
     public static func extractSearchQuery(from filename: String) -> SearchQuery {
+        if let arc = VideoFilenameMetadataParser.storyEpisode(filename) {
+            return extractSearchQuery(from: arc.title + ".S01E01.mkv")
+        }
         let stem = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
         let parsed = VideoFilenameMetadataParser.parse(filename: filename)
         let isTV = normalizedSeasonName(stem).range(
@@ -592,7 +1069,7 @@ public actor TMDBMetadataCacheService {
         ) != nil
 
         var working = normalizedSeasonName(stem)
-            .replacingOccurrences(of: #"(?<=\p{Han})(?=第\d+季)"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)(?<=\p{Han})(?=第\d+季|S\d{1,2}(?:E|$))"#, with: " ", options: .regularExpression)
         // 去掉中括号字幕组标签如 [Sailor字幕组] [97FEC6C9]
         if let bracketRegex = try? NSRegularExpression(pattern: #"\[[^\]]*\]|\([^\)]*\)|【[^】]*】"#) {
             let range = NSRange(working.startIndex..., in: working)
@@ -629,7 +1106,8 @@ public actor TMDBMetadataCacheService {
     // MARK: - Disk Persistence
 
     private func entryDirectory(for key: String) -> URL {
-        cacheDirectory.appendingPathComponent(key, isDirectory: true)
+        let base = key.hasPrefix("手动填写-") ? cacheDirectory.appendingPathExtension("custom") : cacheDirectory
+        return base.appendingPathComponent(key, isDirectory: true)
     }
 
     private func loadFromDisk(cacheKey: String) -> VideoEntryDetailMetadata? {
@@ -647,7 +1125,7 @@ public actor TMDBMetadataCacheService {
             VideoCastMember(
                 name: $0.name,
                 role: $0.role,
-                kind: VideoCastMember.Kind(rawValue: $0.kind) ?? .actor
+                kind: VideoCastMember.Kind(rawValue: $0.kind) ?? .actor, profilePath: $0.profilePath
             )
         }
 
@@ -664,7 +1142,7 @@ public actor TMDBMetadataCacheService {
         }
 
         return VideoEntryDetailMetadata(
-            displayTitle: record.displayTitle,
+            displayTitle: record.displayTitle, originalTitle: record.originalTitle,
             year: record.year,
             runtimeText: record.runtimeText,
             contentRating: record.contentRating,
@@ -709,7 +1187,7 @@ public actor TMDBMetadataCacheService {
             match = await searchPublicCatalog(title: title, year: query.year, type: primaryType)
             if match != nil { break }
         }
-        if match == nil, !query.isTV || query.year != nil {
+        if match == nil, query.isTV, query.year != nil {
             match = await searchPublicCatalog(title: query.title, year: nil, type: "series")
         }
         guard let found = match else { return nil }
@@ -833,7 +1311,7 @@ public actor TMDBMetadataCacheService {
             rating: meta.imdbRating,
             genres: Array((meta.genre ?? []).prefix(4)),
             overview: meta.description,
-            cast: castList.map { .init(name: $0.name, role: $0.role, kind: $0.kind.rawValue) },
+            cast: castList.map { .init(profilePath: $0.profilePath, name: $0.name, role: $0.role, kind: $0.kind.rawValue) },
             episodes: episodeList.map {
                 .init(
                     season: $0.season,
@@ -849,6 +1327,7 @@ public actor TMDBMetadataCacheService {
         )
         if id.hasPrefix("tt") { record.imdbId = id }
         saveToDisk(cacheKey: cacheKey, record: record, backdrop: bd, poster: ps, logo: lg)
+        if record.tmdbId > 0 { enqueueTranslation(cacheKey) }
 
         return VideoEntryDetailMetadata(
             displayTitle: displayTitle,
@@ -873,9 +1352,7 @@ public actor TMDBMetadataCacheService {
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
-        guard let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
+        guard let data = await searchData(req) else {
             return []
         }
 
@@ -912,9 +1389,7 @@ public actor TMDBMetadataCacheService {
             URLQueryItem(name: "include_adult", value: "false")
         ]
         guard let req = buildRequest(path: "search/\(type)", queryItems: items, apiKey: apiKey),
-              let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
+              let data = await searchData(req) else {
             return []
         }
         struct SearchResp: Decodable {
@@ -1053,7 +1528,10 @@ public actor TMDBMetadataCacheService {
             if lScore != rScore { return lScore < rScore }
             return lhs.offset > rhs.offset
         }
-        guard let best = ranked?.element else { return nil }
+        guard let best = ranked?.element, let name = best.name,
+              Self.matchScore(queryTitle: title, queryYear: nil, candidateTitle: name, candidateYear: nil) >= 60,
+              Self.matchScore(queryTitle: title, queryYear: year, candidateTitle: name, candidateYear: best.releaseInfo) >= 60
+        else { return nil }
         return (best.id, type)
     }
 
@@ -1119,7 +1597,7 @@ public actor TMDBMetadataCacheService {
         async let backdropData = downloadTMDBImage(path: detail.backdropPath, size: "w1280")
         async let posterData = downloadTMDBImage(path: detail.posterPath, size: "w500")
         async let tvEpisodes: [VideoEpisodeMetadata] = (mediaType == "tv")
-            ? fetchTMDBSeasonEpisodes(tvId: id, seasonNumber: max(1, seasonNumber), apiKey: apiKey)
+            ? fetchTMDBSeasonEpisodes(tvId: id, seasonNumber: max(0, seasonNumber), apiKey: apiKey)
             : []
         let (bd, ps, episodes) = await (backdropData, posterData, tvEpisodes)
 
@@ -1133,7 +1611,7 @@ public actor TMDBMetadataCacheService {
             rating: detail.rating,
             genres: detail.genres,
             overview: detail.overview,
-            cast: detail.cast.map { .init(name: $0.name, role: $0.role, kind: $0.kind.rawValue) },
+            cast: detail.cast.map { .init(profilePath: $0.profilePath, name: $0.name, role: $0.role, kind: $0.kind.rawValue) },
             episodes: episodes.map {
                 .init(
                     season: $0.season,
@@ -1149,9 +1627,10 @@ public actor TMDBMetadataCacheService {
         )
         record.originalTitle = detail.originalTitle
         saveToDisk(cacheKey: cacheKey, record: record, backdrop: bd, poster: ps)
+        enqueueTranslation(cacheKey)
 
         return VideoEntryDetailMetadata(
-            displayTitle: detail.displayTitle,
+            displayTitle: detail.displayTitle, originalTitle: detail.originalTitle,
             year: detail.year,
             runtimeText: detail.runtimeText,
             contentRating: detail.contentRating,
@@ -1190,6 +1669,8 @@ public actor TMDBMetadataCacheService {
         guard let eps = (try? JSONDecoder().decode(SeasonResp.self, from: data))?.episodes else {
             return []
         }
+        if seasonResponses.count >= 12 { seasonResponses.removeAll() }
+        seasonResponses["\(tvId)/\(seasonNumber)"] = data
         return eps.compactMap { ep in
             guard let epNum = ep.episode_number, epNum > 0 else { return nil }
             let rt: String? = ep.runtime.flatMap { m in
@@ -1303,16 +1784,14 @@ public actor TMDBMetadataCacheService {
             URLQueryItem(name: "append_to_response", value: append)
         ]
         guard let req = buildRequest(path: "\(mediaType)/\(id)", queryItems: items, apiKey: apiKey),
-              let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
+              let data = await searchData(req) else {
             return nil
         }
 
         struct DetailResp: Decodable {
             struct Genre: Decodable { let name: String }
-            struct CastItem: Decodable { let name: String; let character: String? }
-            struct CrewItem: Decodable { let name: String; let job: String? }
+            struct CastItem: Decodable { let profile_path: String?; let name: String; let character: String? }
+            struct CrewItem: Decodable { let profile_path: String?; let name: String; let job: String? }
             struct Credits: Decodable { let cast: [CastItem]?; let crew: [CrewItem]? }
             struct ReleaseDateEntry: Decodable { let certification: String? }
             struct ReleaseDatesCountry: Decodable {
@@ -1369,14 +1848,14 @@ public actor TMDBMetadataCacheService {
 
         var castList: [VideoCastMember] = []
         for actor in (decoded.credits?.cast ?? []).prefix(15) {
-            castList.append(VideoCastMember(name: actor.name, role: actor.character ?? "演员", kind: .actor))
+            castList.append(VideoCastMember(name: actor.name, role: actor.character ?? "演员", kind: .actor, profilePath: actor.profile_path))
         }
         for crew in (decoded.credits?.crew ?? []) {
             let job = crew.job?.lowercased() ?? ""
             if job == "director" {
-                castList.append(VideoCastMember(name: crew.name, role: "导演", kind: .director))
+                castList.append(VideoCastMember(name: crew.name, role: "导演", kind: .director, profilePath: crew.profile_path))
             } else if job == "writer" || job == "screenplay" {
-                castList.append(VideoCastMember(name: crew.name, role: "编剧", kind: .writer))
+                castList.append(VideoCastMember(name: crew.name, role: "编剧", kind: .writer, profilePath: crew.profile_path))
             }
         }
 
@@ -1416,13 +1895,19 @@ extension TMDBMetadataCacheService {
     private var galleryURL: URL { cacheDirectory.appendingPathComponent("gallery.json") }
 
     /// Merge only enumerated directories. This never connects to a share or initiates a scrape.
-    public func rememberGallery(source: NetworkMediaSourceConfig, files: [VFSEntry], replacingDirectory: String? = nil) throws {
-        guard source.protocolKind == .smb, !source.id.hasPrefix("ephemeral-") else { return }
+    public func rememberGallery(source: NetworkMediaSourceConfig, files: [VFSEntry], replacingDirectory: String? = nil, replaceAll: Bool = false, preservingFolders: [String] = []) throws {
+        try Task.checkCancellation()
+        guard !source.id.hasPrefix("ephemeral-") else { return }
         let key = GalleryTitle.key(source)
         let videos = files.filter { !$0.isDirectory && $0.isPlayableVideo && !$0.name.hasPrefix(".") }
-        guard !videos.isEmpty || replacingDirectory != nil else { return }
+        guard replaceAll || !videos.isEmpty || replacingDirectory != nil else { return }
         var index = try galleryIndex()
         var links = index[key] ?? [:]
+        if replaceAll {
+            links = preservingFolders.isEmpty ? [:] : links.filter { path, _ in
+                preservingFolders.contains { path.hasPrefix($0 + "/") }
+            }
+        }
         if let replacingDirectory {
             let parent = replacingDirectory.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             links = links.filter { ($0.key as NSString).deletingLastPathComponent != parent }
@@ -1432,12 +1917,17 @@ extension TMDBMetadataCacheService {
         index[key] = links
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         try JSONEncoder().encode(index).write(to: galleryURL, options: .atomic)
+        cachedIndex = index
+        parsedSources[key] = nil
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: galleryURL.path)
     }
 
     private func galleryIndex() throws -> [String: [String: VFSEntry]] {
+        if let cachedIndex { return cachedIndex }
         guard FileManager.default.fileExists(atPath: galleryURL.path) else { return [:] }
-        return try JSONDecoder().decode([String: [String: VFSEntry]].self, from: Data(contentsOf: galleryURL))
+        let index = try JSONDecoder().decode([String: [String: VFSEntry]].self, from: Data(contentsOf: galleryURL))
+        cachedIndex = index
+        return index
     }
 
     public func gallery(sources: [NetworkMediaSourceConfig]) -> [GalleryTitle] {
@@ -1446,27 +1936,52 @@ extension TMDBMetadataCacheService {
         for source in sources {
             let key = GalleryTitle.key(source)
             guard let links = index[key] else { continue }
+            var fallback: [String: SearchQuery] = [:]
             var records: [String: (CachedTMDBRecord, URL)] = [:]
             var shows: [String: [Int: [VFSEntry]]] = [:]
             var paths: [String: String] = [:]
-            for file in links.values.sorted(by: { $0.relativePath < $1.relativePath }) {
-                let name = VideoFilenameMetadataParser.metadataFilename(for: file)
-                let cacheKey = storageKey(Self.extractSearchQuery(from: name))
-                if let id = paths[cacheKey] {
+            if parsedSources[key] == nil {
+                parsedSources[key] = links.values.sorted { $0.relativePath < $1.relativePath }.map { file in
+                    let query = Self.extractSearchQuery(from: VideoFilenameMetadataParser.metadataFilename(for: file))
                     let season = VideoFilenameMetadataParser.extractSeasonEpisode(from: file)?.season ?? 1
+                    return ParsedVideo(file: file, query: query, season: season, key: Self.cacheKey(for: query))
+                }
+            }
+            // Resolve manual matches and read fresh artwork on every refresh.
+            for video in parsedSources[key] ?? [] {
+                let file = video.file
+                let query = video.query
+                let binding = bindings[video.key + "#s" + String(video.season)] ?? bindings[video.key]
+                let selected = binding?.season ?? video.season
+                let cacheKey = binding?.key ?? video.key
+                if let id = paths[cacheKey] {
+                    let season = selected
                     if shows[id]?[-1] == nil { shows[id, default: [:]][season, default: []].append(file) }
                     continue
                 }
-                guard let record = loadRecord(cacheKey: cacheKey) else { continue }
+                guard let record = loadRecord(cacheKey: cacheKey) else {
+                    let id = key + ":pending:" + cacheKey
+                    fallback[id] = query
+                    paths[cacheKey] = id
+                    let season = query.isTV ? selected : -1
+                    shows[id, default: [:]][season, default: []].append(file)
+                    continue
+                }
                 let tv = record.mediaType == "tv" || record.mediaType == "series"
                 let identity = record.tmdbId > 0 ? String(record.tmdbId) : record.imdbId ?? cacheKey
                 let id = key + (tv ? ":tv:" : ":movie:") + identity
-                let season = tv ? VideoFilenameMetadataParser.extractSeasonEpisode(from: file)?.season ?? 1 : -1
+                let season = tv ? selected : -1
                 records[id] = (record, entryDirectory(for: cacheKey))
                 paths[cacheKey] = id
                 shows[id, default: [:]][season, default: []].append(file)
             }
             for (id, var seasons) in shows {
+                if let query = fallback[id] {
+                    let sorted = seasons.mapValues { $0.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
+                    result.append(GalleryTitle(id: id, sourceKey: key, title: query.title, year: query.year, genres: [],
+                        poster: nil, backdrop: nil, added: source.createdAt, seasons: sorted))
+                    continue
+                }
                 guard let (record, dir) = records[id] else { continue }
                 func image(_ name: String) -> URL? {
                     let url = dir.appendingPathComponent(name)
@@ -1475,9 +1990,14 @@ extension TMDBMetadataCacheService {
                 for n in Array(seasons.keys) {
                     seasons[n]?.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                 }
-                let poster = image("poster.jpg") ?? seasons.keys.sorted().compactMap { image("seasons/s\($0)/poster.jpg") }.first
-                result.append(GalleryTitle(id: id, sourceKey: key, title: record.displayTitle, year: record.year,
-                    genres: record.genres, poster: poster, backdrop: image("backdrop.jpg"), added: record.cachedAt, seasons: seasons))
+                let choice = cacheLanguage(MediaLanguage.metadata.selection)
+                let translated = localText(record, dir, choice)
+                let title = translated?.title ?? (choice == "original" ? record.originalTitle : nil) ?? record.displayTitle
+                let artwork = cacheLanguage(MediaLanguage.artwork.selection)
+                let custom = artwork == "auto" ? nil : image(variant(record, dir, artwork, "jpg").lastPathComponent)
+                let poster = custom ?? image("poster.jpg") ?? seasons.keys.sorted().compactMap { image("seasons/s\($0)/poster.jpg") }.first
+                result.append(GalleryTitle(id: id, sourceKey: key, title: title, originalTitle: record.originalTitle, year: record.year,
+                    genres: translated?.genres ?? record.genres, poster: poster ?? image("backdrop.jpg"), backdrop: image("backdrop.jpg"), added: record.cachedAt, seasons: seasons))
             }
         }
         return result.sorted { $0.added == $1.added ? $0.id < $1.id : $0.added > $1.added }

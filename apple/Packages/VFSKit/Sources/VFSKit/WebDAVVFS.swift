@@ -94,7 +94,7 @@ public actor WebDAVVFS: VFSFileSystem {
         session: URLSession = URLSession(configuration: .ephemeral)
     ) {
         self.baseURL = baseURL
-        self.rootPath = (try? VFSPathNormalizer.normalize(rootPath)) ?? ""
+        self.rootPath = (try? Self.normalizeDAVPath(rootPath)) ?? rootPath
         self.session = session
 
         var merged = customHeaders
@@ -112,10 +112,19 @@ public actor WebDAVVFS: VFSFileSystem {
         headers
     }
 
+    // WebDAV names may contain significant leading/trailing spaces.
+    private static func normalizeDAVPath(_ path: String) throws -> String {
+        let parts = path.split(separator: "/").filter { $0 != "." }
+        guard !parts.contains(".."), !path.contains("\0"), !path.contains("\\") else {
+            throw VFSError.invalidPath(path)
+        }
+        return parts.joined(separator: "/")
+    }
+
     public func resolveURL(for relativePath: String, isDirectory: Bool = false) throws -> URL {
-        let normalizedRel = try VFSPathNormalizer.normalize(relativePath)
+        let normalizedRel = try Self.normalizeDAVPath(relativePath)
         var url = baseURL
-        let baseComponents = [rootPath, normalizedRel]
+        let baseComponents = [try Self.normalizeDAVPath(rootPath), normalizedRel]
             .filter { !$0.isEmpty }
             .flatMap { $0.split(separator: "/").map(String.init) }
         for part in baseComponents {
@@ -128,7 +137,7 @@ public actor WebDAVVFS: VFSFileSystem {
     }
 
     public func listDirectory(at relativePath: String = "") async throws -> [VFSEntry] {
-        let normalizedDir = try VFSPathNormalizer.normalize(relativePath)
+        let normalizedDir = try Self.normalizeDAVPath(relativePath)
         let dirURL = try resolveURL(for: normalizedDir, isDirectory: true)
 
         var req = URLRequest(url: dirURL)
@@ -165,18 +174,13 @@ public actor WebDAVVFS: VFSFileSystem {
             throw VFSError.connectionFailed("WebDAV PROPFIND failed (HTTP \(http.statusCode))")
         }
 
-        let rawItems = WebDAVMultiStatusParser.parse(data: data)
-        let requestedPath = Self.normalizedURLPath(dirURL.path)
-
+        let rawItems = try WebDAVMultiStatusParser.parse(data: data)
+        let requestedPath = dirURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         var entries: [VFSEntry] = []
         for item in rawItems {
-            let itemPath = Self.normalizedURLPath(Self.extractPath(fromHref: item.href))
-            // 跳过目录自身
-            if itemPath == requestedPath {
-                continue
-            }
-            let decodedName = Self.resolveEntryName(item: item, itemPath: itemPath)
-            guard !decodedName.isEmpty, decodedName != ".", decodedName != ".." else { continue }
+            guard let itemPath = Self.hrefPath(item.href), itemPath != requestedPath,
+                  let last = itemPath.split(separator: "/").last else { continue }
+            let decodedName = String(last)
             let entryRelPath = normalizedDir.isEmpty ? decodedName : "\(normalizedDir)/\(decodedName)"
             let mime = item.isDirectory
                 ? "inode/directory"
@@ -203,7 +207,7 @@ public actor WebDAVVFS: VFSFileSystem {
     }
 
     public func stat(at relativePath: String) async throws -> VFSEntry {
-        let normalized = try VFSPathNormalizer.normalize(relativePath)
+        let normalized = try Self.normalizeDAVPath(relativePath)
         let url = try resolveURL(for: normalized, isDirectory: false)
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
@@ -264,25 +268,22 @@ public actor WebDAVVFS: VFSFileSystem {
         )
     }
 
-    private static func extractPath(fromHref href: String) -> String {
-        if let parsed = URL(string: href), parsed.scheme != nil {
-            return parsed.path
+    // Decode each href segment once. A literal "%20" arrives as "%2520".
+    private static func hrefPath(_ href: String) -> String? {
+        let raw: String
+        if let parts = URLComponents(string: href), parts.scheme != nil {
+            raw = parts.percentEncodedPath
+        } else {
+            raw = href
         }
-        return href.removingPercentEncoding ?? href
-    }
-
-    private static func normalizedURLPath(_ path: String) -> String {
-        let decoded = path.removingPercentEncoding ?? path
-        let trimmed = decoded.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return "/" + trimmed
-    }
-
-    private static func resolveEntryName(item: WebDAVRawItem, itemPath: String) -> String {
-        let lastSeg = itemPath.split(separator: "/").last.map(String.init) ?? ""
-        if !lastSeg.isEmpty {
-            return lastSeg
+        var names = [String]()
+        for segment in raw.split(separator: "/") {
+            let name = String(segment).removingPercentEncoding ?? String(segment)
+            guard !name.contains("/"), !name.contains("\\"), !name.contains("\0"),
+                  name != ".", name != ".." else { return nil }
+            names.append(name)
         }
-        return item.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return names.joined(separator: "/")
     }
 }
 
@@ -301,11 +302,13 @@ private final class WebDAVMultiStatusParser: NSObject, XMLParserDelegate {
     private var currentText = ""
     private var inResourceType = false
 
-    static func parse(data: Data) -> [WebDAVRawItem] {
+    static func parse(data: Data) throws -> [WebDAVRawItem] {
         let delegate = WebDAVMultiStatusParser()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
-        parser.parse()
+        guard parser.parse(), !delegate.items.isEmpty else {
+            throw VFSError.connectionFailed("WebDAV 目录响应不完整")
+        }
         return delegate.items
     }
 

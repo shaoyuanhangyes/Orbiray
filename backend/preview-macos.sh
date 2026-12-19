@@ -16,7 +16,6 @@ if [[ -e "$bundle" ]]; then
         exit 1
     fi
 fi
-cargo build -p media-server --locked
 xcodebuild -quiet -project ../apple/PlayerApp.xcodeproj -scheme Orbiray \
     -configuration Debug -destination "platform=macOS,arch=$(uname -m)" \
     -derivedDataPath "$out/DerivedData" CODE_SIGNING_ALLOWED=NO \
@@ -28,6 +27,8 @@ ditto "$out/DerivedData/Build/Products/Debug/Orbiray.app" "$app"
 [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == "$identifier" ]]
 [[ -s "$app/Contents/Resources/Assets.car" && -s "$app/Contents/Resources/AppIcon.icns" ]]
 [[ -x "$app/Contents/MacOS/Orbiray" ]]
+cmp ../apple/App/SubtitleFonts/NotoSansCJKsc-Regular.otf "$app/Contents/Resources/SubtitleFonts/NotoSansCJKsc-Regular.otf"
+cmp ../apple/App/SubtitleFonts/LICENSE.txt "$app/Contents/Resources/NotoSansCJK-LICENSE.txt"
 plutil -replace NSLocalNetworkUsageDescription -string '连接你选择的局域网媒体源，浏览目录并播放视频。' "$app/Contents/Info.plist"
 for name in LibmpvDynamic Libsmb2; do
     xc="../apple/.build/Frameworks/$name.xcframework"
@@ -43,13 +44,11 @@ for name in LibmpvDynamic Libsmb2; do
     [[ -s "$dst/Resources/LICENSE-LGPL-3.0.txt" || -s "$dst/Resources/LICENSE-LGPL-2.1.txt" ]]
     codesign --force --sign - --timestamp=none "$dst"
 done
-helper="$app/Contents/Helpers/media-server"
-mkdir -p "$app/Contents/Helpers"
-install -m 755 "$CARGO_TARGET_DIR/debug/media-server" "$helper"
-codesign --force --sign - --timestamp=none "$helper"
-codesign --force --sign - --timestamp=none "$app"
+# Keep the designated requirement stable across local rebuilds for Keychain ACLs.
+identity="${ORBIRAY_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Apple Development:/{if (!found++) print $2}')}"
+[[ -n "$identity" ]] || { echo "No Apple Development signing identity for the Mac preview." >&2; exit 1; }
+codesign --force --sign "$identity" --timestamp=none "$app"
 codesign --verify --strict --deep "$app"
-python3 -I integration/preview.py "$helper"
 if [[ -d "$bundle" ]]; then mv "$bundle" "$staging/previous.app"; fi
 if ! mv "$app" "$bundle"; then
     if [[ -d "$staging/previous.app" ]]; then mv "$staging/previous.app" "$bundle"; fi

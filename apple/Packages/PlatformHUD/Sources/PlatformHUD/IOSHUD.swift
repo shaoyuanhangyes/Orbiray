@@ -37,12 +37,46 @@ public struct IOSHUDGestureState: Equatable, Sendable {
     }
 }
 
+public struct PlayerQueue {
+    public let title: String
+    public let labels: [String]
+    public let selected: Int
+    public let select: (Int) -> Void
+    public init(title: String, labels: [String], selected: Int, select: @escaping (Int) -> Void) {
+        self.title = title
+        self.labels = labels
+        self.selected = selected
+        self.select = select
+    }
+}
+private struct QueueKey: EnvironmentKey {
+    static let defaultValue = PlayerQueue(title: "", labels: [], selected: 0) { _ in }
+}
+public extension EnvironmentValues {
+    var playerQueue: PlayerQueue {
+        get { self[QueueKey.self] }
+        set { self[QueueKey.self] = newValue }
+    }
+}
+
+#if os(iOS)
+import AVKit
+
 public struct IOSHUD: View {
     @ObservedObject public var controller: PlayerSessionController
     @ObservedObject public var visibility: HUDVisibilityController
     public var title: String
     public var onDismiss: (() -> Void)?
 
+    @Environment(\.playerQueue) private var queue
+    @State private var panel: Panel?
+    @State private var scrubbing: Double?
+    @State private var filled = false
+    @State private var pip: AVPictureInPictureController?
+    @State private var notice: String?
+    @State private var importing = false
+    @State private var adjusting = false
+    private enum Panel { case settings, episodes, rate, audio, subtitles, advanced }
     @State private var gestureState = IOSHUDGestureState()
     @State private var normalRateBeforeBoost: Float = 1.0
     @State private var dragStartTime: Double = 0
@@ -82,10 +116,17 @@ public struct IOSHUD: View {
                                     )
                                 } else {
                                     let isLeft = value.startLocation.x < proxy.size.width / 2
-                                    gestureState.applyVerticalDrag(deltaY: value.translation.height * 0.05, isLeftHalf: isLeft)
+                                    if !isLeft {
+                                        let delta = Double(value.translation.height) / 250
+                                        controller.setVolume(Float(max(0, min(1, gestureState.volume - delta))))
+                                    } else if let screen = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.screen {
+                                        screen.brightness = max(0, min(1, gestureState.brightness - value.translation.height / 250))
+                                    }
                                 }
                             }
                             .onEnded { _ in
+                                gestureState.volume = Double(controller.volume)
+                                gestureState.brightness = Double(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.brightness ?? 0.7)
                                 if let target = gestureState.seekPreviewSeconds {
                                     controller.seek(to: target, exact: true)
                                     gestureState.seekPreviewSeconds = nil
@@ -105,7 +146,7 @@ public struct IOSHUD: View {
                     #endif
 
                 if gestureState.isBoost2xActive {
-                    Label("2.0x 倍速播放", systemImage: "forward.fill")
+                    Label(uiText("2.0x 倍速播放"), systemImage: "forward.fill")
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -122,34 +163,337 @@ public struct IOSHUD: View {
                         .background(.ultraThinMaterial, in: Capsule())
                 }
 
-                if visibility.isVisible {
-                    VStack {
-                        HStack {
-                            if let onDismiss {
-                                Button(action: onDismiss) {
-                                    Image(systemName: "chevron.left")
-                                        .font(.headline)
-                                        .padding(10)
-                                        .background(.ultraThinMaterial, in: Circle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            Text(title)
-                                .font(.headline)
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: "airplayvideo")
-                                .padding(10)
-                                .background(.ultraThinMaterial, in: Circle())
-                        }
-                        .padding()
-
-                        Spacer()
-
-                        MacHUD(controller: controller, visibility: visibility, title: "")
-                    }
+                if visibility.isVisible || panel != nil || adjusting || scrubbing != nil {
+                    controls(proxy.size)
                 }
+                if let panel {
+                    Color.clear.contentShape(Rectangle()).onTapGesture { self.panel = nil }
+                    popup(panel, size: proxy.size)
+                }
+                if let notice {
+                    Text(notice).padding(12).glassCapsule()
+                        .task(id: notice) {
+                            try? await Task.sleep(for: .seconds(2))
+                            if !Task.isCancelled { self.notice = nil }
+                        }
+                }
+            }
+            .foregroundStyle(.white)
+            .tint(.white)
+            .buttonStyle(.plain)
+            .environment(\.colorScheme, .dark)
+            .animation(.easeOut(duration: 0.16), value: visibility.isVisible)
+            .animation(.easeOut(duration: 0.16), value: panel)
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            gestureState.volume = Double(controller.volume)
+            gestureState.brightness = Double(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.brightness ?? 0.7)
+        }
+        .onChange(of: controller.activeBackendType) { _, _ in
+            pip = nil
+            filled = false
+        }
+        .onChange(of: panel) { _, value in
+            visibility.isInteractionLocked = value != nil
+            if value == nil { reveal() }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
+            do {
+                let url = try result.get()
+                guard ["ass","ssa","srt","vtt","smi","sami","sub","sup"].contains(url.pathExtension.lowercased()) else {
+                    notice = uiText("请选择字幕文件")
+                    return
+                }
+                try controller.importSubtitle(url)
+                panel = nil
+            } catch { notice = uiText("无法读取所选字幕") }
+        }
+    }
+
+    private func reveal() { visibility.reveal(isPlaying: controller.state.isPlaying) }
+
+    private func icon(_ symbol: String, _ label: String, size: CGFloat = 19, action: @escaping () -> Void) -> some View {
+        Button { reveal(); action() } label: {
+            Image(systemName: symbol).font(.system(size: size, weight: .medium))
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }.accessibilityLabel(label)
+    }
+
+    private func controls(_ size: CGSize) -> some View {
+        let margin = size.width > size.height ? max(52, size.width * 0.078) : 16
+        let current = scrubbing ?? controller.currentTime
+        let selected = queue.labels.indices.contains(queue.selected) ? queue.labels[queue.selected] : title
+        return ZStack {
+            LinearGradient(colors: [.black.opacity(0.34), .clear, .black.opacity(0.42)], startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false)
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    icon("xmark", uiText("关闭", "Close")) { onDismiss?() }.glassCapsule()
+                    HStack(spacing: 0) {
+                        icon(filled ? "rectangle.inset.filled" : "rectangle", uiText("画面填充")) {
+                            filled.toggle()
+                            controller.avBackend.displayLayer?.videoGravity = filled ? .resizeAspectFill : .resizeAspect
+                            (controller.mpvBackend.driver as? DynamicLibMPVDriver)?.setFillScreen(filled)
+                        }
+                        icon("pip.enter", uiText("画中画")) {
+                            guard controller.activeBackendType == .avPlayer,
+                                  let layer = controller.avBackend.displayLayer, AVPictureInPictureController.isPictureInPictureSupported() else {
+                                notice = uiText("当前播放内核不支持画中画")
+                                return
+                            }
+                            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                            try? AVAudioSession.sharedInstance().setActive(true)
+                            if pip == nil { pip = AVPictureInPictureController(playerLayer: layer) }
+                            if pip?.isPictureInPicturePossible == true { pip?.startPictureInPicture() }
+                            else { notice = uiText("画中画暂不可用") }
+                        }
+                    }.glassCapsule()
+                    Spacer(minLength: 4)
+                    HStack(spacing: 6) {
+                        Text("\(controller.isMuted ? 0 : Int((controller.volume * 100).rounded()))%")
+                            .font(.system(size: 16).monospacedDigit()).fixedSize()
+                        Slider(value: Binding(get: { controller.isMuted ? 0 : controller.volume }, set: {
+                            controller.setMuted(false)
+                            controller.setVolume($0)
+                            gestureState.volume = Double($0)
+                        }), in: 0...1, onEditingChanged: { adjusting = $0; reveal() })
+                        .scaleEffect(y: 0.65)
+                        .accessibilityLabel(uiText("音量"))
+                        icon(controller.isMuted || controller.volume == 0 ? "speaker.slash.fill" : "speaker.wave.3.fill", uiText("静音"), size: 17) {
+                            controller.setMuted(!controller.isMuted)
+                        }
+                    }.padding(.leading, 10).frame(width: min(214, size.width * 0.44)).glassCapsule()
+                }
+                Spacer()
+                HStack(alignment: .bottom, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if !queue.title.isEmpty && selected != queue.title && queue.labels.count > 1 {
+                            Text(selected).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        }
+                        let titles = (queue.title.isEmpty ? selected : queue.title).components(separatedBy: "\n")
+                        Text(titles.first ?? selected)
+                            .font(.system(size: 19, weight: .bold)).lineLimit(1).truncationMode(.middle)
+                        if titles.count > 1 {
+                            Text(titles[1]).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    HStack(spacing: 0) {
+                        icon("ellipsis", uiText("播放设置")) { panel = .settings }
+                        AirRoute().frame(width: 44, height: 44)
+                        icon("list.and.film", uiText("选集")) { panel = .episodes }
+                    }.glassCapsule()
+                }
+                timeline(current)
+                HStack {
+                    Text(time(current))
+                    Spacer()
+                    Text("-" + time(max(0, controller.duration - current)))
+                }.font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.66))
+            }
+            .padding(.horizontal, margin)
+            .padding(.top, size.height > size.width ? 60 : max(12, size.height * 0.063))
+            .padding(.bottom, max(14, size.height * 0.073))
+            HStack(spacing: max(22, min(44, size.width * 0.044))) {
+                icon("arrow.counterclockwise", uiText("后退10秒"), size: 25) { controller.seekBy(delta: -10, exact: true) }
+                icon(controller.state.isPlaying ? "pause.fill" : "play.fill", controller.state.isPlaying ? uiText("暂停") : uiText("播放"), size: 33) {
+                    controller.togglePlayPause()
+                    reveal()
+                }
+                icon("arrow.clockwise", uiText("前进10秒"), size: 25) { controller.seekBy(delta: 10, exact: true) }
+            }.shadow(radius: 3)
+        }
+    }
+
+    private func time(_ seconds: Double) -> String {
+        let value = PlaybackTimeFormatter.format(seconds)
+        return value.count == 5 && value.first == "0" ? String(value.dropFirst()) : value
+    }
+
+    private func timeline(_ current: Double) -> some View {
+        GeometryReader { proxy in
+            let width = max(1, proxy.size.width)
+            let fraction = max(0, min(1, current / max(1, controller.duration)))
+            Capsule().fill(.white.opacity(0.23))
+                .overlay(alignment: .leading) {
+                    Capsule().fill(.white).frame(width: width * fraction)
+                }
+                .frame(height: scrubbing == nil ? 6 : 10)
+                .frame(maxHeight: .infinity).contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                    scrubbing = max(0, min(1, value.location.x / width)) * controller.duration
+                }.onEnded { _ in
+                    if let scrubbing { controller.seek(to: scrubbing, exact: true) }
+                    scrubbing = nil
+                    reveal()
+                })
+                .accessibilityRepresentation {
+                    Slider(value: Binding(get: { fraction }, set: {
+                        controller.seek(to: $0 * controller.duration, exact: true)
+                    }), in: 0...1) { Text(uiText("播放进度")) }
+                }
+        }.frame(height: 35)
+    }
+
+    private func row(_ image: String, _ text: String, _ destination: Panel) -> some View {
+        Button { panel = destination } label: {
+            HStack(spacing: 13) {
+                Image(systemName: image).foregroundStyle(.white.opacity(0.65)).frame(width: 22)
+                Text(text).lineLimit(2).multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.footnote.bold())
+            }.frame(minHeight: 44).contentShape(Rectangle())
+        }
+    }
+
+    private func choice(_ text: String, selected: Bool, detail: String? = nil, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            panel = nil
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark").font(.subheadline.bold()).frame(width: 16).opacity(selected ? 1 : 0)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(text).lineLimit(2).truncationMode(.middle)
+                    if let detail, !detail.isEmpty { Text(detail).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
+                }
+                Spacer(minLength: 0)
+            }.multilineTextAlignment(.leading).frame(minHeight: detail == nil ? 44 : 62).contentShape(Rectangle())
+        }.accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func name(_ track: MediaTrack) -> String {
+        if track.title.hasPrefix("外挂 · ") { return uiText("外挂 · ") + track.title.dropFirst(5) }
+        let language = track.language.flatMap { Locale(identifier: "zh_CN").localizedString(forLanguageCode: $0) }
+        let label = track.title.hasPrefix("Track ") ? (language ?? uiText("轨道 \(track.id)", "Track \(track.id)")) : track.title
+        return [language == label ? nil : language, label, track.codec?.uppercased()].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    @ViewBuilder private func content(_ page: Panel) -> some View {
+        switch page {
+        case .settings:
+            row("speedometer", uiText("播放速度"), .rate)
+            row("music.note", controller.audioTracks.first(where: { $0.isSelected }).map(name) ?? uiText("音轨"), .audio)
+            row("captions.bubble", controller.subtitleTracks.first(where: { $0.isSelected }).map(name) ?? uiText("无字幕"), .subtitles)
+            row("gearshape.fill", uiText("高级选项"), .advanced)
+        case .episodes:
+            if queue.labels.isEmpty { choice(title, selected: true) {} }
+            ForEach(queue.labels.indices, id: \.self) { i in
+                choice(queue.labels[i], selected: i == queue.selected, detail: queue.title) { queue.select(i) }
+                    .id(i)
+            }
+        case .audio:
+            if controller.audioTracks.isEmpty { Text(uiText("暂无可用音轨")).foregroundStyle(.secondary) }
+            ForEach(controller.audioTracks) { track in
+                choice(name(track), selected: track.isSelected) { controller.selectAudioTrack(id: track.id) }
+            }
+        case .rate:
+            ForEach(PlaybackTimeFormatter.standardRates, id: \.self) { rate in
+                choice(PlaybackTimeFormatter.formatRate(rate), selected: abs(controller.playbackRate - rate) < 0.01) {
+                    controller.setRate(rate)
+                }
+            }
+        case .subtitles:
+            choice(uiText("无"), selected: controller.subtitleTracks.allSatisfy { !$0.isSelected }) {
+                controller.selectSubtitleTrack(id: -1)
+            }
+            ForEach(controller.subtitleTracks) { track in
+                choice(name(track), selected: track.isSelected) { controller.selectSubtitleTrack(id: track.id) }
+            }
+            ForEach(controller.subtitleChoices) { item in
+                if !controller.subtitleTracks.contains(where: { $0.title == "外挂 · " + item.name }) {
+                    choice(item.name, selected: false) { controller.choose(item) }
+                }
+            }
+            Button(uiText("加载外挂字幕…")) { importing = true }.frame(minHeight: 44)
+        case .advanced:
+            delay(uiText("字幕延迟"), controller.subtitleDelay, controller.setSubtitleDelay)
+            delay(uiText("音频延迟"), controller.audioDelay, controller.setAudioDelay)
+            Button(uiText("恢复同步")) { controller.setSubtitleDelay(0); controller.setAudioDelay(0) }.frame(minHeight: 44)
+        }
+    }
+
+    private func delay(_ label: String, _ seconds: Double, _ set: @escaping (Double) -> Void) -> some View {
+        VStack(alignment: .leading) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            HStack {
+                icon("minus", uiText("减少") + label) { set(seconds - 0.1) }
+                Spacer()
+                Text(String(format: "%+.1f s", seconds)).monospacedDigit()
+                Spacer()
+                icon("plus", uiText("增加") + label) { set(seconds + 0.1) }
             }
         }
     }
+
+    private func popup(_ page: Panel, size: CGSize) -> some View {
+        let width = min(260, size.width * 0.72)
+        let height: CGFloat
+        switch page {
+        case .settings: height = 218
+        case .rate: height = 348
+        case .advanced: height = 282
+        case .episodes: height = max(94, CGFloat(queue.labels.count) * 63 + 28)
+        case .audio: height = max(134, CGFloat(controller.audioTracks.count) * 54 + 74)
+        case .subtitles:
+            let extras = controller.subtitleChoices.filter { item in
+                !controller.subtitleTracks.contains { $0.title == "外挂 · " + item.name }
+            }
+            height = CGFloat(controller.subtitleTracks.count + extras.count) * 54 + 168
+        }
+        let right = page == .episodes ? size.width * 0.09 : min(size.width * 0.183, size.width - width - 12)
+        let bottom = size.height * (page == .episodes ? 0.10 : page == .settings ? 0.19 : 0.215)
+        let header = page == .audio ? uiText("音轨") : page == .rate ? uiText("播放速度") : page == .subtitles ? uiText("字幕") : uiText("高级选项")
+        return VStack(spacing: 0) {
+            if page != .settings && page != .episodes {
+                Button { panel = .settings } label: {
+                    HStack {
+                        Image(systemName: "chevron.left")
+                        Text(header)
+                        Spacer()
+                    }.frame(height: 46).contentShape(Rectangle())
+                }
+                Divider()
+            }
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) { content(page) }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onAppear { if page == .episodes { scroll.scrollTo(queue.selected, anchor: .center) } }
+            }
+        }
+        .font(.system(size: 17))
+        .padding(.horizontal, 20).padding(.vertical, 14)
+        .frame(width: width, height: min(size.height - bottom - 10, height))
+        .glassPanel()
+        .id(page)
+        .padding(.trailing, right).padding(.bottom, bottom)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+    }
 }
+
+private struct AirRoute: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = .white
+        picker.activeTintColor = .systemOrange
+        picker.prioritizesVideoDevices = true
+        return picker
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+private extension View {
+    @ViewBuilder func glassCapsule() -> some View {
+        if #available(iOS 26, *) { glassEffect(.regular, in: Capsule()) }
+        else { background(.thinMaterial, in: Capsule()).overlay(Capsule().stroke(.white.opacity(0.18))) }
+    }
+    @ViewBuilder func glassPanel() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+        if #available(iOS 26, *) { glassEffect(.regular, in: shape) }
+        else { background(.regularMaterial, in: shape).overlay(shape.stroke(.white.opacity(0.18))) }
+    }
+}
+#endif

@@ -1,3 +1,4 @@
+import CorePlayer
 import SwiftUI
 import VFSKit
 
@@ -33,6 +34,7 @@ public struct NetworkSourceEditorSheet: View {
     ]
 
     public init(
+        initialKind: VFSProtocolKind = .smb,
         editingSource: NetworkMediaSourceConfig? = nil,
         hasExistingSecret: Bool = false,
         onSave: @escaping (NetworkMediaSourceConfig, NetworkSourceSecret?, Bool) -> Void,
@@ -44,7 +46,7 @@ public struct NetworkSourceEditorSheet: View {
         self.onCancel = onCancel
 
         _name = State(initialValue: editingSource?.name ?? "")
-        _protocolKind = State(initialValue: editingSource?.protocolKind ?? .smb)
+        _protocolKind = State(initialValue: editingSource?.protocolKind ?? initialKind)
         _host = State(initialValue: editingSource?.host ?? "")
         _portText = State(initialValue: editingSource?.port.map(String.init) ?? "")
         _useHTTPS = State(initialValue: editingSource?.useHTTPS ?? false)
@@ -73,50 +75,50 @@ public struct NetworkSourceEditorSheet: View {
     public var body: some View {
         NavigationStack {
             Form {
-                Section("协议与基本信息") {
-                    Picker("协议类型", selection: $protocolKind) {
+                Section(uiText("协议与基本信息")) {
+                    Picker(uiText("协议类型"), selection: $protocolKind) {
                         ForEach(Self.supportedProtocols, id: \.self) { kind in
                             Text(Self.protocolLabel(kind)).tag(kind)
                         }
                     }
 
-                    TextField("名称（可选，默认使用主机名）", text: $name)
+                    TextField(uiText("名称（可选，默认使用主机名）"), text: $name)
                     TextField(hostPlaceholder, text: $host)
                         .autocorrectionDisabled()
                     HStack {
-                        TextField("端口（默认 \(defaultPortPlaceholder)）", text: $portText)
+                        TextField(uiText("端口（默认 \(defaultPortPlaceholder)）", "Port (default \(defaultPortPlaceholder))"), text: $portText)
                         if protocolKind != .smb {
                             Toggle("HTTPS", isOn: $useHTTPS)
                         }
                     }
 
                     if protocolKind == .smb {
-                        TextField("共享名（Share，例如 media）", text: $shareName)
+                        TextField(uiText("共享名（Share，例如 media）"), text: $shareName)
                             .autocorrectionDisabled()
-                        TextField("子目录路径（可选，例如 Movies/4K）", text: $rootPath)
+                        TextField(uiText("子目录路径（可选，例如 Movies/4K）"), text: $rootPath)
                             .autocorrectionDisabled()
-                        TextField("域 / 工作组（可选）", text: $domain)
+                        TextField(uiText("域 / 工作组（可选）"), text: $domain)
                             .autocorrectionDisabled()
                     } else if protocolKind == .webdav || protocolKind == .http {
                         TextField(
                             protocolKind == .http
-                                ? "目录或直连流路径（可选，如 /videos 或 /live/index.m3u8）"
-                                : "WebDAV 根路径（可选，如 /dav/movies）",
+                                ? uiText("目录或直连流路径（可选，如 /videos 或 /live/index.m3u8）")
+                                : uiText("WebDAV 根路径（可选，如 /dav/movies）"),
                             text: $rootPath
                         )
                         .autocorrectionDisabled()
                     } else if protocolKind == .emby || protocolKind == .jellyfin {
-                        TextField("User ID（可选，留空自动识别）", text: $remoteUserId)
+                        TextField(uiText("User ID（可选，留空自动识别）"), text: $remoteUserId)
                             .autocorrectionDisabled()
                     }
                 }
 
                 Section {
                     if protocolKind != .plex {
-                        TextField("用户名（可选）", text: $username)
+                        TextField(uiText("用户名（可选）"), text: $username)
                             .autocorrectionDisabled()
                         SecureField(
-                            hasExistingSecret ? "密码（已存 Keychain，留空保持不变）" : "密码（可选）",
+                            hasExistingSecret ? uiText("密码（已存 Keychain，留空保持不变）") : uiText("密码（可选）"),
                             text: $password
                         )
                     }
@@ -129,29 +131,29 @@ public struct NetworkSourceEditorSheet: View {
                     }
 
                     if protocolKind != .smb {
-                        TextField("自定义请求头（可选，每行 Key: Value）", text: $customHeadersText, axis: .vertical)
+                        TextField(uiText("自定义请求头（可选，每行 Key: Value）"), text: $customHeadersText, axis: .vertical)
                             .lineLimit(2...4)
                             .autocorrectionDisabled()
                     }
 
                     if editingSource != nil && hasExistingSecret {
-                        Toggle("保存时清除已存储的 Keychain 凭据", isOn: $clearExistingSecret)
+                        Toggle(uiText("保存时清除已存储的 Keychain 凭据"), isOn: $clearExistingSecret)
                     }
                 } header: {
-                    Text("认证与凭据（仅存本机 Keychain）")
+                    Text(uiText("认证与凭据（仅存本机 Keychain）"))
                 } footer: {
-                    Text("密码、API Token 与自定义请求头仅保存在当前设备 Keychain，绝不上传服务端或明文展示。")
+                    Text(uiText("密码、API Token 与自定义请求头仅保存在当前设备 Keychain，绝不上传服务端或明文展示。"))
                         .font(.caption)
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle(editingSource == nil ? "添加网络媒体源" : "编辑网络媒体源")
+            .navigationTitle(editingSource == nil ? uiText("添加网络媒体源") : uiText("编辑网络媒体源"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消", action: onCancel)
+                    Button(uiText("取消"), action: onCancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
+                    Button(uiText("保存")) {
                         commit()
                     }
                     .disabled(!canSubmit)
@@ -178,11 +180,11 @@ public struct NetworkSourceEditorSheet: View {
     private var tokenPlaceholder: String {
         switch protocolKind {
         case .plex:
-            return hasExistingSecret ? "X-Plex-Token（已存 Keychain，留空保持不变）" : "X-Plex-Token（必填）"
+            return hasExistingSecret ? uiText("X-Plex-Token（已存 Keychain，留空保持不变）") : uiText("X-Plex-Token（必填）")
         case .emby, .jellyfin:
-            return hasExistingSecret ? "API Key / Token（已存 Keychain，留空保持不变）" : "API Key / Token（或使用上方用户名密码）"
+            return hasExistingSecret ? uiText("API Key / Token（已存 Keychain，留空保持不变）") : uiText("API Key / Token（或使用上方用户名密码）")
         default:
-            return hasExistingSecret ? "Bearer Token（已存 Keychain，留空保持不变）" : "Bearer Token（可选）"
+            return hasExistingSecret ? uiText("Bearer Token（已存 Keychain，留空保持不变）") : uiText("Bearer Token（可选）")
         }
     }
 
@@ -256,18 +258,20 @@ public struct RemoteSourceBrowserView: View {
     public let onNavigateUp: () -> Void
     public let onSelectBreadcrumb: (Int) -> Void
     public let onRefresh: () -> Void
+    public let onEditCredentials: (() -> Void)?
     public let onClose: () -> Void
     public let onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)?
     public let onLoadSiblingPoster: ((VFSEntry) async -> Data?)?
     public let onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)?
     public let onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)?
-    public let onSearchMetadataCandidates: ((String, String) async -> [MetadataSearchCandidate])?
+    public let onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)?
     public let onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)?
     public let onInvalidateMetadata: ((VFSEntry) async -> Void)?
 
     @State private var selectedEntry: VFSEntry?
     @State private var isAutoEnteredDetail: Bool = false
-    @State private var isGridView: Bool = true
+    @AppStorage("files.listMode") private var listMode = false
+    @Environment(\.scanningArtwork) private var scanningArtwork
     @State private var entryCardInfos: [String: FolderPosterCardInfo] = [:]
     @State private var editingMetadataEntry: VFSEntry?
 
@@ -283,11 +287,12 @@ public struct RemoteSourceBrowserView: View {
         onSelectBreadcrumb: @escaping (Int) -> Void,
         onRefresh: @escaping () -> Void,
         onClose: @escaping () -> Void,
+        onEditCredentials: (() -> Void)? = nil,
         onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)? = nil,
         onLoadSiblingPoster: ((VFSEntry) async -> Data?)? = nil,
         onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)? = nil,
         onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)? = nil,
-        onSearchMetadataCandidates: ((String, String) async -> [MetadataSearchCandidate])? = nil,
+        onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)? = nil,
         onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)? = nil,
         onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil
     ) {
@@ -302,6 +307,7 @@ public struct RemoteSourceBrowserView: View {
         self.onSelectBreadcrumb = onSelectBreadcrumb
         self.onRefresh = onRefresh
         self.onClose = onClose
+        self.onEditCredentials = onEditCredentials
         self.onLoadEntryMetadata = onLoadEntryMetadata
         self.onLoadSiblingPoster = onLoadSiblingPoster
         self.onLoadCardInfo = onLoadCardInfo
@@ -309,6 +315,33 @@ public struct RemoteSourceBrowserView: View {
         self.onSearchMetadataCandidates = onSearchMetadataCandidates
         self.onApplyMetadataCandidate = onApplyMetadataCandidate
         self.onInvalidateMetadata = onInvalidateMetadata
+    }
+
+    @ViewBuilder private func metadataActions(_ entry: VFSEntry) -> some View {
+        let isCollection = entryCardInfos[entry.relativePath]?.isCollectionFolder == true
+        if entry.isDirectory || entry.isPlayableVideo, onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
+            Button {
+                editingMetadataEntry = entry
+            } label: {
+                Label(uiText("修改元数据 / 重新匹配…"), systemImage: "magnifyingglass")
+            }
+        }
+        if !isCollection, entry.isDirectory || entry.isPlayableVideo, let onInvalidateMetadata {
+            Button {
+                Task {
+                    await onInvalidateMetadata(entry)
+                    entryCardInfos.removeValue(forKey: entry.relativePath)
+                    if let infoLoader = onLoadCardInfo {
+                        entryCardInfos[entry.relativePath] = await infoLoader(entry)
+                    } else if let loader = onLoadSiblingPoster,
+                              let data = await loader(entry) {
+                        entryCardInfos[entry.relativePath] = FolderPosterCardInfo(posterData: data)
+                    }
+                }
+            } label: {
+                Label(uiText("清除缓存并重新刮削"), systemImage: "arrow.clockwise")
+            }
+        }
     }
 
     public var body: some View {
@@ -345,7 +378,7 @@ public struct RemoteSourceBrowserView: View {
             MetadataMatchEditorSheet(
                 entry: targetEntry,
                 onSearch: { keyword, filter in
-                    await onSearchMetadataCandidates?(keyword, filter) ?? []
+                    await onSearchMetadataCandidates?(keyword, filter) ?? MetadataSearchReport(items: [], message: uiText("搜索不可用"))
                 },
                 onSelectCandidate: { candidate in
                     let updated = await onApplyMetadataCandidate?(candidate, targetEntry)
@@ -353,7 +386,7 @@ public struct RemoteSourceBrowserView: View {
                         entryCardInfos[targetEntry.relativePath] = FolderPosterCardInfo(
                             posterData: updated.posterData ?? updated.backdropData,
                             year: updated.year,
-                            displayTitle: updated.displayTitle
+                            displayTitle: updated.displayTitle, originalTitle: updated.originalTitle
                         )
                     }
                     guard updated != nil else { return false }
@@ -390,73 +423,33 @@ public struct RemoteSourceBrowserView: View {
         }
     }
 
+    @State private var positions = DirectoryPositions()
+    private var viewportKey: DirectoryPositions.Key {
+        .init(path: source.id + "\0" + (breadcrumbs.last?.path ?? ""), list: listMode)
+    }
+
+    private func openFolder(_ entry: VFSEntry) {
+        positions.leave(viewportKey, item: entry.id, entries: listMode ? entries : displayEntries)
+        onOpenDirectory(entry)
+    }
+
     private var displayEntries: [VFSEntry] {
         entries.filter { $0.isDirectory || $0.isPlayableVideo }
     }
 
     private var directoryListView: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Infuse 风格顶部栏：左返回 + 标题，右刷新 + 网格/列表切换
-            HStack(spacing: 12) {
-                Button(action: breadcrumbs.count > 1 ? onNavigateUp : onClose) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
-                        Text(breadcrumbs.last?.title ?? source.name)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.94))
-                            .lineLimit(1)
-                    }
-                }
-                .buttonStyle(.plain)
-
-                if breadcrumbs.count > 1 {
-                    Button(action: onClose) {
-                        Text("源列表")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.55))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
-
-                HStack(spacing: 14) {
-                    Button(action: onRefresh) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .help("刷新目录")
-
-                    Button {
-                        isGridView.toggle()
-                    } label: {
-                        Image(systemName: isGridView ? "list.bullet" : "square.grid.2x2")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .help(isGridView ? "切换为列表视图" : "切换为海报网格")
-                }
-            }
-            .padding(.horizontal, 18)
-            .frame(height: 38)
-            .background(Color(white: 0.08))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
-            }
-
             if let errorMessage {
                 HStack(spacing: 10) {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.orange)
                     Spacer()
-                    Button("重试", action: onRefresh)
-                        .buttonStyle(.bordered)
+                    if errorMessage.contains("401"), let onEditCredentials {
+                        Button(uiText("修改凭据"), action: onEditCredentials).buttonStyle(.bordered).fixedSize()
+                    } else {
+                        Button(uiText("重试"), action: onRefresh).buttonStyle(.bordered)
+                    }
                 }
                 .padding(12)
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -467,67 +460,45 @@ public struct RemoteSourceBrowserView: View {
             if isLoading {
                 VStack(spacing: 12) {
                     ProgressView()
-                    Text("正在连接并读取远端目录…")
+                    Text(uiText("正在连接并读取远端目录…"))
                         .font(.callout)
                         .foregroundStyle(.white.opacity(0.6))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if displayEntries.isEmpty && errorMessage == nil {
                 ContentUnavailableView(
-                    "当前目录为空",
+                    uiText("当前目录为空"),
                     systemImage: "folder",
-                    description: Text("未发现子目录或可播放媒体条目。")
+                    description: Text(uiText("未发现子目录或可播放媒体条目。"))
                 )
-            } else if isGridView {
+            } else if !listMode {
                 ScrollView {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 148, maximum: 176), spacing: 18)],
+                        columns: [FileStyle.column],
                         alignment: .leading,
-                        spacing: 22
+                        spacing: 20
                     ) {
                         ForEach(displayEntries) { entry in
                             FolderPosterCard(
                                 entry: entry,
                                 cardInfo: entryCardInfos[entry.relativePath]
                             )
-                            .onTapGesture {
+                            .fileAction {
                                 if entry.isDirectory {
-                                    onOpenDirectory(entry)
+                                    openFolder(entry)
                                 } else if entry.isPlayableVideo {
                                     isAutoEnteredDetail = false
                                     selectedEntry = entry
                                 }
                             }
-                            .contextMenu {
-                                let isCollection = entryCardInfos[entry.relativePath]?.isCollectionFolder == true
-                                if !isCollection, onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
-                                    Button {
-                                        editingMetadataEntry = entry
-                                    } label: {
-                                        Label("修改元数据 / 重新匹配…", systemImage: "magnifyingglass")
-                                    }
-                                }
-                                if !isCollection, let onInvalidateMetadata {
-                                    Button {
-                                        Task {
-                                            await onInvalidateMetadata(entry)
-                                            entryCardInfos.removeValue(forKey: entry.relativePath)
-                                            if let infoLoader = onLoadCardInfo {
-                                                entryCardInfos[entry.relativePath] = await infoLoader(entry)
-                                            } else if let loader = onLoadSiblingPoster,
-                                                      let data = await loader(entry) {
-                                                entryCardInfos[entry.relativePath] = FolderPosterCardInfo(posterData: data)
-                                            }
-                                        }
-                                    } label: {
-                                        Label("清除缓存并重新刮削", systemImage: "arrow.clockwise")
-                                    }
-                                }
-                            }
-                            .task(id: entry.relativePath) {
-                                guard entryCardInfos[entry.relativePath] == nil else { return }
+                            .contextMenu { metadataActions(entry) }
+                            .task(id: entry.relativePath + (scanningArtwork ? "#scan" : "#ready")) {
+                                guard entryCardInfos[entry.relativePath]?.posterData == nil else { return }
                                 if let infoLoader = onLoadCardInfo {
-                                    entryCardInfos[entry.relativePath] = await infoLoader(entry)
+                                    let previous = entryCardInfos[entry.relativePath]
+                                    let info = await infoLoader(entry)
+                                    guard !Task.isCancelled, entryCardInfos[entry.relativePath] == previous else { return }
+                                    entryCardInfos[entry.relativePath] = info
                                 } else if let loader = onLoadSiblingPoster,
                                           let data = await loader(entry) {
                                     entryCardInfos[entry.relativePath] = FolderPosterCardInfo(posterData: data)
@@ -535,15 +506,14 @@ public struct RemoteSourceBrowserView: View {
                             }
                         }
                     }
-                    .padding(22)
+                    .scrollTargetLayout()
+                    .padding(16)
                 }
+                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: displayEntries))
             } else {
                 List(entries) { entry in
                     HStack(spacing: 12) {
-                        Image(systemName: entry.isDirectory ? "folder.fill" : (entry.isPlayableVideo ? "play.rectangle.fill" : "doc"))
-                            .foregroundStyle(entry.isDirectory ? .blue : (entry.isPlayableVideo ? .green : .secondary))
-                            .frame(width: 22)
-
+                        FileStyle.cover(entry.isDirectory ? "folder" : (entry.isPlayableVideo ? "film" : "doc"), compact: true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.name)
                                 .font(.body)
@@ -571,18 +541,27 @@ public struct RemoteSourceBrowserView: View {
                         }
                     }
                     .contentShape(Rectangle())
-                    .onTapGesture {
+                    .fileAction {
                         if entry.isDirectory {
-                            onOpenDirectory(entry)
+                            openFolder(entry)
                         } else if entry.isPlayableVideo {
                             isAutoEnteredDetail = false
                             selectedEntry = entry
                         }
                     }
+                    .contextMenu { metadataActions(entry) }
+                    .listRowBackground(Color.black)
                 }
+                .listStyle(.plain)
+                #if !os(tvOS)
+                .scrollContentBackground(.hidden)
+                #endif
+                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: entries))
             }
         }
-        .background(Color(white: 0.08))
+        .modifier(DirectoryStyle(title: breadcrumbs.last?.title ?? source.name,
+                                 back: breadcrumbs.count > 1 ? onNavigateUp : onClose,
+                                 root: breadcrumbs.count > 1 ? onClose : nil, refresh: onRefresh))
     }
 }
 
@@ -633,10 +612,10 @@ public enum FolderPosterGridHelper {
     public static func subtitleLabel(for entry: VFSEntry, scrapedYear: String? = nil) -> String? {
         let name = entry.name
         if !entry.isDirectory, let episode = VideoFilenameMetadataParser.extractSeasonEpisode(from: entry) {
-            return "第 \(episode.season) 季 · 第 \(episode.episode) 集"
+            return uiText("第 \(episode.season) 季 · 第 \(episode.episode) 集", "Season \(episode.season) · Episode \(episode.episode)")
         }
         if let season = TMDBMetadataCacheService.explicitSeason(in: name) {
-            return "第 \(season) 季"
+            return uiText("第 \(season) 季", "Season \(season)")
         }
         if let scrapedYear, !scrapedYear.isEmpty {
             return scrapedYear
@@ -644,7 +623,7 @@ public enum FolderPosterGridHelper {
         if let year = VideoFilenameMetadataParser.parse(filename: name).year {
             return year
         }
-        return entry.isDirectory ? "文件夹" : VideoFilenameMetadataParser.parse(filename: name).resolution
+        return entry.isDirectory ? uiText("文件夹") : VideoFilenameMetadataParser.parse(filename: name).resolution
     }
 }
 
@@ -681,84 +660,23 @@ public struct FolderPosterCard: View {
             return override
         }
         if cardInfo?.isCollectionFolder == true {
-            return "文件夹"
+            return uiText("文件夹")
         }
         return FolderPosterGridHelper.subtitleLabel(for: entry, scrapedYear: cardInfo?.year) ?? " "
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ZStack(alignment: .topTrailing) {
-                // 使用固定 2:3 的基底容器 + overlay + clipped，彻底避免不同原图尺寸撑大网格列宽或高度
-                Color(white: 0.14)
-                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                    .overlay {
-                        if let posterData = cardInfo?.posterData,
-                           cardInfo?.isCollectionFolder != true,
-                           let img = decodeImage(from: posterData) {
-                            img
-                                .resizable()
-                                .scaledToFill()
-                        } else {
-                            LinearGradient(
-                                colors: [Color(white: 0.21), Color(white: 0.13)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                            .overlay {
-                                VStack(spacing: 10) {
-                                    Image(systemName: entry.isDirectory ? "folder.fill" : "film")
-                                        .font(.system(size: entry.isDirectory ? 40 : 32, weight: .light))
-                                        .foregroundStyle(entry.isDirectory ? Color.white.opacity(0.42) : Color.white.opacity(0.32))
-                                    Text(cleanTitle)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.white.opacity(0.65))
-                                        .multilineTextAlignment(.center)
-                                        .lineLimit(2)
-                                        .padding(.horizontal, 10)
-                                }
-                            }
-                        }
-                    }
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(.white.opacity(0.1), lineWidth: 0.6)
-                    )
-
-                // 仅实际影片或单片/单季影片目录显示 Infuse 同款右上角橙色未看折角；普通收纳文件夹不显示
-                if !isPlainCollectionFolder {
-                    Path { path in
-                        path.move(to: CGPoint(x: 0, y: 0))
-                        path.addLine(to: CGPoint(x: 18, y: 0))
-                        path.addLine(to: CGPoint(x: 18, y: 18))
-                        path.closeSubpath()
-                    }
-                    .fill(Color.orange)
-                    .frame(width: 18, height: 18)
-                    .clipShape(RoundedRectangle(cornerRadius: 2))
-                    .padding(2)
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            FileStyle.cover(entry.isDirectory ? "folder" : "film",
+                            image: isPlainCollectionFolder ? nil : cardInfo?.posterData.flatMap { decodeImage(from: $0) })
+            MediaTitleLabel(title: cleanTitle).foregroundStyle(.white)
+                .frame(minHeight: 28)
+            if !isPlainCollectionFolder {
+                Text(cardInfo?.needsReview == true ? uiText("待确认") : subtitleText)
+                    .font(.caption).foregroundStyle(cardInfo?.needsReview == true ? Color.orange : Color.secondary)
+                    .lineLimit(1)
             }
-
-            Text(cleanTitle)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.94))
-                .lineLimit(1)
-
-            HStack(spacing: 6) {
-                Text(subtitleText).foregroundStyle(.white.opacity(0.6))
-                if cardInfo?.needsReview == true {
-                    Label("待确认", systemImage: "questionmark.circle")
-                        .foregroundStyle(.orange)
-                        .help("请在快捷菜单中选择「修改元数据 / 重新匹配」")
-                }
-            }
-            .font(.system(size: 11))
-            .lineLimit(1)
         }
-        .contentShape(Rectangle())
     }
 
     private func decodeImage(from data: Data) -> Image? {

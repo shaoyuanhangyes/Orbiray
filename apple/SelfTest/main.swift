@@ -415,6 +415,39 @@ struct OrbiraySelfTestMain {
             mpv.loadExternalSubtitle(url: second)
             try expectEqual(mpv.subtitleTracks.count, embeddedCount + 1, "only one external track")
             try expectEqual(mpv.subtitleTracks.filter(\.isSelected).map(\.title), ["外挂 · replacement.ass"], "actual MPV selection")
+            let codecs = driver.queryStringProperty("decoder-list") ?? ""
+            for codec in ["vvc", "theora", "dnxhd"] {
+                try expect(codecs.contains(codec), "Missing decoder " + codec + ". Rebuild LibmpvDynamic.")
+            }
+            let smi = second.deletingPathExtension().appendingPathExtension("smi")
+            try """
+            <SAMI>
+            <HEAD><TITLE>Orbiray</TITLE></HEAD>
+            <BODY>
+            <SYNC Start=0><P>Orbiray
+            <SYNC Start=2200><P>&nbsp;
+            </BODY>
+            </SAMI>
+            """.write(to: smi, atomically: true, encoding: .utf8)
+            mpv.loadExternalSubtitle(url: smi)
+            try expectEqual(mpv.subtitleTracks.count, embeddedCount + 1, "SMI replaces previous external subtitle")
+            try expectEqual(mpv.subtitleTracks.first(where: \.isSelected)?.codec, "sami", "SMI selected")
+            var settings = PlaybackTuning()
+            settings.secondary = mpv.subtitleTracks.first(where: { !$0.isSelected })?.id ?? -1
+            settings.normalize = true
+            settings.compression = true
+            settings.mid = -2
+            settings.mapping = "bt.2390"
+            settings.peak = 600
+            settings.deband = true
+            settings.scaler = "ewa_lanczossharp"
+            settings.subtitleSize = 120
+            try expect(settings.secondary >= 0 && driver.apply(settings), "Apply advanced playback settings")
+            try expectEqual(driver.queryStringProperty("secondary-sid"), String(settings.secondary), "Secondary subtitle active")
+            try expect(driver.queryStringProperty("af")?.contains("acompressor") == true, "Audio filter chain active")
+            try expectEqual(driver.queryStringProperty("target-peak"), "600", "Target peak")
+            try expect(driver.apply(PlaybackTuning()), "Reset playback settings")
+            try expectEqual(driver.queryStringProperty("secondary-sid"), "no", "Secondary subtitle reset")
             mpv.selectSubtitleTrack(id: -1)
             try expect(!mpv.subtitleTracks.contains(where: \.isSelected), "subtitle off")
             mpv.stop()
@@ -500,6 +533,22 @@ struct OrbiraySelfTestMain {
         try await MainActor.run {
             try expect(abs(mpv.currentTime - 2.2) < 0.35, "MKV resume startPosition=2.2s (got \(mpv.currentTime))")
             mpv.stop()
+        }
+
+        // Hi10P cannot rely on the native H.264 hardware path.
+        let high10 = samples.mkvDualAudioSRT.deletingLastPathComponent()
+            .appendingPathComponent("[GB][1080P][H.264-10bit flac].mkv")
+        try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24:duration=3",
+                       "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                       "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+                       "-c:a", "flac", high10.path], label: "Hi10P FLAC")
+        let router = await MainActor.run { PlayerSessionController(mpvBackend: mpv) }
+        try await router.load(url: high10)
+        try await Task.sleep(for: .milliseconds(900))
+        try await MainActor.run {
+            try expect(router.activeBackendType == .mpv && mpv.currentTime > 0.3 && !mpv.audioTracks.isEmpty,
+                       "Hi10P MKV playback must advance with FLAC")
+            router.stop()
         }
 
         // 4. WebM (VP9 + Opus) via DynamicLibMPVDriver

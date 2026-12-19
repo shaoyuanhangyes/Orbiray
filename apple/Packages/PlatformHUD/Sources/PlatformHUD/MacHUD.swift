@@ -12,12 +12,15 @@ public struct MacHUD: View {
     @ObservedObject public var controller: PlayerSessionController
     @ObservedObject public var visibility: HUDVisibilityController
     public var isFullScreen: Bool
+    public var onPictureInPicture: (() -> Void)?
     public var onToggleFullScreen: (() -> Void)?
     public var onLoadExternalSubtitle: (() -> Void)?
 
     @State private var isScrubbing = false
     @State private var scrubPosition: Double = 0
-    @State private var showSettingsPopover = false
+    @State private var localSettings = false
+    private var settingsVisible: Binding<Bool>?
+    private var showSettingsPopover: Bool { settingsVisible?.wrappedValue ?? localSettings }
     @State private var showRemainingTime = true
 
     public init(
@@ -25,9 +28,13 @@ public struct MacHUD: View {
         visibility: HUDVisibilityController,
         title: String = "",
         isFullScreen: Bool = false,
+        settingsVisible: Binding<Bool>? = nil,
+        onPictureInPicture: (() -> Void)? = nil,
         onToggleFullScreen: (() -> Void)? = nil,
         onLoadExternalSubtitle: (() -> Void)? = nil
     ) {
+        self.onPictureInPicture = onPictureInPicture
+        self.settingsVisible = settingsVisible
         self.controller = controller
         self.visibility = visibility
         self.isFullScreen = isFullScreen
@@ -61,7 +68,7 @@ public struct MacHUD: View {
         VStack(spacing: 0) {
             Spacer()
 
-            if visibility.isVisible {
+            if visibility.isVisible || showSettingsPopover {
                 VStack(spacing: 10) {
                     // 上排：左（静音+音量）、中（快退10s/播放暂停/快进10s）、右（设置齿轮+全屏）
                     HStack(spacing: 14) {
@@ -130,7 +137,7 @@ public struct MacHUD: View {
 
                         HStack(spacing: 16) {
                             Button {
-                                showSettingsPopover.toggle()
+                                (settingsVisible ?? $localSettings).wrappedValue.toggle()
                             } label: {
                                 Image(systemName: "gearshape")
                                     .font(.system(size: 15, weight: .medium))
@@ -138,7 +145,7 @@ public struct MacHUD: View {
                             }
                             .buttonStyle(.plain)
                             #if os(tvOS)
-                            .sheet(isPresented: $showSettingsPopover) {
+                            .sheet(isPresented: settingsVisible ?? $localSettings) {
                                 TrackAndDelayPanel(
                                     controller: controller,
                                     onLoadExternalSubtitle: onLoadExternalSubtitle
@@ -146,16 +153,22 @@ public struct MacHUD: View {
                                 .padding()
                             }
                             #else
-                            .popover(isPresented: $showSettingsPopover) {
-                                TrackAndDelayPanel(
+                            .popover(isPresented: settingsVisible ?? $localSettings) {
+                                ScrollView { TrackAndDelayPanel(
                                     controller: controller,
                                     onLoadExternalSubtitle: onLoadExternalSubtitle
                                 )
-                                .frame(width: 290)
-                                .padding()
+                                .padding() }.frame(width: 340, height: 420)
                             }
                             #endif
 
+                            if let onPictureInPicture {
+                                Button(action: onPictureInPicture) {
+                                    Image(systemName: "pip.enter").frame(width: 22, height: 22)
+                                }
+                                .buttonStyle(.plain)
+                                .help(uiText("画中画 ⌃⌘P"))
+                            }
                             if let onToggleFullScreen {
                                 Button(action: onToggleFullScreen) {
                                     Image(systemName: isFullScreen
@@ -258,117 +271,26 @@ public struct TrackAndDelayPanel: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("播放倍速")
+            Text(uiText("播放倍速"))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 6) {
-                ForEach(PlaybackTimeFormatter.standardRates, id: \.self) { rate in
-                    let selected = abs(controller.playbackRate - rate) < 0.01
-                    Button {
-                        controller.setRate(rate)
-                    } label: {
-                        Text(PlaybackTimeFormatter.formatRate(rate))
-                            .font(.caption.monospacedDigit().weight(selected ? .semibold : .regular))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(selected ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+            PlaybackRateButtons(controller: controller)
 
             Divider()
 
-            Text("音轨")
+            Text(uiText("音轨"))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            if controller.audioTracks.isEmpty {
-                Text("当前媒体未报告可选音轨")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            } else {
-                ForEach(controller.audioTracks) { track in
-                    Button {
-                        controller.selectAudioTrack(id: track.id)
-                    } label: {
-                        HStack {
-                            Text(track.title)
-                            Spacer()
-                            if track.isSelected {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+            AudioTrackButtons(controller: controller)
 
             Divider()
 
-            HStack {
-                Text("字幕")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if let onLoadExternalSubtitle {
-                    Button {
-                        onLoadExternalSubtitle()
-                    } label: {
-                        Label("加载外挂字幕…", systemImage: "plus.circle")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-
-            Button {
-                controller.selectSubtitleTrack(id: -1)
-            } label: {
-                HStack {
-                    Text("关闭字幕")
-                    Spacer()
-                    if controller.subtitleTracks.allSatisfy({ !$0.isSelected }) {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-
-            ForEach(controller.subtitleTracks) { track in
-                Button {
-                    controller.selectSubtitleTrack(id: track.id)
-                } label: {
-                    HStack {
-                        Text(track.title)
-                            .lineLimit(2)
-                            .truncationMode(.middle)
-                            .help(track.title)
-                        Spacer()
-                        if track.isSelected {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-
-            Divider()
+            SubtitleControls(controller: controller, onLoadExternalSubtitle: onLoadExternalSubtitle)
 
             HStack {
-                Text("字幕延迟")
-                    .font(.caption)
-                Spacer()
-                Button("-0.1s") { controller.setSubtitleDelay(controller.subtitleDelay - 0.1) }
-                Text(String(format: "%+.1fs", controller.subtitleDelay))
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 48)
-                Button("+0.1s") { controller.setSubtitleDelay(controller.subtitleDelay + 0.1) }
-            }
-
-            HStack {
-                Text("音频延迟")
+                Text(uiText("音频延迟"))
                     .font(.caption)
                 Spacer()
                 Button("-0.1s") { controller.setAudioDelay(controller.audioDelay - 0.1) }

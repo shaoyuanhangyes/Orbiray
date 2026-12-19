@@ -91,7 +91,7 @@ public enum VFSMimeType {
     public static let videoExtensions: Set<String> = [
         "mp4", "m4v", "mov", "mkv", "avi", "webm", "ts", "m2ts", "mts",
         "flv", "f4v", "wmv", "asf", "rm", "rmvb", "mpg", "mpeg", "vob",
-        "ogm", "ogv", "3gp", "divx", "iso", "m3u8"
+        "ogm", "ogv", "3gp", "divx", "iso", "m3u8", "dnxhd", "dnxhr", "avs2", "vc1", "vvc", "h266", "266", "mpls", "bdmv"
     ]
 
     public static func forFilename(_ name: String) -> String {

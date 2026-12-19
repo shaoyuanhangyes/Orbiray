@@ -1,3 +1,4 @@
+import CorePlayer
 import Foundation
 import CryptoKit
 import VFSKit
@@ -8,6 +9,7 @@ public struct GalleryTitle: Identifiable, Sendable, Hashable {
     public let id: String
     public let sourceKey: String
     public let title: String
+    public var originalTitle: String?
     public let year: String?
     public let genres: [String]
     public let poster: URL?
@@ -48,7 +50,7 @@ public struct GalleryDetail: View {
 
     public var body: some View {
         if let files = item.seasons[season], let first = files.first {
-            VideoEntryDetailView(entry: first, siblingEntries: files, sourceLabel: "网络媒体源",
+            VideoEntryDetailView(entry: first, siblingEntries: files, sourceLabel: uiText("媒体库"),
                 folderTitle: item.title, onBack: { if let onBack { onBack() } else { dismiss() } }, onPlay: { file in
                     guard !connecting else { return }
                     connecting = true
@@ -62,17 +64,19 @@ public struct GalleryDetail: View {
                     #if !os(macOS)
                     if connecting { ProgressView().controlSize(.small) }
                     #endif
-                    if item.seasons.count > 1 {
-                        Menu("第 \(season) 季") {
+                    if item.isSeries && item.seasons.count == 1 {
+                        Text(season == 0 ? uiText("特别篇") : uiText("第 \(season) 季", "Season \(season)"))
+                    } else if item.seasons.count > 1 {
+                        Menu(season == 0 ? uiText("特别篇") : uiText("第 \(season) 季", "Season \(season)")) {
                             ForEach(item.seasonNumbers, id: \.self) { n in
-                                Button("第 \(n) 季") { season = n }
+                                Button(n == 0 ? uiText("特别篇") : uiText("第 \(n) 季", "Season \(n)")) { season = n }
                             }
                         }.disabled(connecting)
                     }
                 }
-                .alert("暂时无法播放", isPresented: $failed) {
-                    Button("好", role: .cancel) {}
-                } message: { Text("请检查媒体源连接和文件位置后再试。") }
+                .alert(uiText("暂时无法播放"), isPresented: $failed) {
+                    Button(uiText("好"), role: .cancel) {}
+                } message: { Text(uiText("请检查媒体源连接和文件位置后再试。")) }
         }
     }
 }
@@ -106,7 +110,23 @@ public struct DetailSlide<Source: View, Detail: View>: View {
                         .zIndex(1)
                 }
             }
+            #if !os(iOS)
             .clipped()
+            #endif
             .animation(.easeInOut(duration: reduceMotion ? 0.12 : 0.30), value: visible)
+    }
+}
+
+struct MediaTitleLabel: View {
+    let title: String
+    var hero = false
+    var centered = false
+
+    var body: some View {
+        Text(title)
+            .font(hero ? .largeTitle.bold() : .headline)
+            .lineLimit(hero ? 2 : 1)
+            .minimumScaleFactor(hero ? 0.65 : 0.85)
+            .multilineTextAlignment(centered ? .center : .leading)
     }
 }

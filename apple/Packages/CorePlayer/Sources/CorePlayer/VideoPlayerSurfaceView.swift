@@ -6,9 +6,33 @@ import SwiftUI
 import AppKit
 
 public final class MetalHostNSView: NSView {
-    public let metalLayer = CAMetalLayer()
+    public let metalLayer: CAMetalLayer = PlaybackMetalLayer()
+
+    func restoreDrawableSize() {
+        let size = metalLayer.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let scale = metalLayer.contentsScale
+        let pixels = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+        if metalLayer.drawableSize != pixels { metalLayer.drawableSize = pixels }
+    }
 
     private var videoAspect: CGFloat = 0
+    weak var driver: DynamicLibMPVDriver?
+
+    private var lastScreen: NSScreen?
+    @objc private func restoreRefresh() {
+        if driver?.matchingRefresh == true { driver?.matchRefresh(false) }
+    }
+
+    @objc private func refreshDisplay() {
+        guard let screen = window?.screen else { return }
+        if lastScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber !=
+            screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            lastScreen = screen
+            if driver?.matchingRefresh == true { driver?.matchRefresh(true) }
+        }
+        driver?.updateDisplayHDR(screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1)
+    }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -20,6 +44,16 @@ public final class MetalHostNSView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
+        center.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        center.removeObserver(self, name: NSApplication.willTerminateNotification, object: nil)
+        if let window {
+            center.addObserver(self, selector: #selector(restoreRefresh), name: NSApplication.willTerminateNotification, object: nil)
+            center.addObserver(self, selector: #selector(refreshDisplay), name: NSWindow.didChangeScreenNotification, object: window)
+            center.addObserver(self, selector: #selector(refreshDisplay), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            refreshDisplay()
+        }
         needsLayout = true
     }
 
@@ -44,8 +78,7 @@ public final class MetalHostNSView: NSView {
             let scale = min(screen.backingScaleFactor, 3840 / max(size.width, size.height))
             metalLayer.bounds = CGRect(origin: .zero, size: size)
             metalLayer.contentsScale = scale
-            metalLayer.drawableSize = CGSize(width: (size.width * scale).rounded(),
-                                             height: (size.height * scale).rounded())
+            restoreDrawableSize()
         }
         let canvas = metalLayer.bounds.size
         let ratio = videoAspect > 0 ? videoAspect : canvas.width / canvas.height
@@ -74,6 +107,7 @@ public struct MPVMetalSurfaceView: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> MetalHostNSView {
         let view = MetalHostNSView(frame: .zero)
+        view.driver = backend.driver as? DynamicLibMPVDriver
         backend.attachMetalLayer(view.metalLayer)
         return view
     }
@@ -124,8 +158,37 @@ public struct AVPlayerSurfaceView: NSViewRepresentable {
 import UIKit
 
 public final class MetalHostUIView: UIView {
-    public override class var layerClass: AnyClass { CAMetalLayer.self }
-    public var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+    public let metalLayer: CAMetalLayer = PlaybackMetalLayer()
+    private var aspect: CGFloat = 0
+
+    func setVideoAspect(_ value: CGFloat) {
+        guard value > 0, value.isFinite, aspect != value else { return }
+        aspect = value
+        setNeedsLayout()
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let screen = window?.screen, !bounds.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        // Keep the MoltenVK swapchain stable while UIKit rotates the viewport.
+        if metalLayer.superlayer == nil {
+            clipsToBounds = true
+            layer.addSublayer(metalLayer)
+            let size = screen.bounds.size
+            let canvas = CGSize(width: max(size.width, size.height), height: min(size.width, size.height))
+            metalLayer.bounds = CGRect(origin: .zero, size: canvas)
+            metalLayer.contentsScale = screen.scale
+            metalLayer.drawableSize = CGSize(width: canvas.width * screen.scale, height: canvas.height * screen.scale)
+        }
+        let canvas = metalLayer.bounds.size
+        let ratio = aspect > 0 ? aspect : canvas.width / canvas.height
+        let scale = min(bounds.width / ratio, bounds.height) / min(canvas.width / ratio, canvas.height)
+        metalLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        metalLayer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
+    }
 }
 
 public struct MPVMetalSurfaceView: UIViewRepresentable {
@@ -153,7 +216,9 @@ public final class AVPlayerLayerHostUIView: UIView {
 public struct AVPlayerSurfaceView: UIViewRepresentable {
     public let player: AVPlayer
 
-    public init(player: AVPlayer) {
+    let backend: AVBackend?
+    public init(player: AVPlayer, backend: AVBackend? = nil) {
+        self.backend = backend
         self.player = player
     }
 
@@ -162,6 +227,7 @@ public struct AVPlayerSurfaceView: UIViewRepresentable {
         view.backgroundColor = .black
         view.playerLayer.videoGravity = .resizeAspect
         view.playerLayer.player = player
+        backend?.displayLayer = view.playerLayer
         return view
     }
 
@@ -186,7 +252,11 @@ public struct VideoPlayerSurfaceView: View {
             Color.black
             switch controller.activeBackendType {
             case .avPlayer:
+                #if os(macOS)
                 AVPlayerSurfaceView(player: controller.avBackend.avPlayer)
+                #else
+                AVPlayerSurfaceView(player: controller.avBackend.avPlayer, backend: controller.avBackend)
+                #endif
             case .mpv:
                 MPVMetalSurfaceView(backend: controller.mpvBackend)
             }

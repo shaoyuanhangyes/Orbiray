@@ -1,3 +1,4 @@
+import CorePlayer
 import SwiftUI
 import VFSKit
 
@@ -33,9 +34,9 @@ struct EpisodeCarousel<Card: View>: View {
 
     var body: some View {
         PagedShelf(ids: episodes.map(\.relativePath), cardWidth: EpisodePaging.card,
-                   spacing: EpisodePaging.gap, inset: 24, selected: selected, label: "分集") {
-            Text("第 \(season) 季").font(.system(size: 15, weight: .semibold))
-            Text("共 \(episodes.count) 集").font(.caption).foregroundStyle(.secondary)
+                   spacing: EpisodePaging.gap, inset: 24, selected: selected, label: uiText("分集")) {
+            Text(uiText("第 \(season) 季", "Season \(season)")).font(.system(size: 15, weight: .semibold))
+            Text(uiText("共 \(episodes.count) 集", "\(episodes.count) episodes")).font(.caption).foregroundStyle(.secondary)
         } content: {
             ForEach(episodes) { item in card(item).id(item.relativePath) }
         }
@@ -133,7 +134,7 @@ struct PagedShelf<Header: View, Content: View>: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.35)
-        .accessibilityLabel((forward ? "下一页" : "上一页") + label)
+        .accessibilityLabel((forward ? uiText("下一页") : uiText("上一页")) + label)
     }
     #endif
 }

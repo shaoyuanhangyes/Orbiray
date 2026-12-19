@@ -2,6 +2,23 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>发现局域网内的媒体共享，并连接你选择的服务器。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_smb._tcp</string>
+		<string>_webdav._tcp</string>
+		<string>_webdavs._tcp</string>
+		<string>_emby._tcp</string>
+		<string>_jellyfin._tcp</string>
+		<string>_plexmediasvr._tcp</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>Orbiray</string>
 	<key>CFBundleDocumentTypes</key>

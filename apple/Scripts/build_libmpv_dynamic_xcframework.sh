@@ -128,6 +128,17 @@ sys.exit(1)
 PY
 }
 
+# Match MPVKit 1.1.1's n9.1 ABI. Compile only additional LGPL components.
+source_tar="$CACHE_DIR/ffmpeg-9.1.tar.xz"
+if [[ ! -f "$source_tar" ]]; then
+  curl -fsSL --retry 3 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz -o "$source_tar.part"
+  mv "$source_tar.part" "$source_tar"
+fi
+echo "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  $source_tar" | shasum -a 256 -c -
+if [[ ! -f "$WORK_DIR/ffmpeg-9.1/configure" ]]; then
+  tar -xJf "$source_tar" -C "$WORK_DIR"
+fi
+
 link_dynamic_slice() {
   local slice_id="$1"
   local platform_key="$2"
@@ -160,6 +171,23 @@ link_dynamic_slice() {
       link_args+=("$bin")
     fi
   done
+
+  local extra="$WORK_DIR/extended-$slice_id"
+  mkdir -p "$extra"
+  (
+    cd "$extra"
+    "$WORK_DIR/ffmpeg-9.1/configure" --disable-autodetect --disable-everything --disable-programs \
+      --disable-doc --disable-debug --enable-version3 --enable-pic --enable-cross-compile \
+      --arch=aarch64 --target-os=darwin --sysroot="$sdk_path" --cc="clang -target $target_triple" \
+      --extra-cflags="-Dff_mpegps_demuxer=ff_extra_mpegps_demuxer" \
+      --enable-decoder=vvc,theora,dnxhd,sami --enable-parser=vvc,dnxhd \
+      --enable-demuxer=vvc,dnxhd,ogg,sami,vobsub \
+      --enable-filter=atadenoise,dynaudnorm,acompressor,blackdetect,signalstats,alimiter,highpass,lowpass
+    python3 "$SCRIPT_DIR/extend_ffmpeg.py" "${link_args[1]}" "${link_args[3]}" "${link_args[4]}"
+    make -j6 libavcodec/libavcodec.a libavformat/libavformat.a libavfilter/libavfilter.a
+  )
+  link_args=("$extra"/libavcodec/{allcodecs,parsers}.o "$extra"/libavformat/allformats.o
+             "$extra"/libavfilter/allfilters.o "${link_args[@]}" "$extra"/libav{codec,format,filter}/libav*.a)
 
   local platform_frameworks=(
     -framework AVFoundation

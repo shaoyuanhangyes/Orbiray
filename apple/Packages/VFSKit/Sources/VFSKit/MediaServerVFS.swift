@@ -575,6 +575,10 @@ public actor NetworkSourceSession {
     }
 
     /// 读取远端小文件（如海报图片）以缓存至本机海报墙，限制单文件最大字节数。
+    public func subtitleReader() -> NetworkSourceSession {
+        NetworkSourceSession(config: config, secret: secret, urlSession: session)
+    }
+
     public func fetchFileData(relativePath: String, maxBytes: Int = 4 * 1024 * 1024) async -> Data? {
         let vfs: any VFSFileSystem
         switch config.protocolKind {
@@ -644,6 +648,23 @@ public actor NetworkSourceSession {
     /// - SMB：建立独立只读 SMB 连接与句柄，交由 `LocalHTTPStreamProxy` 代理并在关窗时关闭句柄与断开连接
     /// - WebDAV / HTTP(HLS) / Emby / Jellyfin / Plex：返回带认证头的直连播放 URL
     public func preparePlaybackTarget(for entry: VFSEntry) async throws -> RemotePlaybackTarget {
+        if [.smb, .webdav].contains(config.protocolKind),
+           ["iso","bdmv","mpls"].contains((entry.name as NSString).pathExtension.lowercased()) {
+            let vfs: any VFSFileSystem
+            if config.protocolKind == .smb {
+                vfs = SMBVFS(endpoint: try config.resolvedSMBEndpoint(), credentials: makeSMBCredentials())
+            } else { vfs = try getOrCreateWebDAVVFS() }
+            do {
+                let handle = try await NetworkDisc.open(vfs: vfs, path: entry.relativePath)
+                return .proxiedFile(handle: handle, filename: "main.m2ts", title: entry.name, hintsExtension: "m2ts", onRelease: {
+                    await handle.close()
+                    await (vfs as? SMBVFS)?.disconnect()
+                })
+            } catch {
+                await (vfs as? SMBVFS)?.disconnect()
+                throw error
+            }
+        }
         switch config.protocolKind {
         case .smb:
             let endpoint = try config.resolvedSMBEndpoint()

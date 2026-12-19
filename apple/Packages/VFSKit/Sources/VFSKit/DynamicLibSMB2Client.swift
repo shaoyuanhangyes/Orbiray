@@ -43,7 +43,7 @@ private final class LibSMB2DynamicSymbols: @unchecked Sendable {
     typealias FnClose = @convention(c) (OpaquePointer?, OpaquePointer?) -> Int32
 
     let dylibPath: String
-    private let handle: UnsafeMutableRawPointer
+    fileprivate let handle: UnsafeMutableRawPointer
 
     let initContext: FnInitContext
     let destroyContext: FnDestroyContext
@@ -368,5 +368,107 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
     private func errorText(_ ctx: OpaquePointer, sym: LibSMB2DynamicSymbols) -> String {
         guard let ptr = sym.getError(ctx) else { return "unknown libsmb2 error" }
         return String(cString: ptr)
+    }
+}
+
+// libsmb2 6.2 srvsvc_NetrShareEnum_rep / SHARE_INFO_1 (64-bit Apple ABI).
+private struct RPCString {
+    var maxCount, offset, count: UInt32
+    var utf16: UnsafeRawPointer?
+    var utf8: UnsafePointer<CChar>?
+}
+private struct RPCShare {
+    var name: RPCString
+    var type: UInt32
+    var remark: RPCString
+}
+private struct RPCArray {
+    var count: UInt32
+    var items: UnsafePointer<RPCShare>?
+}
+private struct RPCContainer {
+    var count: UInt32
+    var buffer: UnsafePointer<RPCArray>?
+}
+private struct RPCUnion {
+    var level: UInt32
+    var info: RPCContainer
+}
+private struct RPCEnumeration {
+    var level: UInt32
+    var result: RPCUnion
+}
+private struct RPCReply {
+    var status: UInt32
+    var enumeration: RPCEnumeration
+    var total, resume: UInt32
+}
+
+private final class ShareResult {
+    typealias Free = @convention(c) (OpaquePointer?, UnsafeMutableRawPointer?) -> Void
+    typealias Callback = @convention(c) (OpaquePointer?, Int32, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void
+    typealias Enumerate = @convention(c) (OpaquePointer?, Int32, Callback, UnsafeMutableRawPointer?) -> Int32
+    typealias Query = @convention(c) (OpaquePointer?) -> Int32
+    typealias Service = @convention(c) (OpaquePointer?, Int32) -> Int32
+    let free: Free
+    var names: [String]?
+    var finished = false
+    init(free: @escaping Free) { self.free = free }
+
+    static let receive: Callback = { ctx, status, data, payload in
+        guard let payload else { return }
+        let result = Unmanaged<ShareResult>.fromOpaque(payload).takeUnretainedValue()
+        result.finished = true
+        guard status == 0, let data else { return }
+        defer { result.free(ctx, data) }
+        let reply = data.load(as: RPCReply.self)
+        guard reply.status == 0, reply.enumeration.level == 1, reply.enumeration.result.level == 1 else { return }
+        let list = reply.enumeration.result.info
+        if list.count == 0 { result.names = []; return }
+        guard let array = list.buffer?.pointee, list.count <= array.count, list.count <= 65536,
+              let items = array.items else { return }
+        result.names = UnsafeBufferPointer(start: items, count: Int(list.count)).compactMap { item -> String? in
+            guard item.type == 0, let name = item.name.utf8, let text = String(validatingUTF8: name),
+                  !text.isEmpty, !text.hasSuffix("$"), !text.contains("/") else { return nil }
+            return text
+        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+}
+
+extension DynamicLibSMB2Client {
+    /// Only invoked after the user selects an SMB server and submits credentials.
+    public static func sharedFolders(host: String, port: Int, credentials: SMBCredentials) async throws -> [String] {
+        let client = DynamicLibSMB2Client()
+        try await client.connect(endpoint: SMBEndpoint(host: host, port: port, share: "IPC$"), credentials: credentials)
+        return try await client.enumerateAndClose()
+    }
+
+    private func enumerateAndClose() throws -> [String] {
+        guard let sym = symbols, let ctx = context else { throw VFSError.connectionFailed("连接已关闭") }
+        context = nil
+        // The callback may also run during destroy on timeout. Keep its owner alive until then.
+        var result: ShareResult?
+        defer { withExtendedLifetime(result) { sym.destroyContext(ctx) } }
+        guard let call = dlsym(sym.handle, "smb2_share_enum_async"),
+              let release = dlsym(sym.handle, "smb2_free_data"),
+              let fd = dlsym(sym.handle, "smb2_get_fd"),
+              let events = dlsym(sym.handle, "smb2_which_events"),
+              let service = dlsym(sym.handle, "smb2_service") else { throw VFSError.unsupported("无法列出共享") }
+        let box = ShareResult(free: unsafeBitCast(release, to: ShareResult.Free.self))
+        result = box
+        let failure = VFSError.connectionFailed("无法列出共享，请检查权限或手动指定共享名")
+        guard unsafeBitCast(call, to: ShareResult.Enumerate.self)(ctx, 1, ShareResult.receive, Unmanaged.passUnretained(box).toOpaque()) == 0 else { throw failure }
+        let deadline = ContinuousClock.now + .seconds(12)
+        while !box.finished {
+            try Task.checkCancellation()
+            let socket = unsafeBitCast(fd, to: ShareResult.Query.self)(ctx)
+            guard socket >= 0, ContinuousClock.now < deadline else { throw failure }
+            var descriptor = pollfd(fd: socket, events: Int16(unsafeBitCast(events, to: ShareResult.Query.self)(ctx)), revents: 0)
+            let n = poll(&descriptor, 1, 200)
+            if n < 0 && errno == EINTR { continue }
+            guard n >= 0, unsafeBitCast(service, to: ShareResult.Service.self)(ctx, Int32(descriptor.revents)) >= 0 else { throw failure }
+        }
+        guard let names = box.names else { throw failure }
+        return names
     }
 }

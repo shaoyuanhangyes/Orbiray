@@ -593,6 +593,9 @@ final class VFSKitTests: XCTestCase {
                     <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
                   </D:response>
                   <D:response>
+                    <D:href>https://dav.example.local/dav/movies/%E4%B8%AD%20%2520%20%23%2B%26%20/</D:href>
+                  </D:response>
+                  <D:response>
                     <D:href>/dav/movies/SciFi/</D:href>
                     <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
                   </D:response>
@@ -621,9 +624,12 @@ final class VFSKitTests: XCTestCase {
             session: session
         )
         let davEntries = try await webdav.listDirectory(at: "")
-        XCTAssertEqual(davEntries.map(\.name), ["SciFi", "Demo 4K.mkv"])
+        XCTAssertEqual(Set(davEntries.map(\.name)), ["SciFi", "Demo 4K.mkv", "中 %20 #+& "])
+        let special = try XCTUnwrap(davEntries.first { $0.name.hasPrefix("中") })
+        let roundTrip = try await webdav.resolveURL(for: special.relativePath, isDirectory: true)
+        XCTAssertEqual(roundTrip.path, "/dav/movies/中 %20 #+& ")
         XCTAssertTrue(davEntries[0].isDirectory)
-        XCTAssertTrue(davEntries[1].isPlayableVideo)
+        XCTAssertTrue(davEntries.last?.isPlayableVideo == true)
         let davHandle = try await webdav.openFile(at: "Demo 4K.mkv")
         let davChunk = try await davHandle.read(at: 0, length: 4)
         XCTAssertEqual(String(data: davChunk, encoding: .utf8), "MKV!")

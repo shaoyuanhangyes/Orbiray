@@ -111,6 +111,29 @@
 		};
 /* End PBXGroup section */
 
+/* Begin PBXShellScriptBuildPhase section */
+        FF0010010000000000000099 /* Embed iOS playback */ = {
+            isa = PBXShellScriptBuildPhase;
+            alwaysOutOfDate = 1;
+            buildActionMask = 2147483647;
+            files = ();
+            name = "Embed iOS playback";
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/sh;
+            shellScript = "sh Scripts/embed_ios_playback.sh";
+        };
+        FF0020010000000000000099 /* Embed tvOS playback */ = {
+            isa = PBXShellScriptBuildPhase;
+            alwaysOutOfDate = 1;
+            buildActionMask = 2147483647;
+            files = ();
+            name = "Embed tvOS playback";
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/sh;
+            shellScript = "sh Scripts/embed_ios_playback.sh";
+        };
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXNativeTarget section */
 		TT0100010000000000000001 /* Orbiray */ = {
 			isa = PBXNativeTarget;
@@ -119,6 +142,7 @@
 				CC0100010000000000000001 /* Sources */,
 				CC0100020000000000000001 /* Frameworks */,
 				CC0100030000000000000001 /* Resources */,
+                FF0010010000000000000099 /* Embed iOS playback */,
 			);
 			buildRules = (
 			);
@@ -143,6 +167,7 @@
 				CC0200010000000000000001 /* Sources */,
 				CC0200020000000000000001 /* Frameworks */,
 				CC0200030000000000000001 /* Resources */,
+                FF0020010000000000000099 /* Embed tvOS playback */,
 			);
 			buildRules = (
 			);
@@ -286,6 +311,10 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
 				SUPPORTS_MACCATALYST = NO;
 				TARGETED_DEVICE_FAMILY = "1,2";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于连接你添加的局域网媒体服务器和 NAS，浏览并播放视频。";
 			};
 			name = Debug;
 		};
@@ -307,6 +336,10 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
 				SUPPORTS_MACCATALYST = NO;
 				TARGETED_DEVICE_FAMILY = "1,2";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "用于连接你添加的局域网媒体服务器和 NAS，浏览并播放视频。";
 			};
 			name = Release;
 		};

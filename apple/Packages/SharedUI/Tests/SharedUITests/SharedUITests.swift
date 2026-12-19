@@ -25,6 +25,57 @@ private final class TMDBStubProtocol: URLProtocol {
 }
 
 final class SharedUITests: XCTestCase {
+    func testMissingMovieDoesNotPickSimilarlyNamedSeries() async {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root); TMDBStubProtocol.handler = nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        TMDBStubProtocol.handler = { request in
+            let url = request.url!
+            XCTAssertFalse(url.path.contains("/series/"))
+            let body = url.path.contains("/catalog/movie/") ? #"{"metas":[]}"# : #"{"metas":[{"id":"tt123","name":"Interstellar Ella"}]}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let service = TMDBMetadataCacheService(cacheDirectory: root, urlSession: URLSession(configuration: config))
+        let result = await service.resolveMetadata(for: "Interstellar.2014.mkv", apiKey: nil)
+        XCTAssertNil(result)
+    }
+
+    func testUnmatchedFilesAndFullRescanAcrossSources() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = TMDBMetadataCacheService(cacheDirectory: root)
+        let video = VFSEntry(name: "Orbit.2025.mkv", relativePath: "Orbit.2025.mkv", isDirectory: false, size: 100)
+        let kinds: [VFSProtocolKind] = [.local, .smb, .webdav, .http, .emby, .jellyfin, .plex]
+        let sources = kinds.map { NetworkMediaSourceConfig(name: "Fixture", protocolKind: $0, host: "media.invalid") }
+        for source in sources {
+            try await cache.rememberGallery(source: source, files: [video, video], replaceAll: true)
+        }
+        let initial = await cache.gallery(sources: sources)
+        XCTAssertEqual(initial.count, sources.count)
+        XCTAssertTrue(initial.allSatisfy { $0.poster == nil && $0.seasons[-1]?.count == 1 })
+        try await cache.rememberGallery(source: sources[0], files: [], replaceAll: true)
+        let next = await cache.gallery(sources: sources)
+        XCTAssertEqual(next.count, sources.count - 1)
+    }
+
+    func testBitmapPairIsOneSubtitleAndSMIMatches() {
+        func file(_ name: String) -> VFSEntry {
+            VFSEntry(name: name, relativePath: name, isDirectory: false, size: 1)
+        }
+        func chosen(_ names: [String]) -> [String] {
+            VideoFilenameMetadataParser.findSubtitleEntries(for: file("Example.mkv"), in: names.map(file)).map(\.name)
+        }
+        XCTAssertEqual(chosen(["Example.sub","Example.idx"]), ["Example.idx"])
+        XCTAssertEqual(chosen(["Example.idx"]), [])
+        let variants = ["Example.en.srt", "Example.zh.ass", "Other.en.srt"]
+        XCTAssertEqual(chosen(variants), ["Example.zh.ass"])
+        XCTAssertEqual(VideoFilenameMetadataParser.subtitleChoices(for: file("Example.mkv"), in: variants.map(file)).map(\.name),
+                       ["Example.zh.ass", "Example.en.srt"])
+        XCTAssertEqual(chosen(["Example.smi"]), ["Example.smi"])
+        XCTAssertEqual(chosen(["Example.sub"]), ["Example.sub"])
+    }
+
     func testMediaSpecBadgesFormatting() {
         let badges = MediaSpecBadges(
             resolution: "4k",
@@ -226,6 +277,42 @@ final class SharedUITests: XCTestCase {
         XCTAssertEqual(TMDBMetadataCacheService.extractSearchQuery(from: "[字幕组][星海][1080p].mkv").title, "星海")
     }
 
+    func testManualSearchFallbackAndOfflineEdit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { TMDBStubProtocol.handler = nil; try? FileManager.default.removeItem(at: root) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let cache = root.appendingPathComponent("cache")
+        let service = TMDBMetadataCacheService(cacheDirectory: cache, urlSession: URLSession(configuration: config))
+        let variants = TMDBMetadataCacheService.manualKeywords("權力的遊戲 第三季 4K.mkv")
+        XCTAssertTrue(variants.contains("权力的游戏"), "\(variants)")
+        XCTAssertTrue(TMDBMetadataCacheService.manualKeywords("星海.Star.Sea.2020.1080p.mkv").contains("Star Sea"))
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            let code = url.host == "api.themoviedb.org" ? 401 : 200
+            let body = url.path.contains("/meta/series/tt1234567") ?
+                #"{"meta":{"name":"Orbit","type":"series"}}"# :
+                #"{"metas":[{"id":"tt1234567","name":"Orbit"}]}"#
+            return (HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let id = await service.manualSearch(keyword: "imdb:tt1234567", mediaTypeFilter: "tv", apiKey: nil)
+        XCTAssertEqual(id.items.first?.title, "Orbit")
+        let match = await service.manualSearch(keyword: "Orbit", mediaTypeFilter: "tv", apiKey: "invalid")
+        XCTAssertTrue(match.message.contains("授权失败"))
+        XCTAssertEqual(match.items.first?.provider, .cinemeta)
+        let missing = await service.manualSearch(keyword: "tmdb:9", mediaTypeFilter: "all", apiKey: nil)
+        XCTAssertTrue(missing.message.contains("密钥"))
+        let filename = "Orbit.S01E01.mkv"
+        let custom = MetadataSearchCandidate(provider: .manual, remoteId: UUID().uuidString, mediaType: "tv",
+                                             title: "星轨", year: "2026", overview: "简介")
+        let saved = await service.applyCandidate(custom, forFilename: filename, apiKey: nil)
+        XCTAssertEqual(saved?.displayTitle, "星轨")
+        await service.clearCache()
+        let cold = TMDBMetadataCacheService(cacheDirectory: cache, urlSession: URLSession(configuration: config))
+        let restored = await cold.resolveCardInfo(for: filename, apiKey: nil)
+        XCTAssertEqual(restored.displayTitle, "星轨")
+    }
+
     func testBilingualRetryReviewAndPersistentID() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let cache = root.appendingPathComponent("metadata-cache", isDirectory: true)
@@ -272,6 +359,109 @@ final class SharedUITests: XCTestCase {
         XCTAssertEqual(cached.displayTitle, "星海")
     }
 
+    func testRepairMissingPosterByID() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { TMDBStubProtocol.handler = nil; try? FileManager.default.removeItem(at: root) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            let data: Data
+            switch url.path {
+            case "/3/search/movie": data = Data(#"{"results":[{"id":7,"title":"Orbit"}]}"#.utf8)
+            case "/3/movie/7": data = Data(#"{"title":"Orbit","poster_path":"/broken.jpg"}"#.utf8)
+            case "/3/movie/7/images": data = Data(#"{"posters":[{"file_path":"/alternate.jpg"}]}"#.utf8)
+            case "/t/p/w342/alternate.jpg": data = png
+            default: throw URLError(.cannotConnectToHost)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        let service = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let first = await service.resolveMetadata(for: "Orbit.mkv", apiKey: "test")
+        XCTAssertEqual(first?.posterData, png)
+        let key = TMDBMetadataCacheService.cacheKey(for: TMDBMetadataCacheService.extractSearchQuery(from: "Orbit.mkv"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent(key + "/poster.jpg"))
+        let cold = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let repaired = await cold.resolveMetadata(for: "Orbit.mkv", apiKey: "test")
+        XCTAssertEqual(repaired?.posterData, png)
+        TMDBStubProtocol.handler = nil
+        let offline = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let cached = await offline.resolveMetadata(for: "Orbit.mkv", apiKey: nil)
+        XCTAssertEqual(cached?.posterData, png)
+    }
+
+    func testCachedMetadataKeepsOriginalLanguageAndOverview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { TMDBStubProtocol.handler = nil; try? FileManager.default.removeItem(at: root) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            let body: String
+            if url.path.contains("search/movie") {
+                body = #"{"results":[{"id":7,"title":"星海"}]}"#
+            } else if url.path.hasSuffix("movie/7") {
+                body = url.query?.contains("en-US") == true ? #"{"title":"Star Sea","overview":"A voyage","genres":[{"id":1,"name":"Drama"}],"poster_path":"/english.jpg"}"# :
+                    #"{"title":"星海","original_title":"星の海","overview":"一段旅程","poster_path":"/test.jpg"}"#
+            } else if url.path.hasSuffix("/english.jpg") { body = "english" }
+            else { body = "test" }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let cache = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let info = await cache.resolveMetadata(for: "星海.mkv", apiKey: "test")
+        XCTAssertEqual(info?.originalTitle, "星の海")
+        XCTAssertEqual(info?.displayTitle, "星海")
+        XCTAssertEqual(info?.overview, "一段旅程")
+        let defaults = UserDefaults.standard
+        let key = "orbiray.mediaLanguage.metadata"
+        let art = "orbiray.mediaLanguage.artwork"
+        let old = defaults.string(forKey: key)
+        let oldArt = defaults.string(forKey: art)
+        defer { defaults.set(old, forKey: key); defaults.set(oldArt, forKey: art) }
+        await cache.configureTranslations(apiKey: "test") {}
+        await cache.waitForTranslations()
+        TMDBStubProtocol.handler = { _ in
+            XCTFail("Language switch must use disk cache")
+            throw URLError(.notConnectedToInternet)
+        }
+        defaults.set("en-US", forKey: key)
+        let english = await cache.resolveMetadata(for: "星海.mkv", apiKey: "test")
+        XCTAssertEqual(english?.displayTitle, "Star Sea")
+        XCTAssertEqual(english?.overview, "A voyage")
+        XCTAssertEqual(english?.posterData, info?.posterData)
+        let offline = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        defaults.set("en-CN", forKey: art)
+        let both = await offline.resolveMetadata(for: "星海.mkv", apiKey: "test")
+        XCTAssertEqual(both?.displayTitle, "Star Sea")
+        XCTAssertEqual(both?.genres, ["Drama"])
+        XCTAssertEqual(both?.posterData, Data("english".utf8))
+        defaults.set("zh-CN", forKey: key)
+        defaults.set("zh-CN", forKey: art)
+        let chinese = await offline.resolveMetadata(for: "星海.mkv", apiKey: "test")
+        XCTAssertEqual(chinese?.displayTitle, "星海")
+        XCTAssertEqual(chinese?.posterData, Data("test".utf8))
+        defaults.set("original", forKey: key)
+        let original = await cache.resolveMetadata(for: "星海.mkv", apiKey: nil)
+        XCTAssertEqual(original?.displayTitle, "星の海")
+        defaults.set("auto", forKey: key)
+        TMDBStubProtocol.handler = nil
+        let cold = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let restored = await cold.resolveMetadata(for: "星海.mkv", apiKey: nil)
+        XCTAssertEqual(restored?.overview, "一段旅程")
+        XCTAssertEqual(restored?.originalTitle, "星の海")
+    }
+
+    func testNestedSeasonRecognition() {
+        let file = VFSEntry(name: "01.mkv", relativePath: "星海/第二季/4K/01.mkv", isDirectory: false, size: 1)
+        XCTAssertEqual(VideoFilenameMetadataParser.metadataFilename(for: file), "星海.S02E01.mkv")
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: "星海S03E05.mkv")?.season, 3)
+        XCTAssertEqual(TMDBMetadataCacheService.extractSearchQuery(from: "星海S03E05.mkv").title, "星海")
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: "Show.S00E01.mkv")?.season, 0)
+    }
+
     func testFolderSeasonOverridesMislabelledEpisode() {
         for season in [2, 3] {
             for n in 1...10 {
@@ -295,6 +485,7 @@ final class SharedUITests: XCTestCase {
         config.protocolClasses = [TMDBStubProtocol.self]
         let session = URLSession(configuration: config)
 
+        let seasonTwo = Progress(totalUnitCount: 1)
         TMDBStubProtocol.handler = { req in
             let url = req.url!
             let path = url.path
@@ -305,9 +496,10 @@ final class SharedUITests: XCTestCase {
                 return ok(#"{"results":[]}"#)
             }
             if path.hasSuffix("/search/tv") { return ok(#"{"results":[{"id":1399,"name":"权力的游戏","first_air_date":"2011-04-17"}]}"#) }
-            if path.hasSuffix("/tv/1399") { return ok(#"{"name":"权力的游戏","first_air_date":"2011-04-17","poster_path":"/show.jpg"}"#) }
+            if path.hasSuffix("/tv/1399") { return ok(#"{"name":"权力的游戏","first_air_date":"2011-04-17","poster_path":"/show.jpg","seasons":[{"season_number":2,"episode_count":10},{"season_number":3,"episode_count":9,"air_date":"2013-04-01","poster_path":"/s3.jpg"}]}"#) }
             if let r = path.range(of: "/season/") {
                 let n = path[r.upperBound...]
+                if n == "2" { seasonTwo.completedUnitCount += 1 }
                 return ok(#"{"air_date":"\#(2010 + Int(n)!)-04-01","poster_path":"/s\#(n).jpg","episodes":[{"episode_number":1,"name":"S\#(n) 第一集"}]}"#)
             }
             if path.hasSuffix("/show.jpg") { return ok("SHOW") }
@@ -321,6 +513,7 @@ final class SharedUITests: XCTestCase {
         let service = TMDBMetadataCacheService(cacheDirectory: tempRoot, urlSession: session)
         let s2 = await service.resolveMetadata(for: "Game.of.Thrones.S02E01.1080p.mkv", apiKey: "k")
         let s5 = await service.resolveMetadata(for: "Game.of.Thrones.S05E01.1080p.mkv", apiKey: "k")
+        XCTAssertEqual(seasonTwo.completedUnitCount, 1, "Initial scrape shares the season request")
         let source = NetworkMediaSourceConfig(id: "fixture", name: "Test", protocolKind: .smb, host: "test.invalid")
         let videos = [2, 5, 2].map { number in
             let name = "Game.of.Thrones.S0\(number)E01.1080p.mkv"
@@ -361,11 +554,46 @@ final class SharedUITests: XCTestCase {
         XCTAssertEqual(repaired.posterData, Data("SEASON2".utf8))
         XCTAssertTrue(FileManager.default.fileExists(atPath: poster.path))
 
+        let report = await service.manualSearch(keyword: "tmdb:1399", mediaTypeFilter: "tv", apiKey: "k")
+        let show = try XCTUnwrap(report.items.first)
+        let seasons = await report.seasons?(show)
+        XCTAssertEqual(seasons?.compactMap(\.season), [2, 3])
+        let third = try XCTUnwrap(seasons?.last)
+        XCTAssertEqual(third.year, "2013")
+        XCTAssertEqual(third.overview, "9 集")
+        let rebound = await service.applyCandidate(third, forFilename: videos[0].name, apiKey: "k")
+        XCTAssertEqual(rebound?.posterData, Data("SEASON3".utf8))
+        XCTAssertEqual(rebound?.matchedSeason, 3)
+        XCTAssertEqual(rebound?.episodes.first?.title, "S3 第一集")
+        let remapped = await service.gallery(sources: [source])
+        XCTAssertEqual(remapped.first?.seasonNumbers, [3, 5])
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            let text = url.path.contains("/season/") ?
+                #"{"overview":"Season summary","poster_path":"/season.jpg","episodes":[{"episode_number":1,"name":"Opening"}]}"# :
+                url.path.hasSuffix(".jpg") ? "ENGLISH" : #"{"name":"Game of Thrones"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(text.utf8))
+        }
+        await service.configureTranslations(apiKey: "test") {}
+        await service.waitForTranslations()
         // 断网冷启动仍能读到各季独立海报
         TMDBStubProtocol.handler = nil
         let cold = TMDBMetadataCacheService(cacheDirectory: tempRoot, urlSession: session)
+        let coldS3 = await cold.resolveMetadata(for: "Game.of.Thrones.S02E04.mkv", apiKey: nil)
+        XCTAssertEqual(coldS3?.matchedSeason, 3)
+        XCTAssertEqual(coldS3?.posterData, Data("SEASON3".utf8))
         let coldS5 = await cold.resolveMetadata(for: "Game.of.Thrones.S05E03.mkv", apiKey: nil)
         XCTAssertEqual(coldS5?.posterData, Data("SEASON5".utf8))
+        let defaults = UserDefaults.standard
+        let keys = ["orbiray.mediaLanguage.metadata", "orbiray.mediaLanguage.artwork"]
+        let original = keys.map { defaults.string(forKey: $0) }
+        defer { for (key, value) in zip(keys, original) { defaults.set(value, forKey: key) } }
+        for key in keys { defaults.set("en-US", forKey: key) }
+        let english = await cold.resolveMetadata(for: "Game.of.Thrones.S02E04.mkv", apiKey: nil)
+        XCTAssertEqual(english?.matchedSeason, 3)
+        XCTAssertEqual(english?.episodes.first?.title, "Opening")
+        XCTAssertEqual(english?.overview, "Season summary")
+        XCTAssertEqual(english?.posterData, Data("ENGLISH".utf8))
     }
 
     func testCollectionFolderWithMultipleMoviesOrSubdirsIsNotScraped() {
@@ -435,6 +663,21 @@ extension SharedUITests {
         }
     }
 
+    func testDirectoryReturnPosition() {
+        let history = DirectoryPositions()
+        let grid = DirectoryPositions.Key(path: "series", list: false)
+        let entries = (1...48).map { VFSEntry(name: String($0), relativePath: String($0), isDirectory: true, size: 0) }
+        history.track(grid, width: 440, offset: 780)
+        history.leave(grid, item: "17", entries: entries)
+        history.track(grid, width: 440, offset: 0)
+        XCTAssertEqual(history.restore(grid, entries: entries, width: 440)?.offset, 780)
+        XCTAssertNil(history.restore(.init(path: "series", list: true), entries: entries, width: 440))
+        XCTAssertNil(history.restore(.init(path: "series/17", list: false), entries: entries, width: 440))
+        XCTAssertNil(history.restore(grid, entries: entries, width: 900)?.offset)
+        XCTAssertEqual(history.restore(grid, entries: Array(entries.dropFirst()), width: 440)?.item, "17")
+        XCTAssertEqual(history.restore(grid, entries: entries.filter { $0.id != "17" }, width: 440)?.item, "18")
+    }
+
     func testHomeShelfPaging() {
         for (width, step) in [(116, 7), (284, 3), (220, 4)] {
             var shelf = EpisodePaging(count: 20, width: 1019, offset: 0, cardWidth: CGFloat(width), spacing: 18)
@@ -461,5 +704,77 @@ extension SharedUITests {
         let partial = EpisodePaging(count: 22, width: 1032, offset: 1480)
         XCTAssertEqual(partial.target(forward: true), 12)
         XCTAssertEqual(partial.target(forward: false), 3)
+    }
+}
+
+extension SharedUITests {
+    func testRepeatedGalleryRefresh() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = TMDBMetadataCacheService(cacheDirectory: root)
+        let source = NetworkMediaSourceConfig(name: "Fixture", protocolKind: .smb, host: "media.invalid")
+        let files = (0..<1000).map { i in
+            let name = "Orbit\(i).2025.mkv"
+            return VFSEntry(name: name, relativePath: name, isDirectory: false, size: 100)
+        }
+        try await cache.rememberGallery(source: source, files: files, replaceAll: true)
+        let first = await cache.gallery(sources: [source])
+        let start = ContinuousClock.now
+        for _ in 0..<3 {
+            let next = await cache.gallery(sources: [source])
+            XCTAssertEqual(next.count, first.count)
+        }
+        print("Gallery x3", ContinuousClock.now - start)
+        try await cache.rememberGallery(source: source, files: [files[0]], replaceAll: true)
+        let remaining = await cache.gallery(sources: [source])
+        XCTAssertEqual(remaining.count, 1)
+    }
+}
+
+extension SharedUITests {
+    func testFolderOverrideWithoutPrimaryVideo() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("cache")
+        let cache = TMDBMetadataCacheService(cacheDirectory: dir)
+        let source = NetworkMediaSourceConfig(name: "Fixture", protocolKind: .smb, host: "media.invalid")
+        let path = "剧集/三国演义 4K 修复版"
+        let candidate = MetadataSearchCandidate(provider: .manual, remoteId: UUID().uuidString,
+            mediaType: "tv", title: "三国演义", year: "1994")
+        let result = await cache.applyCandidate(candidate, forFilename: "三国演义 4K 修复版.mkv", apiKey: nil, folder: (source, path))
+        XCTAssertEqual(result?.displayTitle, candidate.title)
+        let cold = TMDBMetadataCacheService(cacheDirectory: dir)
+        let card = await cold.folderOverride(source: source, path: path, apiKey: nil)
+        XCTAssertEqual(card?.year, "1994")
+        var other = source
+        other.rootPath = "different"
+        let unrelated = await cold.folderOverride(source: other, path: path, apiKey: nil)
+        XCTAssertNil(unrelated)
+        try await cold.clearFolderOverride(source: source, path: path)
+        let cleared = await cold.folderOverride(source: source, path: path, apiKey: nil)
+        XCTAssertNil(cleared)
+    }
+}
+
+extension SharedUITests {
+    func testContinuousEpisodesAcrossStoryParts() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = TMDBMetadataCacheService(cacheDirectory: root)
+        let source = NetworkMediaSourceConfig(name: "Fixture", protocolKind: .smb, host: "media.invalid")
+        let names = ["三国演义 01 第一部 群雄逐鹿 桃园三结义.mkv", "三国演义.02.第一部.群雄逐鹿.十常侍乱政.mp4", "三国演义 34 第二部 赤壁鏖战 草船借箭.mkv"]
+        let files = names.map { VFSEntry(name: $0, relativePath: "三国演义 4K修复版/" + $0, isDirectory: false, size: 42) }
+        for (file, number) in zip(files, [1, 2, 34]) {
+            let query = TMDBMetadataCacheService.extractSearchQuery(from: file.name)
+            XCTAssertTrue(query.isTV)
+            XCTAssertEqual(query.title, "三国演义")
+            XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: file)?.episode, number)
+        }
+        XCTAssertEqual(VideoFilenameMetadataParser.extractEpisodeTitleFallback(from: names[2]), "赤壁鏖战 草船借箭")
+        XCTAssertNil(VideoFilenameMetadataParser.extractSeasonEpisode(from: "电影 2 第二部.mkv"))
+        try await cache.rememberGallery(source: source, files: files, replaceAll: true)
+        let titles = await cache.gallery(sources: [source])
+        XCTAssertEqual(titles.count, 1)
+        XCTAssertEqual(titles.first?.seasons[1]?.count, 3)
     }
 }

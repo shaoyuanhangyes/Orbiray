@@ -235,6 +235,32 @@ public final class KeychainNetworkSourceCredentialStore: NetworkSourceCredential
     }
 
     public func loadSecret(for sourceId: String) throws -> NetworkSourceSecret? {
+        try readSecret(for: sourceId, interactive: true)
+    }
+
+    public func silentSecret(for sourceId: String) throws -> NetworkSourceSecret? {
+        try readSecret(for: sourceId, interactive: false)
+    }
+
+    #if os(macOS)
+    private static let readLock = NSLock()
+    #endif
+
+    private func readSecret(for sourceId: String, interactive: Bool) throws -> NetworkSourceSecret? {
+        #if os(macOS)
+        // Legacy login-keychain ACL dialogs are independent of LocalAuthentication.
+        // Scope suppression to this synchronous read and restore the previous state.
+        Self.readLock.lock()
+        defer { Self.readLock.unlock() }
+        var previous: DarwinBoolean = false
+        if !interactive {
+            guard SecKeychainGetUserInteractionAllowed(&previous) == errSecSuccess,
+                  SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
+                throw VFSError.permissionDenied("钥匙串暂不可用")
+            }
+        }
+        defer { if !interactive { SecKeychainSetUserInteractionAllowed(previous.boolValue) } }
+        #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -325,6 +351,14 @@ public actor LocalNetworkSourceStore {
 
     public init(storageURL: URL?) {
         self.storageURL = storageURL
+        #if os(tvOS)
+        if storageURL?.lastPathComponent == "network-sources.json",
+           let data = UserDefaults.standard.data(forKey: "Orbiray.networkSources"),
+           let saved = try? JSONDecoder().decode([NetworkMediaSourceConfig].self, from: data) {
+            configs = saved
+            return
+        }
+        #endif
         if let storageURL,
            let data = try? Data(contentsOf: storageURL),
            let decoded = try? JSONDecoder().decode([NetworkMediaSourceConfig].self, from: data) {
@@ -356,6 +390,12 @@ public actor LocalNetworkSourceStore {
 
     private func persist() throws {
         guard let storageURL else { return }
+        #if os(tvOS)
+        if storageURL.lastPathComponent == "network-sources.json" {
+            UserDefaults.standard.set(try JSONEncoder().encode(configs), forKey: "Orbiray.networkSources")
+            return
+        }
+        #endif
         let dir = storageURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()

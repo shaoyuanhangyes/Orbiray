@@ -7,7 +7,7 @@ public enum OrbirayProcessSession {
 
 /// 统一播放启动请求：
 /// - 离线/双击本地文件：`itemId == nil`，零阻塞直接起播，不触发任何后端请求
-/// - 媒体库播放/续播：`itemId == file_id`，从 `startPosition` 起播并在暂停/关闭时回传进度
+/// - 媒体库播放/续播：`itemId 为本机文件标识`，从 `startPosition` 起播并在暂停/关闭时保存本机进度
 /// - 网络媒体源点播：`playbackSessionId` 指向内存态请求头与关窗释放句柄（绝不序列化敏感凭据）
 public struct PlaybackLaunchRequest: Codable, Hashable, Identifiable, Sendable {
     public var id: String {

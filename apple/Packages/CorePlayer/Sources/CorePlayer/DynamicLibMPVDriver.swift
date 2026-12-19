@@ -1,4 +1,7 @@
 import Darwin
+#if os(macOS)
+import AppKit
+#endif
 import Foundation
 import QuartzCore
 
@@ -34,6 +37,7 @@ private struct MPVEventEndFileRaw {
 private enum MPVEventID: Int32 {
     case none = 0
     case shutdown = 1
+    case commandReply = 5
     case startFile = 6
     case endFile = 7
     case fileLoaded = 8
@@ -71,6 +75,8 @@ private final class LibMPVDynamicSymbols: @unchecked Sendable {
     let getPropertyString: FnGetPropertyString
     let getProperty: FnGetProperty
     let free: FnFree
+    typealias FnAsync = @convention(c) (OpaquePointer?, UInt64, UnsafePointer<UnsafePointer<CChar>?>?) -> Int32
+    let commandAsync: FnAsync
     let command: FnCommand
     let waitEvent: FnWaitEvent
     let errorString: FnErrorString
@@ -101,6 +107,7 @@ private final class LibMPVDynamicSymbols: @unchecked Sendable {
             let fnGetPropStr: FnGetPropertyString = load("mpv_get_property_string"),
             let fnGetProp: FnGetProperty = load("mpv_get_property"),
             let fnFree: FnFree = load("mpv_free"),
+            let fnAsync: FnAsync = load("mpv_command_async"),
             let fnCmd: FnCommand = load("mpv_command"),
             let fnWait: FnWaitEvent = load("mpv_wait_event"),
             let fnErrStr: FnErrorString = load("mpv_error_string")
@@ -121,6 +128,7 @@ private final class LibMPVDynamicSymbols: @unchecked Sendable {
         self.getPropertyString = fnGetPropStr
         self.getProperty = fnGetProp
         self.free = fnFree
+        self.commandAsync = fnAsync
         self.command = fnCmd
         self.waitEvent = fnWait
         self.errorString = fnErrStr
@@ -128,6 +136,12 @@ private final class LibMPVDynamicSymbols: @unchecked Sendable {
 
     deinit {
         dlclose(handle)
+    }
+
+    func hasDecoder(_ name: String) -> Bool {
+        typealias Lookup = @convention(c) (UnsafePointer<CChar>) -> OpaquePointer?
+        guard let symbol = dlsym(handle, "avcodec_find_decoder_by_name") else { return false }
+        return name.withCString { unsafeBitCast(symbol, to: Lookup.self)($0) != nil }
     }
 
     static func defaultCandidatePaths() -> [String] {
@@ -172,6 +186,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     public private(set) var lastLoadedHeight: Int = 0
 
     public var isDynamicLibraryAvailable: Bool { symbols != nil }
+    public var supportsAVS2: Bool { symbols?.hasDecoder("avs2") == true || symbols?.hasDecoder("libdavs2") == true }
     public var unavailableReason: String? {
         symbols == nil
             ? "LGPL dynamic LibmpvDynamic.framework not found in search paths; run apple/Scripts/build_libmpv_dynamic_xcframework.sh."
@@ -181,7 +196,270 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     private let symbols: LibMPVDynamicSymbols?
     private var mpvHandle: OpaquePointer?
     private weak var attachedMetalLayer: CAMetalLayer?
+    private var generation = 0
+    public var presentedFrames: Int? { (attachedMetalLayer as? PlaybackMetalLayer)?.presented }
+    private var blackCheck = BlackFrameCheck()
+    private var suspectFrames = 0
+    private var confirmAfter: TimeInterval = 0
+    private var probeID: UInt64 = 0
+    private var probePending = false
+    private var lastProbe: TimeInterval = 0
+
+    private func inspectFrame(_ event: MPVEventRaw) {
+        guard probePending, event.replyUserdata == probeID else { return }
+        probePending = false
+        guard event.error >= 0, let data = event.data, let black = FrameProbe.black(data) else {
+            blackCheck.interrupt()
+            return
+        }
+        if !black && !blackCheck.awaitingSoftware {
+            // A recycled Metal drawable can be blank. Back off only the expensive readback.
+            confirmAfter = ProcessInfo.processInfo.systemUptime + 15
+        }
+        inspectBlack(black)
+    }
+
+    private func inspectBlack(_ black: Bool) {
+        let check = blackCheck.sample(black: black)
+        switch check {
+        case .none: break
+        case .trySoftware:
+            var pending = blackCheck
+            if setSoftwareDecoding(true) {
+                pending.interrupt()
+                blackCheck = pending
+                decoderNotice = "连续黑帧，正在用软解复核"
+            }
+        case .restoreHardware:
+            let suppressed = blackCheck
+            if setSoftwareDecoding(false) { blackCheck = suppressed; record("软解仍为黑帧，恢复硬解") }
+        case .keepSoftware:
+            recovered = true
+            decoderNotice = "硬解连续黑帧，已切换软解"
+        }
+    }
+
+    public private(set) var tuning = PlaybackTuning()
+    #if os(macOS)
+    private let display = PlaybackDisplay()
+    public private(set) var matchingRefresh = false
+    public private(set) var refreshStatus = ""
+    public func matchRefresh(_ enabled: Bool) {
+        display.restore()
+        matchingRefresh = enabled
+        refreshStatus = ""
+        guard enabled else { return }
+        let screen = (attachedMetalLayer?.superlayer?.delegate as? NSView)?.window?.screen
+        let fps = Double(queryStringProperty("container-fps") ?? "") ?? 0
+        refreshStatus = display.match(screen, fps: fps)
+    }
+    #endif
+
+    public func apply(_ next: PlaybackTuning) -> Bool {
+        guard let sym = symbols, let ctx = mpvHandle else { return false }
+        if !next.audioGraph.isEmpty, queryStringProperty("audio-spdif") == "ac3" { return false }
+        if next.secondary >= 0 {
+            guard queryStringProperty("sid") != String(next.secondary),
+                  parseTrackList(ctx, sym: sym).1.contains(where: { $0.id == next.secondary }) else { return false }
+        }
+        var rollback: [(String, String)] = []
+        for (old, new) in zip(tuning.properties, next.properties) where old.1 != new.1 {
+            guard setProperty(ctx, sym: sym, key: new.0, value: new.1) >= 0 else {
+                for (key, value) in rollback.reversed() { _ = setProperty(ctx, sym: sym, key: key, value: value) }
+                return false
+            }
+            rollback.append(old)
+        }
+        tuning = next
+        return true
+    }
+
+    public var codecName: String { queryStringProperty("video-format") ?? "" }
+    public var decoderPreference: String {
+        UserDefaults.standard.string(forKey: "Orbiray.decoder." + codecName) ?? "auto"
+    }
+    public private(set) var gpuLoad: Int?
+    public var adaptiveFilters = true
+    private var pressure = FilterPressure()
+    public private(set) var diagnostics: [String] = []
+    private func record(_ message: String) {
+        let seconds = Int(max(0, min(lastObservedTimePos ?? 0, 9999999)))
+        diagnostics.insert("\(seconds)s · \(codecName) · " + message, at: 0)
+        if diagnostics.count > 40 { diagnostics.removeLast() }
+    }
+    public func rememberDecoder(_ preference: String) -> Bool {
+        let codec = codecName
+        guard !codec.isEmpty, ["auto", "software", "hardware"].contains(preference) else { return false }
+        let pixels = queryStringProperty("video-dec-params/pixelformat") ?? ""
+        let software = preference == "software" || (preference == "auto" && PlaybackPolicy.needsSoftware(codec: codec, format: pixels))
+        guard setSoftwareDecoding(software) else { return false }
+        UserDefaults.standard.set(preference, forKey: "Orbiray.decoder." + codec)
+        record("偏好调整 · " + preference)
+        return true
+    }
+    #if os(macOS)
+    public func requestAC3(_ enabled: Bool) -> Bool {
+        guard let sym = symbols, let ctx = mpvHandle else { return false }
+        if enabled {
+            guard tuning.audioGraph.isEmpty, queryStringProperty("audio-codec-name") == "ac3",
+                  DigitalOutput.capabilities(device: queryStringProperty("audio-device") ?? "auto").ac3 else { return false }
+        }
+        guard setProperty(ctx, sym: sym, key: "audio-spdif", value: enabled ? "ac3" : "") >= 0 else { return false }
+        record(enabled ? "请求 AC-3 直通" : "恢复 PCM 输出")
+        return true
+    }
+    #endif
+
+    private var health = DecoderHealth()
+    private var previous: (time: Double, frames: Int?, drops: Int)?
+    private var recovered = false
+    private var checkedFormat = false
+    public private(set) var renderFPS: Double?
+    public private(set) var decoderNotice: String? { didSet { if let decoderNotice { record(decoderNotice) } } }
+
+    public var outputDevices: [(id: String, title: String)] {
+        let count = Int(queryStringProperty("audio-device-list/count") ?? "") ?? 0
+        return (0..<max(0,count)).compactMap { index in
+            let path = "audio-device-list/\(index)/"
+            guard let id = queryStringProperty(path + "name") else { return nil }
+            return (id, id == "auto" ? "系统默认" : queryStringProperty(path + "description") ?? id)
+        }
+    }
+
+    public func selectAudio(device: String? = nil, channels: String? = nil) -> Bool {
+        guard let sym = symbols, let ctx = mpvHandle else { return false }
+        #if os(macOS)
+        if queryStringProperty("audio-spdif") == "ac3", !requestAC3(false) { return false }
+        #endif
+        if let device {
+            guard outputDevices.contains(where: { $0.id == device }) else { return false }
+            return setProperty(ctx, sym: sym, key: "audio-device", value: device) >= 0
+        }
+        guard let channels, ["auto","stereo","5.1","7.1"].contains(channels) else { return false }
+        return setProperty(ctx, sym: sym, key: "audio-channels", value: channels) >= 0
+    }
+
+    private func resetSampling() {
+        probePending = false
+        suspectFrames = 0
+        confirmAfter = 0
+        blackCheck.interrupt()
+        lastProbe = ProcessInfo.processInfo.systemUptime
+        previous = nil
+        pressure = FilterPressure()
+        health = DecoderHealth()
+        renderFPS = nil
+    }
+
+    private func monitorVideo(playing: Bool) {
+        guard playing else { resetSampling(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let previous, now - previous.time < 0.95 { return }
+        let layer = attachedMetalLayer as? PlaybackMetalLayer
+        let frames = presentedFrames
+        let drops = ["decoder-frame-drop-count","frame-drop-count"].reduce(0) {
+            $0 + (Int(queryStringProperty($1) ?? "") ?? 0)
+        }
+        let old = previous
+        previous = (now, frames, drops)
+        guard let old else { return }
+        let elapsed = now - old.time
+        let delta = frames.flatMap { current in old.frames.map { current - $0 } }
+        renderFPS = delta.map { Double($0) / elapsed }
+
+        var visible = layer != nil
+        #if os(macOS)
+        visible = (layer?.superlayer?.delegate as? NSView)?.window?.occlusionState.contains(.visible) == true
+        #endif
+        #if os(macOS)
+        gpuLoad = GPUActivity.read()
+        #endif
+        if visible, adaptiveFilters, !blackCheck.awaitingSoftware,
+           let next = pressure.reduce(tuning, utilization: gpuLoad, drops: drops - old.drops), apply(next) {
+            record("自适应降级 · " + (!next.denoise && next.scaler != "bilinear" ? "降噪关闭" : "降低画面滤镜负载"))
+            health = DecoderHealth()
+            return
+        }
+        guard !recovered, let hw = queryStringProperty("hwdec-current"), hw != "no" || blackCheck.awaitingSoftware else { return }
+        // Treat Metal samples as hints. Only video-only decoder frames may trigger a switch.
+        if visible, !probePending, now >= confirmAfter {
+            #if os(iOS)
+            // Avoid periodic full-resolution GPU readbacks during healthy playback.
+            var confirm = blackCheck.awaitingSoftware
+            #else
+            var confirm = blackCheck.awaitingSoftware || now - lastProbe >= 5
+            #endif
+            if !blackCheck.awaitingSoftware, let sample = layer?.observation,
+               sample.time > lastProbe, now - sample.time < 2 {
+                lastProbe = sample.time
+                suspectFrames = sample.black ? suspectFrames + 1 : 0
+                if !sample.black { _ = blackCheck.sample(black: false) }
+                confirm = suspectFrames >= 3
+            }
+            if confirm, let sym = symbols, let ctx = mpvHandle {
+                probeID &+= 1
+                lastProbe = now
+                probePending = runCommand(ctx, sym: sym, args: ["screenshot-raw", "video"], request: probeID) >= 0
+            }
+        }
+        guard hw != "no" else { return }
+        let fps = Double(queryStringProperty("container-fps") ?? "") ?? 0
+        let speed = Double(queryStringProperty("speed") ?? "") ?? 1
+        guard health.sample(eligible: visible && elapsed < 2 && fps > 0 && speed <= 1,
+                            rendered: delta, dropped: drops - old.drops, expected: elapsed * fps * speed)
+        else { return }
+        let position = queryCurrentTime()
+        if setSoftwareDecoding(true) {
+            recovered = true
+            decoderNotice = "持续停画或丢帧，已切换软解"
+            if let position, queryStringProperty("seekable") == "yes" { seek(to: position, exact: true) }
+        }
+    }
+
+    private func checkFormat() {
+        guard !checkedFormat, let codec = queryStringProperty("video-format"),
+              let pixels = queryStringProperty("video-dec-params/pixelformat") else { return }
+        let format = queryStringProperty("video-dec-params/hw-pixelformat") ?? pixels
+        checkedFormat = true
+        if decoderPreference == "software" {
+            guard queryStringProperty("hwdec") == "no" || setSoftwareDecoding(true) else {
+                decoderNotice = "软解偏好未生效"
+                return
+            }
+            decoderNotice = "已使用保存的软解偏好"
+            return
+        }
+        if decoderPreference == "hardware" { decoderNotice = "优先硬解 · 不支持时自动回退"; return }
+        if PlaybackPolicy.needsSoftware(codec: codec, format: format),
+           queryStringProperty("hwdec-current") == "no" || setSoftwareDecoding(true) {
+            decoderNotice = "\(codec) · \(format) 优先软解"
+        }
+    }
+
     private let headlessMode: Bool
+    private var displaySupportsHDR = true
+    private var hdrEnabled = true
+
+    public func updateDisplayHDR(_ supported: Bool) {
+        guard supported != displaySupportsHDR else { return }
+        displaySupportsHDR = supported
+        guard hdrEnabled, let ctx = mpvHandle, let sym = symbols else { return }
+        _ = setProperty(ctx, sym: sym, key: "target-colorspace-hint", value: supported ? "yes" : "no")
+        _ = setProperty(ctx, sym: sym, key: "target-prim", value: supported ? "auto" : "bt.709")
+        _ = setProperty(ctx, sym: sym, key: "target-trc", value: supported ? "auto" : "bt.1886")
+    }
+
+    @discardableResult
+    public func setSoftwareDecoding(_ enabled: Bool) -> Bool {
+        guard let ctx = mpvHandle, let sym = symbols else { return false }
+        if !enabled { _ = setProperty(ctx, sym: sym, key: "hwdec-codecs", value: PlaybackPolicy.hardwareCodecs) }
+        guard setProperty(ctx, sym: sym, key: "hwdec", value: enabled ? "no" : "videotoolbox") >= 0 else { return false }
+        resetSampling()
+        blackCheck = BlackFrameCheck()
+        recovered = false
+        decoderNotice = nil
+        return true
+    }
     private var currentPlaylistEntryId: Int64 = 0
     private var pendingEndFileEvent: MPVEndFileEvent?
     private var isSeekPending = false
@@ -202,6 +480,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         if let sym = symbols, let h = mpvHandle {
             sym.terminateDestroy(h)
         }
+        for file in transcodedSubtitleTempURLs { try? FileManager.default.removeItem(at: file) }
     }
 
     // SwiftUI can create the Metal view after the load task or an AVPlayer fallback.
@@ -220,48 +499,72 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         guard let sym = symbols else {
             throw PlayerError.dynamicBackendUnavailable(unavailableReason ?? "Unavailable")
         }
+        #if os(macOS)
+        matchRefresh(false)
+        #endif
+        tuning = PlaybackTuning()
+        diagnostics.removeAll()
+        gpuLoad = nil
+        generation &+= 1
         if let existing = mpvHandle {
             sym.terminateDestroy(existing)
             mpvHandle = nil
         }
 
+        #if os(macOS)
+        // MoltenVK can reset drawableSize to 1x1 during teardown, without a layout pass.
+        if let surface = attachedMetalLayer,
+           let host = surface.superlayer?.delegate as? MetalHostNSView, host.metalLayer === surface {
+            host.restoreDrawableSize()
+        }
+        #endif
         guard let ctx = sym.create() else {
             throw PlayerError.loadFailed("mpv_create() returned NULL")
         }
 
-        // 基本配置：全编码硬解、杜比视界/HDR 色彩管线、中文简体字幕字体与编码回退、网络缓冲
-        _ = setOption(ctx, sym: sym, key: "hwdec", value: configuration.hwdec)
-        _ = setOption(ctx, sym: sym, key: "hwdec-codecs", value: "all")
-        _ = setOption(ctx, sym: sym, key: "audio-channels", value: "auto-safe")
+        resetSampling()
+        blackCheck = BlackFrameCheck()
+        recovered = false
+        checkedFormat = false
+        decoderNotice = nil
+        for (key, value) in tuning.properties where ["scale","secondary-sid","sub-border-size"].contains(key) {
+            _ = setOption(ctx, sym: sym, key: key, value: value)
+        }
+        _ = setOption(ctx, sym: sym, key: "secondary-sub-pos", value: "10")
+        let codecs = PlaybackPolicy.hardwareCodecs
+        _ = setOption(ctx, sym: sym, key: "deinterlace", value: "auto")
+        _ = setOption(ctx, sym: sym, key: "hwdec", value: codecs.isEmpty ? "no" : configuration.hwdec)
+        let allowed = codecs.split(separator: ",").filter {
+            UserDefaults.standard.string(forKey: "Orbiray.decoder." + $0) != "software"
+        }.joined(separator: ",")
+        _ = setOption(ctx, sym: sym, key: "hwdec-codecs", value: allowed.isEmpty ? "none" : allowed)
+        _ = setOption(ctx, sym: sym, key: "hwdec-software-fallback", value: "3")
+        // Negotiate PCM with the active audio device. Do not force encoded passthrough.
+        _ = setOption(ctx, sym: sym, key: "audio-channels", value: "auto")
+        hdrEnabled = configuration.enableHDR
         if configuration.enableHDR {
-            _ = setOption(ctx, sym: sym, key: "target-colorspace-hint", value: "yes")
+            _ = setOption(ctx, sym: sym, key: "target-colorspace-hint", value: displaySupportsHDR ? "yes" : "no")
+            if !displaySupportsHDR {
+                _ = setOption(ctx, sym: sym, key: "target-prim", value: "bt.709")
+                _ = setOption(ctx, sym: sym, key: "target-trc", value: "bt.1886")
+            }
             _ = setOption(ctx, sym: sym, key: "tone-mapping", value: "auto")
             _ = setOption(ctx, sym: sym, key: "hdr-compute-peak", value: configuration.targetPeakAuto ? "yes" : "no")
         }
         let resolvedSubFont = Self.prepareSubtitleFontConfiguration()
         _ = setOption(ctx, sym: sym, key: "sub-ass", value: "yes")
-        // On macOS CoreText can select an unreadable PingFangUI file for missing
-        // glyphs. sub-font alone does not affect ASS styles. Override only Fontname.
-        #if os(macOS)
-        if resolvedSubFont.fontsDirectoryPath != nil {
-            _ = setOption(ctx, sym: sym, key: "sub-ass-override", value: "yes")
-            _ = setOption(ctx, sym: sym, key: "sub-ass-style-overrides",
-                          value: "Fontname=" + resolvedSubFont.familyName)
-        } else {
-            _ = setOption(ctx, sym: sym, key: "sub-ass-override", value: "no")
-        }
-        #else
+        // Preserve authored ASS positioning, timing, animation and embedded font choices.
         _ = setOption(ctx, sym: sym, key: "sub-ass-override", value: "no")
-        #endif
         _ = setOption(ctx, sym: sym, key: "sub-font", value: resolvedSubFont.familyName)
         _ = setOption(ctx, sym: sym, key: "osd-font", value: resolvedSubFont.familyName)
         if let fontsDir = resolvedSubFont.fontsDirectoryPath {
             _ = setOption(ctx, sym: sym, key: "sub-fonts-dir", value: fontsDir)
         }
-        _ = setOption(ctx, sym: sym, key: "sub-font-provider", value: "auto")
+        // Keep embedded ASS fonts, then use the bundled face without retrying inaccessible CoreText fonts per glyph.
+        _ = setOption(ctx, sym: sym, key: "sub-font-provider", value: resolvedSubFont.fontsDirectoryPath == nil ? "auto" : "none")
         _ = setOption(ctx, sym: sym, key: "sub-codepage", value: "utf8:gb18030")
         _ = setOption(ctx, sym: sym, key: "sub-auto", value: "no")
-        _ = setOption(ctx, sym: sym, key: "sub-fix-timing", value: "yes")
+        _ = setOption(ctx, sym: sym, key: "sub-fix-timing", value: "no")
         _ = setOption(ctx, sym: sym, key: "embeddedfonts", value: "yes")
         _ = setOption(ctx, sym: sym, key: "keep-open", value: "yes")
         _ = setOption(ctx, sym: sym, key: "cache", value: "yes")
@@ -304,6 +607,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         guard let sym = symbols, let ctx = mpvHandle else {
             throw PlayerError.dynamicBackendUnavailable(unavailableReason ?? "MPV not configured")
         }
+        let revision = generation
         resetPlaybackTrackingState()
         if startPosition > 0 {
             lastObservedTimePos = startPosition
@@ -323,7 +627,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         // 先保持暂停等待加载完成，再由 play() 统一启动
         _ = setProperty(ctx, sym: sym, key: "pause", value: "yes")
 
-        let targetPath = url.isFileURL ? url.path : url.absoluteString
+        let targetPath = try PlaybackPolicy.disc(url) ?? (url.isFileURL ? url.path : url.absoluteString)
         let rc = runCommand(ctx, sym: sym, args: ["loadfile", targetPath, "replace"])
         guard rc >= 0 else {
             throw PlayerError.loadFailed("mpv loadfile failed (\(rc)): \(errorDescription(rc, sym: sym))")
@@ -334,9 +638,14 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         var loaded = false
         while Date() < deadline {
             try Task.checkCancellation()
-            guard mpvHandle == ctx else { throw CancellationError() }
-            if let rawEvPtr = sym.waitEvent(ctx, 0.02) {
+            guard generation == revision, mpvHandle == ctx else { throw CancellationError() }
+            // Never block the UI thread waiting for network demux events.
+            if let rawEvPtr = sym.waitEvent(ctx, 0) {
                 let ev = rawEvPtr.load(as: MPVEventRaw.self)
+                if ev.eventId == 0 {
+                    try await Task.sleep(for: .milliseconds(5))
+                    continue
+                }
                 if ev.eventId == MPVEventID.startFile.rawValue {
                     if let startData = ev.data {
                         let startRaw = startData.load(as: MPVEventStartFileRaw.self)
@@ -367,6 +676,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             throw PlayerError.loadFailed("Timed out waiting for MPV_EVENT_FILE_LOADED")
         }
 
+        checkFormat()
         // 读取真实媒体元数据
         let duration = getDoubleProperty(ctx, sym: sym, key: "duration") ?? 0
         if duration > 0 {
@@ -430,6 +740,9 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             lastObservedDuration = liveDuration
         }
 
+        checkFormat()
+        monitorVideo(playing: !mpvSeeking && !isSeekPending && !pausedForCache && !eofReached &&
+                     !idleActive && pendingEndFileEvent == nil && !getFlagProperty(ctx, sym: sym, key: "pause"))
         let snapshot = MPVPlaybackSignalSnapshot(
             currentPlaylistEntryId: currentPlaylistEntryId,
             endFileEvent: pendingEndFileEvent,
@@ -462,8 +775,11 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         #if os(macOS)
         guard let view = attachedMetalLayer?.superlayer?.delegate as? MetalHostNSView,
               let size = queryPresentationSize() else { return }
-        view.setVideoAspect(size.width / size.height)
+        #else
+        guard let view = attachedMetalLayer?.superlayer?.delegate as? MetalHostUIView,
+              let size = queryPresentationSize() else { return }
         #endif
+        view.setVideoAspect(size.width / size.height)
     }
 
     private func drainPendingEvents(_ ctx: OpaquePointer, sym: LibMPVDynamicSymbols) {
@@ -473,6 +789,8 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             switch ev.eventId {
             case MPVEventID.none.rawValue:
                 return
+            case MPVEventID.commandReply.rawValue:
+                inspectFrame(ev)
             case MPVEventID.startFile.rawValue:
                 if let startData = ev.data {
                     currentPlaylistEntryId = startData.load(as: MPVEventStartFileRaw.self).playlistEntryId
@@ -490,6 +808,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
                     continue
                 }
                 if parsed.reason != .redirect {
+                    if parsed.reason == .error { record("播放中断 · 错误码 " + String(parsed.errorCode)) }
                     pendingEndFileEvent = parsed
                 }
             case MPVEventID.shutdown.rawValue:
@@ -541,11 +860,13 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
 
     public func setPaused(_ paused: Bool) {
         guard let sym = symbols, let ctx = mpvHandle else { return }
+        resetSampling()
         _ = setProperty(ctx, sym: sym, key: "pause", value: paused ? "yes" : "no")
     }
 
     public func seek(to seconds: Double, exact: Bool) {
         guard let sym = symbols, let ctx = mpvHandle else { return }
+        resetSampling()
         pendingEndFileEvent = nil
         isSeekPending = true
         lastSeekUptime = ProcessInfo.processInfo.systemUptime
@@ -557,6 +878,11 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     public func setRate(_ rate: Float) {
         guard let sym = symbols, let ctx = mpvHandle else { return }
         _ = setProperty(ctx, sym: sym, key: "speed", value: String(format: "%.3f", rate))
+    }
+
+    public func setFillScreen(_ fill: Bool) {
+        guard let sym = symbols, let ctx = mpvHandle else { return }
+        _ = setProperty(ctx, sym: sym, key: "panscan", value: fill ? "1" : "0")
     }
 
     public func setVolume(_ volume: Float) {
@@ -577,6 +903,10 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
 
     public func setSubtitleTrack(id: Int) {
         guard let sym = symbols, let ctx = mpvHandle else { return }
+        if id == tuning.secondary || id < 0 {
+            _ = setProperty(ctx, sym: sym, key: "secondary-sid", value: "no")
+            tuning.secondary = -1
+        }
         _ = setProperty(ctx, sym: sym, key: "sid", value: id < 0 ? "no" : String(id))
     }
 
@@ -590,49 +920,72 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         _ = setProperty(ctx, sym: sym, key: "audio-delay", value: String(format: "%.3f", seconds))
     }
 
+    public func addTrack(_ url: URL, audio: Bool) -> ([MediaTrack], [MediaTrack])? {
+        guard url.isFileURL, let sym = symbols, let ctx = mpvHandle else { return nil }
+        let file = audio ? url : prepareUTF8SubtitleIfNeeded(url)
+        let mode = audio || queryStringProperty("sid") == "no" ? "select" : "auto"
+        guard runCommand(ctx, sym: sym, args: [audio ? "audio-add" : "sub-add", file.path, mode, "外挂 · " + url.lastPathComponent]) >= 0 else { return nil }
+        return parseTrackList(ctx, sym: sym)
+    }
+
     public func replaceExternalSubtitle(url: URL) -> (tracks: [MediaTrack], loaded: Bool) {
         guard let sym = symbols, let ctx = mpvHandle else { return ([], false) }
         let count = Int(getStringProperty(ctx, sym: sym, key: "track-list/count") ?? "") ?? 0
-        for i in (0..<count).reversed() {
+        let previous = (0..<count).compactMap { i -> String? in
             let path = "track-list/\(i)"
             guard getStringProperty(ctx, sym: sym, key: "\(path)/type") == "sub",
-                  getFlagProperty(ctx, sym: sym, key: "\(path)/external"),
-                  let id = getStringProperty(ctx, sym: sym, key: "\(path)/id") else { continue }
-            guard runCommand(ctx, sym: sym, args: ["sub-remove", id]) >= 0 else {
-                return (parseTrackList(ctx, sym: sym).1, false)
-            }
+                  getFlagProperty(ctx, sym: sym, key: "\(path)/external") else { return nil }
+            return getStringProperty(ctx, sym: sym, key: "\(path)/id")
         }
         let prepared = prepareUTF8SubtitleIfNeeded(url)
         let target = prepared.isFileURL ? prepared.path : prepared.absoluteString
         let status = runCommand(ctx, sym: sym, args: ["sub-add", target, "select", "外挂 · " + url.lastPathComponent])
+        if status >= 0 {
+            let selected = getStringProperty(ctx, sym: sym, key: "sid")
+            if previous.contains(String(tuning.secondary)) {
+                _ = setProperty(ctx, sym: sym, key: "secondary-sid", value: "no")
+                tuning.secondary = -1
+            }
+            for id in previous where id != selected {
+                _ = runCommand(ctx, sym: sym, args: ["sub-remove", id])
+            }
+        }
         return (parseTrackList(ctx, sym: sym).1, status >= 0)
     }
 
     public func stop() {
+        defer { cleanupTranscodedSubtitles() }
         guard let sym = symbols, let ctx = mpvHandle else { return }
+        #if os(macOS)
+        matchRefresh(false)
+        #endif
         _ = runCommand(ctx, sym: sym, args: ["stop"])
         sym.terminateDestroy(ctx)
         mpvHandle = nil
         resetPlaybackTrackingState()
-        cleanupTranscodedSubtitles()
     }
 
-    /// 检测本地外挂字幕编码（GB18030/GBK/Big5/UTF-16），若非标准 UTF-8 则自动转为 UTF-8 临时文件，
-    /// 彻底避免简体中文字幕出现乱码或豆腐块（□□□）。
+    /// Stage a temporary copy only for charset conversion or ASS glyph fallback.
     public func prepareUTF8SubtitleIfNeeded(_ url: URL) -> URL {
-        guard url.isFileURL,
+        if url.isFileURL, url.pathExtension.lowercased() == "sub" {
+            let index = url.deletingPathExtension().appendingPathExtension("idx")
+            if FileManager.default.fileExists(atPath: index.path) { return index }
+        }
+        guard url.isFileURL, !["sup", "mks", "idx"].contains(url.pathExtension.lowercased()),
               let rawData = try? Data(contentsOf: url),
               !rawData.isEmpty else {
             return url
         }
-        // 已是合法 UTF-8（含可选 UTF-8 BOM）则直接加载
-        if String(data: rawData, encoding: .utf8) != nil {
-            return url
-        }
-
         let hasUTF16LEBOM = rawData.count >= 2 && rawData[0] == 0xFF && rawData[1] == 0xFE
         let hasUTF16BEBOM = rawData.count >= 2 && rawData[0] == 0xFE && rawData[1] == 0xFF
         let hasNullByte = rawData.prefix(256).contains(0x00)
+
+        #if os(macOS)
+        let isASS = ["ass", "ssa"].contains(url.pathExtension.lowercased())
+        if !isASS, !hasNullByte, String(data: rawData, encoding: .utf8) != nil { return url }
+        #else
+        if !hasNullByte, String(data: rawData, encoding: .utf8) != nil { return url }
+        #endif
 
         let gb18030 = String.Encoding(
             rawValue: CFStringConvertEncodingToNSStringEncoding(
@@ -645,16 +998,23 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             )
         )
 
-        var candidateEncodings: [String.Encoding] = []
-        if hasUTF16LEBOM || hasUTF16BEBOM || hasNullByte {
-            candidateEncodings.append(contentsOf: [.utf16, .utf16LittleEndian, .utf16BigEndian])
+        var candidateEncodings: [String.Encoding] = [.utf8]
+        if hasUTF16LEBOM || hasUTF16BEBOM {
+            candidateEncodings = [.utf16]
+        } else if hasNullByte {
+            candidateEncodings = rawData.first == 0 ? [.utf16BigEndian] : [.utf16LittleEndian]
         }
         candidateEncodings.append(contentsOf: [gb18030, big5])
-
-        guard let decoded = candidateEncodings.lazy.compactMap({ String(data: rawData, encoding: $0) }).first,
-              let utf8Data = decoded.data(using: .utf8) else {
+        guard var decoded = candidateEncodings.lazy.compactMap({ String(data: rawData, encoding: $0) }).first else {
             return url
         }
+        #if os(macOS)
+        if isASS {
+            decoded = ASSFontFallback.applying(to: decoded, family: Self.prepareSubtitleFontConfiguration().familyName)
+        }
+        #endif
+        let utf8Data = Data(decoded.utf8)
+        guard utf8Data != rawData else { return url }
 
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("orbiray-subtitles", isDirectory: true)
@@ -723,7 +1083,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         return rc >= 0 && val != 0
     }
 
-    private func runCommand(_ ctx: OpaquePointer, sym: LibMPVDynamicSymbols, args: [String]) -> Int32 {
+    private func runCommand(_ ctx: OpaquePointer, sym: LibMPVDynamicSymbols, args: [String], request: UInt64? = nil) -> Int32 {
         var cStrings: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cStrings.append(nil)
         defer {
@@ -733,7 +1093,8 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         }
         return cStrings.withUnsafeBufferPointer { buf in
             buf.baseAddress!.withMemoryRebound(to: UnsafePointer<CChar>?.self, capacity: cStrings.count) { ptr in
-                sym.command(ctx, ptr)
+                if let request { return sym.commandAsync(ctx, request, ptr) }
+                return sym.command(ctx, ptr)
             }
         }
     }
@@ -787,7 +1148,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
                         language: lang,
                         codec: codec,
                         isDefault: isDefault,
-                        isSelected: isSelected
+                        isSelected: getStringProperty(ctx, sym: sym, key: "sid") == idStr
                     )
                 )
             }
@@ -795,42 +1156,11 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         return (audio, subs)
     }
 
-    /// 准备 libmpv / libass 简体中文字体配置：
-    /// 在 macOS 上将系统自带的物理 CJK 字体（Hiragino Sans GB / STHeiti Medium）软链至独立缓存目录供 `sub-fonts-dir` 直接加载，
-    /// 避免 PingFang SC 移至私有 Asset 目录或 fontconfig 未命中导致的中英双语字幕简体中文显示为方块。
+    /// Prefer the shipped font on every Apple platform. CoreText may return
+    /// protected PingFang files that libass cannot open even on macOS.
     public static func prepareSubtitleFontConfiguration() -> (familyName: String, fontsDirectoryPath: String?) {
-        #if os(macOS)
-        let fm = FileManager.default
-        let candidates: [(path: String, family: String)] = [
-            ("/System/Library/Fonts/Hiragino Sans GB.ttc", "Hiragino Sans GB"),
-            ("/System/Library/Fonts/STHeiti Medium.ttc", "Heiti SC"),
-            ("/System/Library/Fonts/STHeiti Light.ttc", "Heiti SC")
-        ]
-        let existing = candidates.filter { fm.fileExists(atPath: $0.path) }
-        guard let primary = existing.first else {
-            return ("PingFang SC", nil)
-        }
-
-        let cacheRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-        let fontsDir = cacheRoot
-            .appendingPathComponent("Orbiray", isDirectory: true)
-            .appendingPathComponent("sub-fonts", isDirectory: true)
-        do {
-            try fm.createDirectory(at: fontsDir, withIntermediateDirectories: true)
-            for item in existing {
-                let srcURL = URL(fileURLWithPath: item.path)
-                let dstURL = fontsDir.appendingPathComponent(srcURL.lastPathComponent)
-                if !fm.fileExists(atPath: dstURL.path) {
-                    try? fm.removeItem(at: dstURL)
-                    try fm.createSymbolicLink(at: dstURL, withDestinationURL: srcURL)
-                }
-            }
-            return (primary.family, fontsDir.path)
-        } catch {
-            return (primary.family, "/System/Library/Fonts")
-        }
-        #else
-        return ("PingFang SC", nil)
-        #endif
+        guard let font = Bundle.main.url(forResource: "NotoSansCJKsc-Regular", withExtension: "otf", subdirectory: "SubtitleFonts")
+        else { return ("PingFang SC", nil) }
+        return ("Noto Sans CJK SC", font.deletingLastPathComponent().path)
     }
 }

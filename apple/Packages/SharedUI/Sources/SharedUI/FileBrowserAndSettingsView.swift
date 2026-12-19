@@ -17,18 +17,19 @@ public struct FileBrowserView: View {
     public let onLoadSiblingPoster: ((VFSEntry) async -> Data?)?
     public let onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)?
     public let onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)?
-    public let onSearchMetadataCandidates: ((String, String) async -> [MetadataSearchCandidate])?
+    public let onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)?
     public let onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)?
     public let onInvalidateMetadata: ((VFSEntry) async -> Void)?
 
     @State private var selectedEntry: VFSEntry?
     @State private var isAutoEnteredDetail: Bool = false
-    @State private var isGridView: Bool = true
+    @AppStorage("files.listMode") private var listMode = false
+    @Environment(\.scanningArtwork) private var scanningArtwork
     @State private var entryCardInfos: [String: FolderPosterCardInfo] = [:]
     @State private var editingMetadataEntry: VFSEntry?
 
     public init(
-        title: String = "文件直连",
+        title: String = uiText("文件直连"),
         entries: [VFSEntry],
         currentPath: String,
         isLoading: Bool = false,
@@ -41,7 +42,7 @@ public struct FileBrowserView: View {
         onLoadSiblingPoster: ((VFSEntry) async -> Data?)? = nil,
         onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)? = nil,
         onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)? = nil,
-        onSearchMetadataCandidates: ((String, String) async -> [MetadataSearchCandidate])? = nil,
+        onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)? = nil,
         onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)? = nil,
         onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil
     ) {
@@ -72,7 +73,7 @@ public struct FileBrowserView: View {
                 VideoEntryDetailView(
                     entry: entry,
                     siblingEntries: entries,
-                    sourceLabel: "本机",
+                    sourceLabel: uiText("本机"),
                     folderTitle: folderName,
                     onBack: {
                         let shouldPopDir = isAutoEnteredDetail
@@ -98,7 +99,7 @@ public struct FileBrowserView: View {
             MetadataMatchEditorSheet(
                 entry: targetEntry,
                 onSearch: { keyword, filter in
-                    await onSearchMetadataCandidates?(keyword, filter) ?? []
+                    await onSearchMetadataCandidates?(keyword, filter) ?? MetadataSearchReport(items: [], message: uiText("搜索不可用"))
                 },
                 onSelectCandidate: { candidate in
                     let updated = await onApplyMetadataCandidate?(candidate, targetEntry)
@@ -106,7 +107,7 @@ public struct FileBrowserView: View {
                         entryCardInfos[targetEntry.relativePath] = FolderPosterCardInfo(
                             posterData: updated.posterData ?? updated.backdropData,
                             year: updated.year,
-                            displayTitle: updated.displayTitle
+                            displayTitle: updated.displayTitle, originalTitle: updated.originalTitle
                         )
                     }
                     guard updated != nil else { return false }
@@ -142,57 +143,22 @@ public struct FileBrowserView: View {
         }
     }
 
+    @State private var positions = DirectoryPositions()
+    private var viewportKey: DirectoryPositions.Key {
+        .init(path: currentPath, list: listMode)
+    }
+
+    private func openFolder(_ entry: VFSEntry) {
+        positions.leave(viewportKey, item: entry.id, entries: listMode ? entries : displayEntries)
+        onOpenDirectory(entry)
+    }
+
     private var displayEntries: [VFSEntry] {
         entries.filter { $0.isDirectory || $0.isPlayableVideo }
     }
 
     private var directoryListView: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                if !currentPath.isEmpty {
-                    Button(action: onNavigateUp) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.75))
-                            Text(currentPath.split(separator: "/").last.map(String.init) ?? title)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.94))
-                                .lineLimit(1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Text(title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.94))
-                }
-
-                Spacer()
-
-                HStack(spacing: 14) {
-                    if let onPickLocalFolder {
-                        Button("选择目录", action: onPickLocalFolder)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                    }
-                    Button {
-                        isGridView.toggle()
-                    } label: {
-                        Image(systemName: isGridView ? "list.bullet" : "square.grid.2x2")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 18)
-            .frame(height: 38)
-            .background(Color(white: 0.08))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
-            }
-
             if let errorMessage {
                 Text(errorMessage)
                     .font(.callout)
@@ -202,29 +168,29 @@ public struct FileBrowserView: View {
             }
 
             if isLoading {
-                ProgressView("加载目录中…")
+                ProgressView(uiText("加载目录中…"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if displayEntries.isEmpty {
                 ContentUnavailableView(
-                    "空目录",
+                    uiText("空目录"),
                     systemImage: "folder",
-                    description: Text("选择本地文件夹或配置媒体源后即可浏览海报与播放。")
+                    description: Text(uiText("选择本地文件夹或配置媒体源后即可浏览海报与播放。"))
                 )
-            } else if isGridView {
+            } else if !listMode {
                 ScrollView {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 148, maximum: 176), spacing: 18)],
+                        columns: [FileStyle.column],
                         alignment: .leading,
-                        spacing: 22
+                        spacing: 20
                     ) {
                         ForEach(displayEntries) { entry in
                             FolderPosterCard(
                                 entry: entry,
                                 cardInfo: entryCardInfos[entry.relativePath]
                             )
-                            .onTapGesture {
+                            .fileAction {
                                 if entry.isDirectory {
-                                    onOpenDirectory(entry)
+                                    openFolder(entry)
                                 } else if entry.isPlayableVideo {
                                     isAutoEnteredDetail = false
                                     selectedEntry = entry
@@ -236,7 +202,7 @@ public struct FileBrowserView: View {
                                     Button {
                                         editingMetadataEntry = entry
                                     } label: {
-                                        Label("修改元数据 / 重新匹配…", systemImage: "magnifyingglass")
+                                        Label(uiText("修改元数据 / 重新匹配…"), systemImage: "magnifyingglass")
                                     }
                                 }
                                 if !isCollection, let onInvalidateMetadata {
@@ -252,12 +218,12 @@ public struct FileBrowserView: View {
                                             }
                                         }
                                     } label: {
-                                        Label("清除缓存并重新刮削", systemImage: "arrow.clockwise")
+                                        Label(uiText("清除缓存并重新刮削"), systemImage: "arrow.clockwise")
                                     }
                                 }
                             }
-                            .task(id: entry.relativePath) {
-                                guard entryCardInfos[entry.relativePath] == nil else { return }
+                            .task(id: entry.relativePath + (scanningArtwork ? "#scan" : "#ready")) {
+                                guard entryCardInfos[entry.relativePath]?.posterData == nil else { return }
                                 if let infoLoader = onLoadCardInfo {
                                     entryCardInfos[entry.relativePath] = await infoLoader(entry)
                                 } else if let loader = onLoadSiblingPoster,
@@ -267,21 +233,22 @@ public struct FileBrowserView: View {
                             }
                         }
                     }
-                    .padding(22)
+                    .scrollTargetLayout()
+                    .padding(16)
                 }
+                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: displayEntries))
             } else {
                 List(entries) { entry in
                     Button {
                         if entry.isDirectory {
-                            onOpenDirectory(entry)
+                            openFolder(entry)
                         } else if entry.isPlayableVideo {
                             isAutoEnteredDetail = false
                             selectedEntry = entry
                         }
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: entry.isDirectory ? "folder.fill" : (entry.isPlayableVideo ? "film" : "doc"))
-                                .foregroundStyle(entry.isDirectory ? .blue : .secondary)
+                            FileStyle.cover(entry.isDirectory ? "folder" : (entry.isPlayableVideo ? "film" : "doc"), compact: true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.name)
                                     .lineLimit(1)
@@ -300,85 +267,44 @@ public struct FileBrowserView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .listRowBackground(Color.black)
                 }
+                .listStyle(.plain)
+                #if !os(tvOS)
+                .scrollContentBackground(.hidden)
+                #endif
+                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: entries))
             }
         }
-        .background(Color(white: 0.08))
+        .modifier(DirectoryStyle(title: currentPath.split(separator: "/").last.map(String.init) ?? title,
+                                 back: currentPath.isEmpty ? nil : onNavigateUp, pick: onPickLocalFolder))
     }
 }
 
 public struct SettingsView: View {
-    @Binding public var serverBaseURL: String
+    @State private var showLanguages = false
+    @AppStorage(AppLanguage.key) private var language = "zh-Hans"
     @Binding public var preferNativeDolbyMode: Bool
-    public let signedInUsername: String?
-    public let isAuthBusy: Bool
-    public let authErrorMessage: String?
-    public let authStatusMessage: String?
-    public let isRealtimeSyncConnected: Bool
     public let mpvAvailable: Bool
-    public let pendingOfflineEventsCount: Int
-    public let conflicts: [ProgressConflictRecord]
-    public let onRestoreSession: (() -> Void)?
-    public let onLogin: (String, String) -> Void
-    public let onRegister: (String, String) -> Void
-    public let onLogout: () -> Void
-    public let onSyncNow: () -> Void
-    public let onResolveConflictUseServer: (String) -> Void
-    public let onResolveConflictForceLocal: (ProgressConflictRecord) -> Void
-    public let onResetServerURL: () -> Void
     public let hasSavedTMDBAPIKey: Bool
     public let metadataCacheSummary: String
     public let onSaveTMDBAPIKey: (String) -> Void
     public let onClearTMDBAPIKey: () -> Void
     public let onClearMetadataCache: () -> Void
 
-    @State private var usernameInput: String = ""
-    @State private var passwordInput: String = ""
     @State private var tmdbAPIKeyInput: String = ""
 
     public init(
-        serverBaseURL: Binding<String>,
         preferNativeDolbyMode: Binding<Bool>,
-        signedInUsername: String? = nil,
-        isAuthBusy: Bool = false,
-        authErrorMessage: String? = nil,
-        authStatusMessage: String? = nil,
-        isRealtimeSyncConnected: Bool = false,
         mpvAvailable: Bool,
-        pendingOfflineEventsCount: Int,
-        conflicts: [ProgressConflictRecord] = [],
-        onRestoreSession: (() -> Void)? = nil,
-        onLogin: @escaping (String, String) -> Void = { _, _ in },
-        onRegister: @escaping (String, String) -> Void = { _, _ in },
-        onLogout: @escaping () -> Void = {},
-        onSyncNow: @escaping () -> Void,
-        onResolveConflictUseServer: @escaping (String) -> Void = { _ in },
-        onResolveConflictForceLocal: @escaping (ProgressConflictRecord) -> Void = { _ in },
-        onResetServerURL: @escaping () -> Void = {},
         hasSavedTMDBAPIKey: Bool = false,
-        metadataCacheSummary: String = "尚未缓存影片元数据",
+        metadataCacheSummary: String = uiText("尚未缓存影片元数据"),
         onSaveTMDBAPIKey: @escaping (String) -> Void = { _ in },
         onClearTMDBAPIKey: @escaping () -> Void = {},
         onClearMetadataCache: @escaping () -> Void = {}
     ) {
-        self._serverBaseURL = serverBaseURL
         self._preferNativeDolbyMode = preferNativeDolbyMode
-        self.signedInUsername = signedInUsername
-        self.isAuthBusy = isAuthBusy
-        self.authErrorMessage = authErrorMessage
-        self.authStatusMessage = authStatusMessage
-        self.isRealtimeSyncConnected = isRealtimeSyncConnected
         self.mpvAvailable = mpvAvailable
-        self.pendingOfflineEventsCount = pendingOfflineEventsCount
-        self.conflicts = conflicts
-        self.onRestoreSession = onRestoreSession
-        self.onLogin = onLogin
-        self.onRegister = onRegister
-        self.onLogout = onLogout
-        self.onSyncNow = onSyncNow
-        self.onResolveConflictUseServer = onResolveConflictUseServer
-        self.onResolveConflictForceLocal = onResolveConflictForceLocal
-        self.onResetServerURL = onResetServerURL
         self.hasSavedTMDBAPIKey = hasSavedTMDBAPIKey
         self.metadataCacheSummary = metadataCacheSummary
         self.onSaveTMDBAPIKey = onSaveTMDBAPIKey
@@ -388,113 +314,32 @@ public struct SettingsView: View {
 
     public var body: some View {
         Form {
-            Section("账号与多端同步（未登录仍可本地直播放）") {
-                if let username = signedInUsername {
+            Section {
+                Button { showLanguages = true } label: {
                     HStack {
-                        Label("已登录：\(username)", systemImage: "person.crop.circle.badge.checkmark")
-                            .font(.headline)
+                        Text(uiText("语言", "Language"))
                         Spacer()
-                        Button("退出登录", role: .destructive, action: onLogout)
-                            .disabled(isAuthBusy)
-                    }
-
-                    HStack {
-                        Text("实时同步（WebSocket）")
-                        Spacer()
-                        Label(
-                            isRealtimeSyncConnected ? "已连接" : "重连中 / 离线",
-                            systemImage: isRealtimeSyncConnected ? "bolt.horizontal.circle.fill" : "wifi.slash"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(isRealtimeSyncConnected ? .green : .secondary)
-                    }
-                } else {
-                    if let onRestoreSession {
-                        Button("从钥匙串恢复登录", action: onRestoreSession).disabled(isAuthBusy)
-                    }
-                    TextField("用户名", text: $usernameInput)
-                        .adaptiveTextFieldStyle()
-                    SecureField("密码（至少 8 位）", text: $passwordInput)
-                        .adaptiveTextFieldStyle()
-
-                    HStack(spacing: 12) {
-                        Button("登录") {
-                            onLogin(usernameInput.trimmingCharacters(in: .whitespacesAndNewlines), passwordInput)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isAuthBusy || usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || passwordInput.count < 8)
-
-                        Button("注册新账号") {
-                            onRegister(usernameInput.trimmingCharacters(in: .whitespacesAndNewlines), passwordInput)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isAuthBusy || usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || passwordInput.count < 8)
-
-                        if isAuthBusy {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-
-                    Text("首次使用默认连接本机服务（127.0.0.1:8787），刷新令牌安全保存在系统 Keychain。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
                 }
-
-                if let authErrorMessage {
-                    Label(authErrorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                } else if let authStatusMessage {
-                    Label(authStatusMessage, systemImage: "checkmark.circle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                .sheet(isPresented: $showLanguages) { MediaLanguageSettings() }
+                Picker(uiText("界面语言", "Interface language"), selection: $language) {
+                    Text("简体中文").tag("zh-Hans")
+                    Text("English").tag("en")
                 }
+                #if !os(tvOS)
+                .pickerStyle(.segmented)
+                #endif
             }
-
-            Section("离线进度队列与冲突") {
-                HStack {
-                    Text("待同步进度事件")
-                    Spacer()
-                    Text("\(pendingOfflineEventsCount)")
-                        .foregroundStyle(.secondary)
-                    Button("立即同步", action: onSyncNow)
-                        .disabled(signedInUsername == nil)
-                }
-
-                if !conflicts.isEmpty {
-                    ForEach(conflicts, id: \.localEvent.eventId) { conflict in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("进度冲突（文件 ID：\(conflict.localEvent.itemId)）")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.orange)
-                            Text("本地：\(Int(conflict.localEvent.positionSec))s ｜ 云端：\(Int(conflict.serverProgress?.positionSec ?? 0))s（rev \(conflict.serverProgress?.revision ?? 0)）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 10) {
-                                Button("保留云端") {
-                                    onResolveConflictUseServer(conflict.localEvent.eventId)
-                                }
-                                .buttonStyle(.bordered)
-                                Button("以本地覆盖") {
-                                    onResolveConflictForceLocal(conflict)
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-            }
-
-            Section("TMDB 元数据刮削与本地缓存（保存在用户数据目录）") {
+            Section(uiText("TMDB 元数据刮削与本地缓存（保存在用户数据目录）")) {
                 SecureField(
-                    hasSavedTMDBAPIKey ? "已保存在 Keychain（输入新 Key 可覆盖）" : "输入 TMDB API Key 或 Read Access Token",
+                    hasSavedTMDBAPIKey ? uiText("已保存在 Keychain（输入新 Key 可覆盖）") : uiText("输入 TMDB API Key 或 Read Access Token"),
                     text: $tmdbAPIKeyInput
                 )
                 .adaptiveTextFieldStyle()
 
                 HStack(spacing: 12) {
-                    Button("保存 TMDB Key") {
+                    Button(uiText("保存 TMDB Key")) {
                         let key = tmdbAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !key.isEmpty {
                             onSaveTMDBAPIKey(key)
@@ -505,7 +350,7 @@ public struct SettingsView: View {
                     .disabled(tmdbAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if hasSavedTMDBAPIKey {
-                        Button("清除 Key", role: .destructive, action: onClearTMDBAPIKey)
+                        Button(uiText("清除 Key"), role: .destructive, action: onClearTMDBAPIKey)
                             .buttonStyle(.bordered)
                     }
                 }
@@ -515,43 +360,28 @@ public struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("清空缓存", action: onClearMetadataCache)
+                    Button(uiText("清空缓存"), action: onClearMetadataCache)
                         .buttonStyle(.bordered)
                 }
 
-                Text("刮削的海报、背景图、评分与演员表均持久化保存在本机用户数据目录，二次打开零网络秒加载。")
+                Text(uiText("刮削的海报、背景图、评分与演员表均持久化保存在本机用户数据目录，二次打开零网络秒加载。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section("服务端地址（高级）") {
+            Section(uiText("播放内核")) {
                 HStack {
-                    TextField("API 基址", text: $serverBaseURL)
-                        .adaptiveTextFieldStyle()
-                        .disabled(signedInUsername != nil)
-                    Button("恢复默认", action: onResetServerURL)
-                        .disabled(signedInUsername != nil)
-                }
-                if signedInUsername != nil {
-                    Text("已登录会话绑定当前服务端地址；如需切换服务，请先退出登录。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("播放内核") {
-                HStack {
-                    Text("LGPL 动态 libmpv")
+                    Text(uiText("LGPL 动态 libmpv"))
                     Spacer()
-                    Text(mpvAvailable ? "已加载（动态框架）" : "未检测到动态框架（自动使用 AVFoundation）")
+                    Text(mpvAvailable ? uiText("已加载（动态框架）") : uiText("未检测到动态框架（自动使用 AVFoundation）"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Toggle("原生杜比模式（MP4/MOV 优先 AVPlayer）", isOn: $preferNativeDolbyMode)
+                Toggle(uiText("原生杜比模式（MP4/MOV 优先 AVPlayer）"), isOn: $preferNativeDolbyMode)
             }
         }
         .formStyle(.grouped)
-        .navigationTitle("设置")
+        .navigationTitle(uiText("设置"))
     }
 }
 
@@ -563,5 +393,116 @@ extension View {
         #else
         self.textFieldStyle(.roundedBorder)
         #endif
+    }
+}
+
+private extension MediaLanguage {
+    var label: String {
+        switch self {
+        case .audio: uiText("音频", "Audio")
+        case .subtitles: uiText("字幕", "Subtitles")
+        case .metadata: uiText("元数据", "Metadata")
+        case .artwork: uiText("封面", "Artwork")
+        }
+    }
+}
+
+private struct MediaLanguageSettings: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var editing: MediaLanguage?
+    @State private var draft = "auto"
+    @Environment(\.locale) private var locale
+
+    private func name(_ code: String, native: Bool = false) -> String {
+        switch code {
+        case "auto": return uiText("自动", "Auto")
+        case "original": return uiText("原产地语言", "Original language")
+        case "off": return uiText("关闭", "Off")
+        default:
+            let display = native ? Locale(identifier: code) : locale
+            return display.localizedString(forIdentifier: code) ?? code
+        }
+    }
+
+    private func icon(_ symbol: String, _ label: String, orange: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.title2).frame(width: 44, height: 44)
+                .background(orange ? Color.orange : Color.white.opacity(0.14), in: Circle())
+        }.accessibilityLabel(label)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                icon("chevron.left", uiText("返回", "Back")) { dismiss() }
+                Spacer()
+            }.overlay(Text(uiText("语言", "Language")).bold()).padding(.vertical)
+            Divider()
+            ForEach(MediaLanguage.allCases) { category in
+                Button {
+                    draft = category.selection
+                    editing = category
+                } label: {
+                    HStack {
+                        Text(category.label)
+                        Spacer()
+                        Text(name(category.selection)).foregroundStyle(.orange)
+                    }.frame(minHeight: 50).contentShape(Rectangle())
+                }
+                Divider()
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+        .sheet(item: $editing) { category in
+            VStack(spacing: 0) {
+                HStack {
+                    icon("xmark", uiText("取消", "Cancel")) { editing = nil }
+                    Spacer()
+                    icon("checkmark", uiText("完成", "Done"), orange: true) {
+                        UserDefaults.standard.set(draft, forKey: category.key)
+                        editing = nil
+                    }
+                }.overlay(Text(category.label).bold()).padding()
+                Divider()
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        choices(category == .subtitles ? ["auto","off"] : category == .audio ? ["auto"] : ["auto","original"])
+                        choices(["zh-CN","en-CN","el-CN"])
+                        choices("da uk nb ru hr ca hu id tr ja ko en-US en-GB fr de es it pt pt-BR zh-TW zh-HK nl sv fi pl cs ar he hi th vi ro bg sk sl ms fa ta te bn et lv lt sr is fil ur".components(separatedBy: " "))
+                    }
+                }
+            }
+            .modifier(LanguagePanel())
+        }
+        .modifier(LanguagePanel())
+    }
+
+    @ViewBuilder private func choices(_ codes: [String]) -> some View {
+        ForEach(codes, id: \.self) { code in
+            Button { draft = code } label: {
+                HStack {
+                    Text(name(code, native: true))
+                    Spacer()
+                    if name(code) != name(code, native: true) { Text(name(code)).foregroundStyle(.secondary) }
+                    if draft == code { Image(systemName: "checkmark").foregroundStyle(.orange) }
+                }.frame(minHeight: 50).contentShape(Rectangle())
+            }.accessibilityAddTraits(draft == code ? .isSelected : [])
+            Divider()
+        }.padding(.horizontal, 20)
+        Divider().padding(.top, 32)
+    }
+}
+
+private struct LanguagePanel: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            #if os(macOS)
+            .frame(width: 480, height: 540)
+            #endif
+            #if !os(tvOS)
+            .buttonStyle(.plain)
+            #endif
+            .foregroundStyle(.white).background(Color.black.ignoresSafeArea()).preferredColorScheme(.dark)
     }
 }

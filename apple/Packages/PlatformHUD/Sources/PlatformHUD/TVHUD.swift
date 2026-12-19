@@ -6,13 +6,16 @@ public struct TVHUD: View {
     @ObservedObject public var controller: PlayerSessionController
     public var title: String
 
+    @State private var subtitles = false
+    @State private var showingRate = false
+    @State private var showingAudio = false
     @FocusState private var focusedControl: Control?
 
     private enum Control: Hashable {
         case back10
         case playPause
         case forward10
-        case rate
+        case subtitles
     }
 
     public init(controller: PlayerSessionController, title: String = "") {
@@ -59,13 +62,12 @@ public struct TVHUD: View {
                     }
                     .focused($focusedControl, equals: .forward10)
 
-                    Button {
-                        let nextRate: Float = controller.playbackRate >= 2.0 ? 1.0 : controller.playbackRate + 0.25
-                        controller.setRate(nextRate)
-                    } label: {
-                        Text(PlaybackTimeFormatter.formatRate(controller.playbackRate))
-                    }
-                    .focused($focusedControl, equals: .rate)
+                    #if os(tvOS)
+                    PlaybackChoiceMenus(controller: controller, showingRate: $showingRate, showingAudio: $showingAudio)
+                    Button(uiText("字幕"), systemImage: "captions.bubble") { subtitles = true }
+                        .focused($focusedControl, equals: .subtitles)
+                        .sheet(isPresented: $subtitles) { SubtitleSheet(controller: controller) }
+                    #endif
                 }
             }
             .padding(24)

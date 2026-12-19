@@ -89,6 +89,20 @@ public actor SourceDirectoryBindingStore {
         bindings[Self.key(userId: userId, sourceId: sourceId)]
     }
 
+    // Never merge distinct users' directory grants.
+    public func adoptSingleProfile(on device: String) {
+        guard let owner = bindings.values.first?.userId, owner != device,
+              bindings.values.allSatisfy({ $0.userId == owner }) else { return }
+        let old = Array(bindings.values)
+        bindings.removeAll()
+        for item in old {
+            bindings[Self.key(userId: device, sourceId: item.sourceId)] = SourceDirectoryBinding(
+                userId: device, sourceId: item.sourceId, displayPath: item.displayPath,
+                bookmarkData: item.bookmarkData, updatedAt: item.updatedAt)
+        }
+        persist()
+    }
+
     public func allBindings(forUserId userId: String) -> [String: SourceDirectoryBinding] {
         var result: [String: SourceDirectoryBinding] = [:]
         for record in bindings.values where record.userId == userId {
@@ -112,6 +126,8 @@ public actor SourceDirectoryBindingStore {
                 bookmarkDataIsStale: &isStale
             ) {
                 var isDir: ObjCBool = false
+                let scoped = resolved.startAccessingSecurityScopedResource()
+                defer { if scoped { resolved.stopAccessingSecurityScopedResource() } }
                 if FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir), isDir.boolValue {
                     if isStale {
                         _ = try? bind(url: resolved, userId: userId, sourceId: sourceId)
@@ -127,6 +143,8 @@ public actor SourceDirectoryBindingStore {
                 bookmarkDataIsStale: &isStale
             ) {
                 var isDir: ObjCBool = false
+                let scoped = resolved.startAccessingSecurityScopedResource()
+                defer { if scoped { resolved.stopAccessingSecurityScopedResource() } }
                 if FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir), isDir.boolValue {
                     return .resolved(url: resolved.standardizedFileURL, isSecurityScoped: false)
                 }
