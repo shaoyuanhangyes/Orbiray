@@ -30,3 +30,10 @@ __pycache__/
 *.swp
 *.swo
 *~
+
+# Local AI agent instructions & internal design drafts
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+CODEX.md
+design.md
