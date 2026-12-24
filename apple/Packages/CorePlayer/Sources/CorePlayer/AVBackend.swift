@@ -1,5 +1,22 @@
 import AVFoundation
 import Foundation
+#if os(iOS) || os(tvOS)
+import AVFAudio
+#endif
+
+enum PlaybackAudioSession {
+    private static let queue = DispatchQueue(label: "com.orbiray.audio-session", qos: .userInitiated)
+
+    static func activateForMoviePlayback() {
+        #if os(iOS) || os(tvOS)
+        queue.async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .moviePlayback)
+            try? session.setActive(true)
+        }
+        #endif
+    }
+}
 
 @MainActor
 public final class AVBackend: PlayerProtocol {
@@ -35,6 +52,11 @@ public final class AVBackend: PlayerProtocol {
     public init(player: AVPlayer = AVPlayer()) {
         self.avPlayer = player
         self.avPlayer.actionAtItemEnd = .pause
+        #if os(iOS)
+        if #available(iOS 15.0, *) {
+            self.avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        }
+        #endif
     }
 
     deinit {
@@ -82,7 +104,7 @@ public final class AVBackend: PlayerProtocol {
             let isPlayable = try await asset.load(.isPlayable)
             try checkLoad()
             guard isPlayable else {
-                let err = PlayerError.loadFailed("Asset is not playable by AVFoundation: \(url.lastPathComponent)")
+                let err = PlayerError.unsupportedFeature("Asset is not playable by AVFoundation: \(url.lastPathComponent)")
                 state = .failed(err.localizedDescription)
                 throw err
             }
@@ -137,6 +159,7 @@ public final class AVBackend: PlayerProtocol {
 
     public func play() {
         guard avPlayer.currentItem != nil else { return }
+        PlaybackAudioSession.activateForMoviePlayback()
         avPlayer.playImmediately(atRate: playbackRate)
         state = .playing
     }
@@ -199,31 +222,37 @@ public final class AVBackend: PlayerProtocol {
 
     public func selectAudioTrack(id: Int) {
         guard let item = avPlayer.currentItem else { return }
-        Task {
+        let capturedRev = loadRevision
+        Task { [weak self] in
             guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) else { return }
-            if id >= 0 && id < audioOptions.count {
-                item.select(audioOptions[id], in: group)
-                for idx in audioTracks.indices {
-                    audioTracks[idx].isSelected = (audioTracks[idx].id == id)
+            guard let self, self.loadRevision == capturedRev, self.avPlayer.currentItem === item else { return }
+            if id >= 0 && id < self.audioOptions.count {
+                item.select(self.audioOptions[id], in: group)
+                for idx in self.audioTracks.indices {
+                    self.audioTracks[idx].isSelected = (self.audioTracks[idx].id == id)
                 }
-                onTracksChange?(audioTracks, subtitleTracks)
+                self.onTracksChange?(self.audioTracks, self.subtitleTracks)
             }
         }
     }
 
     public func selectSubtitleTrack(id: Int) {
         guard let item = avPlayer.currentItem else { return }
-        Task {
+        let capturedRev = loadRevision
+        Task { [weak self] in
             guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
+            guard let self, self.loadRevision == capturedRev, self.avPlayer.currentItem === item else { return }
             if id < 0 {
                 item.select(nil, in: group)
-            } else if id < subtitleOptions.count {
-                item.select(subtitleOptions[id], in: group)
+            } else if id < self.subtitleOptions.count {
+                item.select(self.subtitleOptions[id], in: group)
+            } else {
+                return
             }
-            for idx in subtitleTracks.indices {
-                subtitleTracks[idx].isSelected = (subtitleTracks[idx].id == id)
+            for idx in self.subtitleTracks.indices {
+                self.subtitleTracks[idx].isSelected = (self.subtitleTracks[idx].id == id)
             }
-            onTracksChange?(audioTracks, subtitleTracks)
+            self.onTracksChange?(self.audioTracks, self.subtitleTracks)
         }
     }
 

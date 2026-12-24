@@ -1,4 +1,89 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+@MainActor
+public final class OrbirayTheme: ObservableObject {
+    public static let shared = OrbirayTheme()
+
+    public static let defaultRed: Double = 0.259   // #42
+    public static let defaultGreen: Double = 0.522 // #85
+    public static let defaultBlue: Double = 0.957  // #F4
+
+    private static let keyR = "orbiray.theme.r"
+    private static let keyG = "orbiray.theme.g"
+    private static let keyB = "orbiray.theme.b"
+
+    @Published public var red: Double { didSet { save() } }
+    @Published public var green: Double { didSet { save() } }
+    @Published public var blue: Double { didSet { save() } }
+
+    public var accent: Color {
+        Color(red: red, green: green, blue: blue)
+    }
+
+    public var hexString: String {
+        String(format: "#%02X%02X%02X",
+               Int((red * 255).rounded()),
+               Int((green * 255).rounded()),
+               Int((blue * 255).rounded()))
+    }
+
+    private init() {
+        let d = UserDefaults.standard
+        if d.object(forKey: Self.keyR) != nil,
+           d.object(forKey: Self.keyG) != nil,
+           d.object(forKey: Self.keyB) != nil {
+            self.red = min(max(d.double(forKey: Self.keyR), 0), 1)
+            self.green = min(max(d.double(forKey: Self.keyG), 0), 1)
+            self.blue = min(max(d.double(forKey: Self.keyB), 0), 1)
+        } else {
+            self.red = Self.defaultRed
+            self.green = Self.defaultGreen
+            self.blue = Self.defaultBlue
+        }
+    }
+
+    private func save() {
+        let d = UserDefaults.standard
+        d.set(red, forKey: Self.keyR)
+        d.set(green, forKey: Self.keyG)
+        d.set(blue, forKey: Self.keyB)
+    }
+
+    public func setRGB(r: Double, g: Double, b: Double) {
+        red = min(max(r, 0), 1)
+        green = min(max(g, 0), 1)
+        blue = min(max(b, 0), 1)
+    }
+
+    public func setColor(_ color: Color) {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        #if canImport(UIKit)
+        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+        setRGB(r: Double(r), g: Double(g), b: Double(b))
+        #elseif canImport(AppKit)
+        if let srgb = NSColor(color).usingColorSpace(.sRGB) {
+            srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+            setRGB(r: Double(r), g: Double(g), b: Double(b))
+        }
+        #endif
+    }
+
+    public func reset() {
+        setRGB(r: Self.defaultRed, g: Self.defaultGreen, b: Self.defaultBlue)
+    }
+}
+
+public extension Color {
+    /// 全局主题强调色（默认 Gemini 品牌蓝 #4285F4，可在设置中自定义 RGB）。
+    @MainActor static var orbirayAccent: Color {
+        OrbirayTheme.shared.accent
+    }
+}
 
 /// 菜单栏与工具栏模板标志：按品牌资产规范从 App 主包读取 `OrbirayMark`。
 public struct OrbirayMarkView: View {

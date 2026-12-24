@@ -1,3 +1,4 @@
+import CorePlayer
 import Foundation
 
 public enum OrbirayProcessSession {
@@ -24,6 +25,13 @@ public struct PlaybackLaunchRequest: Codable, Hashable, Identifiable, Sendable {
     public let playbackSessionId: String?
     /// 可选显式容器扩展名提示（例如 Emby/Jellyfin/Plex 流地址不含扩展名时指定 `mkv`/`mp4`）。
     public let hintsExtension: String?
+    /// 可选媒体源标识与相对路径（用于媒体服务器进度回写与离线字幕缓存键）。
+    public let sourceKey: String?
+    public let relativePath: String?
+    /// 已保存的每片音轨、字幕（含显式关闭）与播放偏好。
+    public let savedPreference: PlaybackTrackPreference?
+    /// 可选本机海报/剧照文件路径（用于 iOS 锁屏 NowPlaying 封面）。
+    public let artworkURL: URL?
 
     public var isFromCurrentProcess: Bool {
         launchSessionId == OrbirayProcessSession.currentId
@@ -37,7 +45,11 @@ public struct PlaybackLaunchRequest: Codable, Hashable, Identifiable, Sendable {
         baseRevision: Int64 = 0,
         launchSessionId: String = OrbirayProcessSession.currentId,
         playbackSessionId: String? = nil,
-        hintsExtension: String? = nil
+        hintsExtension: String? = nil,
+        sourceKey: String? = nil,
+        relativePath: String? = nil,
+        savedPreference: PlaybackTrackPreference? = nil,
+        artworkURL: URL? = nil
     ) {
         self.url = url
         self.title = title ?? url.lastPathComponent
@@ -47,5 +59,13 @@ public struct PlaybackLaunchRequest: Codable, Hashable, Identifiable, Sendable {
         self.launchSessionId = launchSessionId
         self.playbackSessionId = playbackSessionId
         self.hintsExtension = hintsExtension
+        self.sourceKey = sourceKey
+        self.relativePath = relativePath
+        self.savedPreference = savedPreference
+        self.artworkURL = artworkURL
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
     }
 }

@@ -280,6 +280,7 @@ public actor LocalHTTPStreamProxy {
         listener = nil
         isRunning = false
         port = 0
+        for token in resources.keys { StreamIssues.shared.record(nil, token: token) }
         let allResources = resources.values
         resources.removeAll()
         for res in allResources {
@@ -296,7 +297,7 @@ public actor LocalHTTPStreamProxy {
         let resource = RegisteredStreamResource(
             handle: handle,
             filename: filename,
-            chunkSize: chunkSize ?? (largeSMB ? 2 * 1024 * 1024 : 256 * 1024),
+            chunkSize: chunkSize ?? (largeSMB ? 512 * 1024 : 256 * 1024),
             maxCacheBytes: maxCacheBytesPerResource ?? (largeSMB ? 8 : 2) * 1024 * 1024
         )
         resources[token] = resource
@@ -310,6 +311,7 @@ public actor LocalHTTPStreamProxy {
 
     public func unregister(token: String) async {
         if let resource = resources.removeValue(forKey: token) {
+            StreamIssues.shared.record(nil, token: token)
             await resource.close()
         }
     }
@@ -503,8 +505,13 @@ public actor LocalHTTPStreamProxy {
                         connection.cancel()
                         return
                     }
+                    if cursor == targetRange.start { StreamIssues.shared.record(nil, token: token) }
                     cursor += UInt64(chunk.count)
                 } catch {
+                    if !Task.isCancelled, !(error is CancellationError),
+                       let issue = PlaybackIssue.classify(error), await resource.isCurrent(generation: gen) {
+                        StreamIssues.shared.record(issue, token: token)
+                    }
                     connection.cancel()
                     return
                 }
@@ -575,5 +582,83 @@ public actor LocalHTTPStreamProxy {
         }
         return UUID().uuidString.replacingOccurrences(of: "-", with: "")
             + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
+}
+
+public enum PlaybackIssue: Sendable {
+    case authentication, timeout, decoding, network
+
+    public static func classify(_ message: String) -> PlaybackIssue? {
+        let lower = message.lowercased()
+        if lower.range(of: #"\b(?:http(?:/\d(?:\.\d)?)?|status(?: code)?)\s*[:=]?\s*(401|403)\b"#, options: .regularExpression) != nil ||
+            lower.contains("unauthorized") || lower.contains("forbidden") || lower.contains("permission denied") {
+            return .authentication
+        }
+        if lower.contains("timeout") || lower.contains("timed out") || lower.contains("超时") {
+            return .timeout
+        }
+        if lower.contains("decode") || lower.contains("unknown format") || lower.contains("unrecognized file format") || lower.contains("解码") || lower.contains("codec") || lower.contains("corrupt") {
+            return .decoding
+        }
+        if lower.contains("network") || lower.contains("connect") || lower.contains("offline") || lower.contains("unreachable") {
+            return .network
+        }
+        return nil
+    }
+
+    public static func classify(_ error: Error) -> PlaybackIssue? {
+        if let vfs = error as? VFSError {
+            switch vfs {
+            case .permissionDenied: return .authentication
+            case .connectionFailed(let msg): return classify(msg) ?? .network
+            default: break
+            }
+        }
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .cancelled: return nil
+            case .userAuthenticationRequired, .noPermissionsToReadFile: return .authentication
+            case .timedOut: return .timeout
+            case .cannotDecodeRawData, .cannotDecodeContentData, .cannotParseResponse: return .decoding
+            default: return .network
+            }
+        }
+        return classify(error.localizedDescription)
+    }
+
+    public func text(english: Bool) -> String {
+        switch self {
+        case .authentication: return english ? "Authentication failed." : "认证失败，请检查权限。"
+        case .timeout: return english ? "Connection timed out." : "连接超时，请稍后重试。"
+        case .decoding: return english ? "Media decoding error." : "媒体解码失败。"
+        case .network: return english ? "Network unavailable." : "网络连接异常。"
+        }
+    }
+}
+
+public final class StreamIssues: @unchecked Sendable {
+    public static let shared = StreamIssues()
+    private let lock = NSLock()
+    private var entries: [(key: String, issue: PlaybackIssue)] = []
+
+    func record(_ issue: PlaybackIssue?, token: String) {
+        guard !token.isEmpty else { return }
+        let key = token
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll { $0.key == key }
+        if let issue {
+            if entries.count >= 32 { entries.removeFirst() }
+            entries.append((key, issue))
+        }
+    }
+
+    public func issue(for url: URL?) -> PlaybackIssue? {
+        guard let url, url.host == "127.0.0.1",
+              url.pathComponents.count >= 3, url.pathComponents[1] == "stream" else { return nil }
+        let key = url.pathComponents[2]
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.first { $0.key == key }?.issue
     }
 }

@@ -1,4 +1,5 @@
 import SharedUI
+import VFSKit
 import CorePlayer
 import PlatformHUD
 import SwiftUI
@@ -17,6 +18,10 @@ struct PlaybackActions {
     var retry: () -> Void
     var open: (URL) -> Void
     var move: (Int) -> Void
+    var hasPrevious: Bool = false
+    var hasNext: Bool = false
+    var autoPlayNext: Bool = false
+    var nextTitle: String? = nil
 }
 
 private enum ActionsKey: EnvironmentKey {
@@ -161,6 +166,7 @@ private struct PlaybackControlsPanel: View {
 private struct SignalPanel: View {
     @State private var section = 0
     @ObservedObject var controller: PlayerSessionController
+    var mediaDirectoryURL: URL? = nil
     @State private var signal = PlaybackSignal()
     @State private var rejected = false
     @State private var audioRejected = false
@@ -179,6 +185,9 @@ private struct SignalPanel: View {
     private func importTracks(audio: Bool) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
+        if let mediaDirectoryURL {
+            panel.directoryURL = mediaDirectoryURL
+        }
         let extensions = audio ? ["mka","ac3","eac3","dts","wav","flac","mp3","aac","m4a","opus","ogg"] :
             ["srt","ass","ssa","vtt","idx","sub","smi","sami"]
         panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
@@ -760,41 +769,88 @@ public struct PlayerWindowView: View {
     @State private var pointerAtTop = false
     @State private var eventMonitor: Any?
     @EnvironmentObject private var playbackSize: PlaybackWindowSizing
+    #else
+    @Environment(\.playerQueue) private var playerQueue
     #endif
     @StateObject private var controller: PlayerSessionController
     @StateObject private var hudVisibility = HUDVisibilityController(autoHideDelay: 2.5)
     @State private var currentTitle: String = ""
     @State private var isFullScreen: Bool = false
     @State private var activeItemId: String?
+    @State private var activeMediaURL: URL?
     @State private var activePlaybackSessionId: String?
+    @State private var activeSourceKey: String?
+    @State private var activeRelativePath: String?
     @State private var errorMessage: String?
+    @State private var showOnlineSubtitleSheet: Bool = false
+    @State private var upNextRemaining: Int?
+    @State private var upNextTask: Task<Void, Never>?
+    @State private var upNextDismissed: Bool = false
+    @State private var pendingSavedPreference: PlaybackTrackPreference?
+    @State private var appliedRateAndDelayPref: Bool = false
+    @State private var appliedAudioPref: Bool = false
+    @State private var appliedSubtitlePref: Bool = false
+    @State private var appliedSubtitleGuardBeforeTracks: Bool = false
+    @State private var isRestoringPreferences: Bool = false
+    @State private var isViewActive: Bool = true
+    @State private var playbackMediaToken = UUID()
+    @State private var activeHeartbeatToken: UUID?
+    @State private var reportedPlaybackStartForToken: UUID?
+    @State private var reportedPlaybackStopForToken: UUID?
+    @State private var lastObservedMediaTime: Double = 0
+    @State private var lastNowPlayingTime: Double = -10
+    @State private var nowPlayingBridge = IOSNowPlayingBridge()
+    @State private var cachedArtworkData: Data?
 
 
     private let launchRequest: PlaybackLaunchRequest?
     private let preferNativeDolbyMode: Bool
-    private let onSaveProgress: ((String, Double, Double, Int?, Int?) -> Void)?
+    private let onPlaybackStarted: ((String, Double, Double, String?, String?) -> Void)?
+    private let onSaveProgress: ((String, Double, Double, Int?, Int?, String?, String?, Bool, Bool) -> Void)?
+    private let onSavePreference: ((String, PlaybackTrackPreference) -> Void)?
     private let resolveHeaders: ((String) -> [String: String]?)?
     private let resolveExternalSubtitles: ((String) async -> [SubtitleChoice])?
     private let onReleaseSession: ((String) async -> Void)?
+    private let onSearchOnlineSubtitles: ((String, Int?, Int?, [String]) async -> OnlineSubtitleSearchReport)?
+    private let onDownloadOnlineSubtitle: ((OnlineSubtitleResult, String) async throws -> URL)?
     private let onDismiss: (() -> Void)?
 
     public init(
         launchRequest: PlaybackLaunchRequest? = nil,
         controller: PlayerSessionController? = nil,
         preferNativeDolbyMode: Bool = false,
-        onSaveProgress: ((String, Double, Double, Int?, Int?) -> Void)? = nil,
+        onPlaybackStarted: ((String, Double, Double, String?, String?) -> Void)? = nil,
+        onSaveProgress: ((String, Double, Double, Int?, Int?, String?, String?, Bool, Bool) -> Void)? = nil,
+        onSavePreference: ((String, PlaybackTrackPreference) -> Void)? = nil,
         resolveHeaders: ((String) -> [String: String]?)? = nil,
         resolveExternalSubtitles: ((String) async -> [SubtitleChoice])? = nil,
         onReleaseSession: ((String) async -> Void)? = nil,
+        onSearchOnlineSubtitles: ((String, Int?, Int?, [String]) async -> OnlineSubtitleSearchReport)? = nil,
+        onDownloadOnlineSubtitle: ((OnlineSubtitleResult, String) async throws -> URL)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.launchRequest = launchRequest
-        self._controller = StateObject(wrappedValue: controller ?? PlayerSessionController())
+        let resolved = controller ?? PlayerSessionController()
+        resolved.structuredErrorClassifier = { [weak resolved] in
+            guard let url = resolved?.currentMediaURL,
+                  let issue = StreamIssues.shared.issue(for: url) else { return nil }
+            switch issue {
+            case .authentication:
+                return .authenticationDenied
+            default:
+                return nil
+            }
+        }
+        self._controller = StateObject(wrappedValue: resolved)
         self.preferNativeDolbyMode = preferNativeDolbyMode
+        self.onPlaybackStarted = onPlaybackStarted
         self.onSaveProgress = onSaveProgress
+        self.onSavePreference = onSavePreference
         self.resolveHeaders = resolveHeaders
         self.resolveExternalSubtitles = resolveExternalSubtitles
         self.onReleaseSession = onReleaseSession
+        self.onSearchOnlineSubtitles = onSearchOnlineSubtitles
+        self.onDownloadOnlineSubtitle = onDownloadOnlineSubtitle
         self.onDismiss = onDismiss
     }
 
@@ -803,21 +859,188 @@ public struct PlayerWindowView: View {
         startPosition: Double = 0,
         controller: PlayerSessionController? = nil,
         preferNativeDolbyMode: Bool = false,
-        onSaveProgress: ((String, Double, Double, Int?, Int?) -> Void)? = nil,
+        onPlaybackStarted: ((String, Double, Double, String?, String?) -> Void)? = nil,
+        onSaveProgress: ((String, Double, Double, Int?, Int?, String?, String?, Bool, Bool) -> Void)? = nil,
+        onSavePreference: ((String, PlaybackTrackPreference) -> Void)? = nil,
         resolveHeaders: ((String) -> [String: String]?)? = nil,
         resolveExternalSubtitles: ((String) async -> [SubtitleChoice])? = nil,
         onReleaseSession: ((String) async -> Void)? = nil,
+        onSearchOnlineSubtitles: ((String, Int?, Int?, [String]) async -> OnlineSubtitleSearchReport)? = nil,
+        onDownloadOnlineSubtitle: ((OnlineSubtitleResult, String) async throws -> URL)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.init(
             launchRequest: initialURL.map { PlaybackLaunchRequest(url: $0, startPosition: startPosition) },
             controller: controller,
             preferNativeDolbyMode: preferNativeDolbyMode,
+            onPlaybackStarted: onPlaybackStarted,
             onSaveProgress: onSaveProgress,
+            onSavePreference: onSavePreference,
             resolveHeaders: resolveHeaders,
             resolveExternalSubtitles: resolveExternalSubtitles,
             onReleaseSession: onReleaseSession,
+            onSearchOnlineSubtitles: onSearchOnlineSubtitles,
+            onDownloadOnlineSubtitle: onDownloadOnlineSubtitle,
             onDismiss: onDismiss
+        )
+    }
+
+    private var hasPreviousEpisode: Bool {
+        #if os(macOS)
+        return actions?.hasPrevious == true
+        #else
+        return playerQueue.selected > 0 && playerQueue.labels.indices.contains(playerQueue.selected - 1)
+        #endif
+    }
+
+    private var hasNextEpisode: Bool {
+        #if os(macOS)
+        return actions?.hasNext == true
+        #else
+        return playerQueue.labels.indices.contains(playerQueue.selected + 1)
+        #endif
+    }
+
+    private var nextEpisodeDisplayTitle: String? {
+        #if os(macOS)
+        return actions?.nextTitle
+        #else
+        let next = playerQueue.selected + 1
+        guard playerQueue.labels.indices.contains(next) else { return nil }
+        return playerQueue.labels[next]
+        #endif
+    }
+
+    private func triggerPreviousEpisode() {
+        cancelUpNext()
+        #if os(macOS)
+        actions?.move(-1)
+        #else
+        let prev = playerQueue.selected - 1
+        if playerQueue.labels.indices.contains(prev) {
+            playerQueue.select(prev)
+        }
+        #endif
+    }
+
+    private func triggerNextEpisode() {
+        cancelUpNext()
+        #if os(macOS)
+        actions?.move(1)
+        #else
+        let next = playerQueue.selected + 1
+        if playerQueue.labels.indices.contains(next) {
+            playerQueue.select(next)
+        }
+        #endif
+    }
+
+    private var canAutoPlayNextEpisode: Bool {
+        #if os(macOS)
+        return actions?.autoPlayNext == true && hasNextEpisode
+        #else
+        return playerQueue.autoPlayNext && hasNextEpisode
+        #endif
+    }
+
+    private func startUpNextCountdownIfAvailable() {
+        guard !upNextDismissed, canAutoPlayNextEpisode, upNextTask == nil else { return }
+        let countdownToken = playbackMediaToken
+        upNextRemaining = 8
+        upNextTask = Task { @MainActor in
+            for remaining in stride(from: 8, through: 1, by: -1) {
+                guard !Task.isCancelled else { return }
+                upNextRemaining = remaining
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            guard !Task.isCancelled,
+                  isViewActive,
+                  playbackMediaToken == countdownToken,
+                  controller.state == .ended else {
+                upNextRemaining = nil
+                upNextTask = nil
+                return
+            }
+            upNextRemaining = nil
+            upNextTask = nil
+            triggerNextEpisode()
+        }
+    }
+
+    private func cancelUpNext(dismissForCurrent: Bool = false) {
+        upNextTask?.cancel()
+        upNextTask = nil
+        upNextRemaining = nil
+        if dismissForCurrent {
+            upNextDismissed = true
+        }
+    }
+
+    private func applyPendingPreferencesIfReady() {
+        guard let pref = pendingSavedPreference else { return }
+        isRestoringPreferences = true
+        defer { isRestoringPreferences = false }
+        if !appliedRateAndDelayPref {
+            var rateDelayOnly = PlaybackTrackPreference(
+                playbackRate: pref.playbackRate,
+                subtitleDelay: pref.subtitleDelay,
+                audioDelay: pref.audioDelay,
+                updated: pref.updated
+            )
+            rateDelayOnly.subtitleDisabled = false
+            controller.applySavedPreference(rateDelayOnly)
+            appliedRateAndDelayPref = true
+        }
+        if !appliedAudioPref, !controller.audioTracks.isEmpty {
+            let audioOnly = PlaybackTrackPreference(
+                audioTrackId: pref.audioTrackId,
+                audioLanguage: pref.audioLanguage,
+                audioTitle: pref.audioTitle,
+                subtitleDisabled: false,
+                updated: pref.updated
+            )
+            controller.applySavedPreference(audioOnly)
+            appliedAudioPref = true
+        }
+        // 显式关闭或指定字幕偏好在无内嵌轨时就必须立刻生效以阻止 offerSubtitles 自动抢占，待内嵌轨就绪后再完成轨道选中/关闭。
+        if !appliedSubtitleGuardBeforeTracks, (pref.subtitleDisabled || pref.hasSubtitlePreference) {
+            let subOnly = PlaybackTrackPreference(
+                subtitleDisabled: pref.subtitleDisabled,
+                subtitleTrackId: pref.subtitleTrackId,
+                subtitleLanguage: pref.subtitleLanguage,
+                subtitleTitle: pref.subtitleTitle,
+                updated: pref.updated
+            )
+            controller.applySavedPreference(subOnly)
+            appliedSubtitleGuardBeforeTracks = true
+            if !controller.subtitleTracks.isEmpty {
+                appliedSubtitlePref = true
+            }
+        } else if !appliedSubtitlePref, !controller.subtitleTracks.isEmpty {
+            let subOnly = PlaybackTrackPreference(
+                subtitleDisabled: pref.subtitleDisabled,
+                subtitleTrackId: pref.subtitleTrackId,
+                subtitleLanguage: pref.subtitleLanguage,
+                subtitleTitle: pref.subtitleTitle,
+                updated: pref.updated
+            )
+            controller.applySavedPreference(subOnly)
+            appliedSubtitlePref = true
+        }
+    }
+
+    private func refreshNowPlayingInfo() {
+        lastNowPlayingTime = controller.currentTime
+        nowPlayingBridge.updateNowPlaying(
+            title: currentTitle,
+            subtitle: nil,
+            duration: controller.duration,
+            elapsed: controller.currentTime,
+            rate: controller.playbackRate,
+            isPlaying: controller.state.isPlaying,
+            artworkData: cachedArtworkData,
+            hasPrevious: hasPreviousEpisode,
+            hasNext: hasNextEpisode
         )
     }
 
@@ -855,17 +1078,33 @@ public struct PlayerWindowView: View {
                 },
                 onLoadExternalSubtitle: {
                     openExternalSubtitlePanel()
-                }
+                },
+                onSearchOnlineSubtitle: onSearchOnlineSubtitles != nil ? {
+                    settingsVisible = false
+                    showOnlineSubtitleSheet = true
+                } : nil
             )
             #elseif os(iOS)
             IOSHUD(
                 controller: controller,
                 visibility: hudVisibility,
                 title: currentTitle,
-                onDismiss: onDismiss
+                onDismiss: onDismiss,
+                onSearchOnlineSubtitle: onSearchOnlineSubtitles != nil ? {
+                    showOnlineSubtitleSheet = true
+                } : nil
             )
             #elseif os(tvOS)
-            TVHUD(controller: controller, title: currentTitle)
+            TVHUD(
+                controller: controller,
+                visibility: hudVisibility,
+                title: currentTitle,
+                onDismiss: onDismiss,
+                onSearchOnlineSubtitle: onSearchOnlineSubtitles != nil ? {
+                    showOnlineSubtitleSheet = true
+                } : nil,
+                isUpNextVisible: upNextRemaining != nil
+            )
             #endif
 
             if let errorMessage {
@@ -911,7 +1150,9 @@ public struct PlayerWindowView: View {
                     Spacer()
                     Button { signalVisible.toggle() } label: { Image(systemName: "info.circle") }
                         .help(uiText("播放信号与解码"))
-                        .popover(isPresented: $signalVisible) { SignalPanel(controller: controller) }
+                        .popover(isPresented: $signalVisible) {
+                            SignalPanel(controller: controller, mediaDirectoryURL: currentMediaDirectoryURL)
+                        }
                     Menu {
                         Picker(uiText("窗口置顶"), selection: $pinMode) {
                             ForEach(PinMode.allCases, id: \.self) { mode in Text(uiText(mode.rawValue)).tag(mode) }
@@ -1018,15 +1259,109 @@ public struct PlayerWindowView: View {
                     }
             }
         }
+        .overlay(alignment: .bottomTrailing) {
+            if let remaining = upNextRemaining, let nextTitle = nextEpisodeDisplayTitle {
+                UpNextOverlay(
+                    nextTitle: nextTitle,
+                    secondsRemaining: remaining,
+                    onPlayNow: { triggerNextEpisode() },
+                    onCancel: { cancelUpNext(dismissForCurrent: true) }
+                )
+                .padding(.trailing, 24)
+                .padding(.bottom, 110)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .sheet(isPresented: $showOnlineSubtitleSheet) {
+            let sourceName = launchRequest?.title ?? currentTitle
+            let parsedQuery = TMDBMetadataCacheService.extractSearchQuery(from: sourceName)
+            let parsedSE = VideoFilenameMetadataParser.extractSeasonEpisode(from: sourceName)
+            OnlineSubtitleSearchSheet(
+                initialQuery: parsedQuery.title,
+                season: parsedSE?.season,
+                episode: parsedSE?.episode,
+                onSearch: { query, s, e, langs in
+                    await onSearchOnlineSubtitles?(query, s, e, langs) ?? OnlineSubtitleSearchReport(results: [], message: uiText("在线字幕服务不可用"))
+                },
+                onDownloadAndLoad: { item in
+                    guard let downloader = onDownloadOnlineSubtitle else {
+                        return uiText("在线字幕下载不可用")
+                    }
+                    let capturedToken = playbackMediaToken
+                    let capturedURL = controller.currentMediaURL
+                    do {
+                        let key = activeItemId ?? launchRequest?.url.absoluteString ?? sourceName
+                        let localURL = try await downloader(item, key)
+                        // 切片或退出后晚到的字幕绝对不能错挂到新片或已停止的播放器上。
+                        guard !Task.isCancelled,
+                              isViewActive,
+                              playbackMediaToken == capturedToken,
+                              controller.currentMediaURL == capturedURL,
+                              controller.state != .idle else {
+                            return nil
+                        }
+                        controller.loadExternalSubtitle(url: localURL)
+                        return nil
+                    } catch {
+                        return error.localizedDescription
+                    }
+                },
+                onClose: { showOnlineSubtitleSheet = false }
+            )
+        }
+        .onChange(of: controller.audioTracks) { _, _ in
+            applyPendingPreferencesIfReady()
+        }
+        .onChange(of: controller.subtitleTracks) { _, _ in
+            applyPendingPreferencesIfReady()
+        }
+        .onChange(of: controller.playbackRate) { _, _ in
+            refreshNowPlayingInfo()
+        }
+        .onChange(of: controller.currentTime) { _, newTime in
+            // 倒计时期间一旦回退进度或跳回重看，立即取消自动连播。
+            if upNextRemaining != nil {
+                let rewoundAwayFromEnd = controller.duration > 2.0 && newTime < controller.duration - 2.0
+                let steppedBackward = newTime + 0.5 < lastObservedMediaTime
+                if rewoundAwayFromEnd || steppedBackward {
+                    cancelUpNext()
+                }
+            }
+            lastObservedMediaTime = newTime
+            // 拖动进度或跳集后立即刷新锁屏 NowPlaying 进度，不等定时轮询。
+            if abs(newTime - lastNowPlayingTime) >= 2.0 {
+                refreshNowPlayingInfo()
+            }
+        }
         .onChange(of: controller.state) { _, newState in
-            if newState == .paused || newState == .ended {
-                persistCurrentProgressIfNeeded()
+            if newState == .playing {
+                errorMessage = nil
+                cancelUpNext()
+                if reportedPlaybackStartForToken != playbackMediaToken,
+                   let itemId = activeItemId,
+                   activeMediaURL == nil || controller.currentMediaURL == activeMediaURL {
+                    reportedPlaybackStartForToken = playbackMediaToken
+                    onPlaybackStarted?(itemId, controller.currentTime, controller.duration, activeSourceKey, activeRelativePath)
+                }
+            } else if newState == .buffering || newState == .loading {
+                cancelUpNext()
+            } else if newState == .paused {
+                persistCurrentProgressIfNeeded(isPaused: true, isStopped: false)
+            } else if newState == .ended {
+                persistCurrentProgressIfNeeded(isPaused: true, isStopped: true)
+                startUpNextCountdownIfAvailable()
             } else if case .failed(let message) = newState {
+                cancelUpNext()
                 #if os(macOS)
                 floating.end()
                 #endif
-                errorMessage = message
+                let issue = StreamIssues.shared.issue(for: controller.currentMediaURL) ?? PlaybackIssue.classify(message)
+                errorMessage = issue?.text(english: AppLanguage.english) ?? message
             }
+            refreshNowPlayingInfo()
+        }
+        .onChange(of: controller.duration) { _, _ in
+            refreshNowPlayingInfo()
         }
         #if os(iOS)
         .statusBarHidden()
@@ -1037,18 +1372,23 @@ public struct PlayerWindowView: View {
                 await loadRequest(launchRequest)
             }
         }
-        .task(id: activeItemId) {
-            guard activeItemId != nil else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                if controller.state.isPlaying {
-                    persistCurrentProgressIfNeeded()
-                }
-            }
+        .task(id: activeHeartbeatToken) {
+            await runProgressHeartbeat(token: activeHeartbeatToken)
         }
         .onDisappear {
+            isViewActive = false
+            activeHeartbeatToken = nil
+            showOnlineSubtitleSheet = false
+            cancelUpNext()
+            nowPlayingBridge.detach()
+            controller.onPreferenceChanged = nil
             controller.pause()
-            persistCurrentProgressIfNeeded()
+            persistCurrentProgressIfNeeded(isPaused: true, isStopped: true)
+            playbackMediaToken = UUID()
+            activeItemId = nil
+            activeMediaURL = nil
+            activeSourceKey = nil
+            activeRelativePath = nil
             controller.stop()
             if let sessionId = activePlaybackSessionId {
                 activePlaybackSessionId = nil
@@ -1108,6 +1448,7 @@ public struct PlayerWindowView: View {
         if event.keyCode == 53 {
             guard !event.isARepeat else { return true }
             if floating.panel != nil { floating.end() }
+            else if upNextRemaining != nil { cancelUpNext(dismissForCurrent: true) }
             else if signalVisible { signalVisible = false }
             else if settingsVisible { settingsVisible = false }
             else if isFullScreen { playbackSize.toggleFullScreen() }
@@ -1161,14 +1502,46 @@ public struct PlayerWindowView: View {
 
     @MainActor
     private func loadRequest(_ request: PlaybackLaunchRequest) async {
+        // 切换剧集/影片前先为上一部发送一次停止上报，并立即清空旧身份与 15 秒计时器，避免异步回调串写到下一条。
+        if activeItemId != nil {
+            persistCurrentProgressIfNeeded(isPaused: true, isStopped: true)
+        }
+        activeHeartbeatToken = nil
+        activeItemId = nil
+        activeMediaURL = nil
+        activeSourceKey = nil
+        activeRelativePath = nil
+        controller.onPreferenceChanged = nil
+        let loadToken = UUID()
+        playbackMediaToken = loadToken
+        reportedPlaybackStartForToken = nil
+        reportedPlaybackStopForToken = nil
+        lastObservedMediaTime = 0
+
         if let previousSession = activePlaybackSessionId, previousSession != request.playbackSessionId {
             activePlaybackSessionId = nil
             await onReleaseSession?(previousSession)
         }
+        guard !Task.isCancelled, playbackMediaToken == loadToken else { return }
+
+        isViewActive = true
+        showOnlineSubtitleSheet = false
+        cancelUpNext()
+        upNextDismissed = false
         errorMessage = nil
         currentTitle = Self.formattedWindowTitle(for: request)
-        activeItemId = request.itemId
         activePlaybackSessionId = request.playbackSessionId
+        pendingSavedPreference = request.savedPreference
+        appliedRateAndDelayPref = false
+        appliedAudioPref = false
+        appliedSubtitlePref = false
+        appliedSubtitleGuardBeforeTracks = false
+        cachedArtworkData = request.artworkURL.flatMap { try? Data(contentsOf: $0) }
+        nowPlayingBridge.attach(
+            controller: controller,
+            onPrevious: hasPreviousEpisode ? { triggerPreviousEpisode() } : nil,
+            onNext: hasNextEpisode ? { triggerNextEpisode() } : nil
+        )
         do {
             let headers = request.playbackSessionId.flatMap { resolveHeaders?($0) }
             let hints: MediaRoutingHints
@@ -1188,7 +1561,32 @@ public struct PlayerWindowView: View {
                 hints: hints,
                 autoPlay: true
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  isViewActive,
+                  playbackMediaToken == loadToken,
+                  controller.currentMediaURL == request.url else { return }
+            activeItemId = request.itemId
+            activeMediaURL = request.url
+            activeSourceKey = request.sourceKey
+            activeRelativePath = request.relativePath
+            activeHeartbeatToken = loadToken
+            lastObservedMediaTime = controller.currentTime
+            controller.onPreferenceChanged = { pref in
+                guard !isRestoringPreferences,
+                      playbackMediaToken == loadToken,
+                      activeItemId == request.itemId,
+                      controller.currentMediaURL == request.url,
+                      let id = request.itemId else { return }
+                onSavePreference?(id, pref)
+            }
+            applyPendingPreferencesIfReady()
+            if controller.state == .playing,
+               reportedPlaybackStartForToken != loadToken,
+               let itemId = activeItemId {
+                reportedPlaybackStartForToken = loadToken
+                onPlaybackStarted?(itemId, controller.currentTime, controller.duration, activeSourceKey, activeRelativePath)
+            }
+            refreshNowPlayingInfo()
             hudVisibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
             let choices: [SubtitleChoice]
             if let sessionId = request.playbackSessionId {
@@ -1196,7 +1594,10 @@ public struct PlayerWindowView: View {
             } else {
                 choices = await VideoFilenameMetadataParser.localSubtitles(for: request.url).map(SubtitleChoice.init(url:))
             }
-            guard !Task.isCancelled, controller.currentMediaURL == request.url else { return }
+            guard !Task.isCancelled,
+                  isViewActive,
+                  playbackMediaToken == loadToken,
+                  controller.currentMediaURL == request.url else { return }
             controller.offerSubtitles(choices)
             #if os(macOS)
             await loadVideoInfo()
@@ -1204,17 +1605,67 @@ public struct PlayerWindowView: View {
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
+            guard !Task.isCancelled, playbackMediaToken == loadToken else { return }
+            let issue = StreamIssues.shared.issue(for: request.url) ?? PlaybackIssue.classify(error)
+            errorMessage = issue?.text(english: AppLanguage.english) ?? error.localizedDescription
         }
     }
 
     @MainActor
-    private func persistCurrentProgressIfNeeded() {
-        guard let itemId = activeItemId, controller.duration > 0 else { return }
+    private func runProgressHeartbeat(token: UUID?) async {
+        guard let capturedToken = token,
+              let capturedItemId = activeItemId,
+              let capturedURL = activeMediaURL else { return }
+        let capturedSourceKey = activeSourceKey
+        let capturedRelativePath = activeRelativePath
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: 15_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  isViewActive,
+                  playbackMediaToken == capturedToken,
+                  activeHeartbeatToken == capturedToken,
+                  activeItemId == capturedItemId,
+                  activeSourceKey == capturedSourceKey,
+                  activeRelativePath == capturedRelativePath,
+                  activeMediaURL == capturedURL,
+                  controller.currentMediaURL == capturedURL else {
+                return
+            }
+            if controller.state.isPlaying {
+                persistCurrentProgressIfNeeded(isPaused: false)
+                refreshNowPlayingInfo()
+            }
+        }
+    }
+
+    @MainActor
+    private func persistCurrentProgressIfNeeded(isPaused: Bool = true, isStopped: Bool = false) {
+        let didReportStart = (reportedPlaybackStartForToken == playbackMediaToken)
+        let hasValidDuration = controller.duration.isFinite && controller.duration > 0
+        guard let itemId = activeItemId,
+              activeMediaURL == nil || controller.currentMediaURL == activeMediaURL,
+              (hasValidDuration || (isStopped && didReportStart)) else { return }
+        if isStopped {
+            guard reportedPlaybackStopForToken != playbackMediaToken else { return }
+            reportedPlaybackStopForToken = playbackMediaToken
+        }
         let selectedAudio = controller.audioTracks.first(where: { $0.isSelected })?.id
-        let selectedSub = controller.subtitleTracks.first(where: { $0.isSelected })?.id
-        onSaveProgress?(itemId, controller.currentTime, controller.duration, selectedAudio, selectedSub)
+        let selectedSub: Int?
+        if let activeSub = controller.subtitleTracks.first(where: { $0.isSelected }) {
+            selectedSub = activeSub.id
+        } else if controller.didExplicitlyDisableSubtitle {
+            selectedSub = -1
+        } else {
+            selectedSub = nil
+        }
+        onSaveProgress?(itemId, controller.currentTime, hasValidDuration ? controller.duration : 0, selectedAudio, selectedSub, activeSourceKey, activeRelativePath, isPaused, isStopped)
+        if hasValidDuration {
+            onSavePreference?(itemId, controller.currentTrackPreference())
+        }
     }
 
     private static func formattedWindowTitle(for request: PlaybackLaunchRequest) -> String {
@@ -1231,6 +1682,12 @@ public struct PlayerWindowView: View {
         return baseTitle
     }
 
+    private var currentMediaDirectoryURL: URL? {
+        guard let url = launchRequest?.url, url.isFileURL else { return nil }
+        let dir = url.deletingLastPathComponent()
+        return FileManager.default.fileExists(atPath: dir.path) ? dir : nil
+    }
+
     #if os(macOS)
     @MainActor
     private func openExternalSubtitlePanel() {
@@ -1239,6 +1696,9 @@ public struct PlayerWindowView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
+        if let dir = currentMediaDirectoryURL {
+            panel.directoryURL = dir
+        }
         panel.allowedContentTypes = [
             UTType(filenameExtension: "srt"),
             UTType(filenameExtension: "ass"),

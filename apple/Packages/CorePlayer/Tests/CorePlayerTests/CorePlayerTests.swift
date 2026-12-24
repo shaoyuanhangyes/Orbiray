@@ -9,7 +9,8 @@ import XCTest
 private final class MockMPVDriver: MPVEngineDriver {
     var isDynamicLibraryAvailable: Bool = true
     var unavailableReason: String? = nil
-    var failHardware = false
+    var forcedFailure: PlayerError?
+    var loadCount = 0
     var shouldFailLoad: Bool = false
     var configured: MPVConfiguration?
     var loadedURL: URL?
@@ -36,7 +37,9 @@ private final class MockMPVDriver: MPVEngineDriver {
     func attachMetalLayer(_ layer: CAMetalLayer) {}
 
     func load(url: URL, startPosition: Double, headers: [String: String]?) async throws -> MPVLoadedMetadata {
-        if shouldFailLoad || (failHardware && configured?.hwdec != "no") {
+        loadCount += 1
+        if let forcedFailure { throw forcedFailure }
+        if shouldFailLoad {
             throw PlayerError.loadFailed("Simulated MPV load failure")
         }
         loadedURL = url
@@ -139,8 +142,7 @@ final class CorePlayerTests: XCTestCase {
         let tagged = URL(fileURLWithPath: "/tmp/[GB][1080P][H.264-10bit flac].mkv")
         try await controller.load(url: tagged, autoPlay: false)
         XCTAssertEqual(driver.configured?.hwdec, "no")
-        driver.failHardware = true
-        let plain = URL(fileURLWithPath: "/tmp/video.mkv")
+        let plain = URL(fileURLWithPath: "/tmp/Hi10P.mkv")
         try await controller.load(url: plain, startPosition: 3, autoPlay: false)
         XCTAssertEqual(driver.configured?.hwdec, "no")
         XCTAssertEqual(driver.loadedStartPosition, 3)
@@ -152,6 +154,35 @@ final class CorePlayerTests: XCTestCase {
             XCTAssertEqual(error as? PlayerError, .loadFailed("Simulated MPV load failure"))
         }
         XCTAssertEqual(controller.activeBackendType, .mpv)
+    }
+
+    @MainActor
+    func testNetworkFailuresNeverReopenStream() async throws {
+        for path in ["video.mkv?x=1", "stream", "video.php", "stream.bin"] {
+            for message in ["Timed out waiting for MPV_EVENT_FILE_LOADED", "HTTP 403", "TLS failure", "EOF"] {
+                let driver = MockMPVDriver()
+                let controller = PlayerSessionController(mpvBackend: MPVBackend(driver: driver))
+                driver.forcedFailure = .loadFailed(message)
+                do {
+                    try await controller.load(url: URL(string: "https://media.invalid/" + path)!)
+                    XCTFail("Expected failure")
+                } catch {
+                    XCTAssertEqual(error as? PlayerError, driver.forcedFailure)
+                }
+                XCTAssertEqual(driver.loadCount, 1)
+                XCTAssertNil(controller.lastFallbackNotice)
+            }
+        }
+    }
+
+    @MainActor
+    func testExtensionlessHigh10Hint() async throws {
+        let driver = MockMPVDriver()
+        let controller = PlayerSessionController(mpvBackend: MPVBackend(driver: driver))
+        try await controller.load(url: URL(string: "https://media.invalid/Hi10P?token=test")!,
+                                  hints: .init(containerExtension: "mkv"), autoPlay: false)
+        XCTAssertEqual(driver.configured?.hwdec, "no")
+        XCTAssertEqual(driver.loadCount, 1)
     }
 
     @MainActor
@@ -562,5 +593,140 @@ final class MediaLanguageTests: XCTestCase {
         XCTAssertTrue(MediaLanguage.matchesFilename("Film.ENG.ass", "en-CN"))
         XCTAssertTrue(MediaLanguage.matchesFilename("Film.chs.ass", "zh-CN"))
         XCTAssertFalse(MediaLanguage.matchesFilename("Film.chs.ass", "zh-TW"))
+    }
+}
+
+final class StreamReconnectPolicyTests: XCTestCase {
+    func testReconnectLimitsBackoffCancelAndAuthGuard() {
+        let policy = StreamReconnectPolicy(maxAttempts: 3, baseDelaySeconds: 0.5, maxDelaySeconds: 4.0)
+
+        let d0 = policy.evaluate(attempt: 0, error: .transientNetwork, lastPositionSeconds: 42.5)
+        XCTAssertTrue(d0.shouldRetry)
+        XCTAssertEqual(d0.delaySeconds, 0.5)
+        XCTAssertEqual(d0.resumePositionSeconds, 42.5)
+
+        let d1 = policy.evaluate(attempt: 1, error: .transientNetwork, lastPositionSeconds: 42.5)
+        XCTAssertTrue(d1.shouldRetry)
+        XCTAssertEqual(d1.delaySeconds, 1.0)
+
+        let d3 = policy.evaluate(attempt: 3, error: .transientNetwork, lastPositionSeconds: 42.5)
+        XCTAssertFalse(d3.shouldRetry)
+
+        XCTAssertFalse(policy.evaluate(attempt: 0, error: .authenticationDenied, lastPositionSeconds: 10).shouldRetry)
+        XCTAssertFalse(policy.evaluate(attempt: 0, error: .cancelled, lastPositionSeconds: 10).shouldRetry)
+        XCTAssertFalse(policy.evaluate(attempt: 0, error: .notFound, lastPositionSeconds: 10).shouldRetry)
+        XCTAssertFalse(policy.evaluate(attempt: 0, error: .invalidMedia, lastPositionSeconds: 10).shouldRetry)
+    }
+
+    func testThumbnailGeneratorSkipsRemoteURLs() async {
+        let generator = VideoThumbnailGenerator(maxEntries: 4)
+        let remote = URL(string: "http://127.0.0.1:8787/stream.mkv")!
+        let image = await generator.thumbnail(for: remote, at: 10)
+        XCTAssertNil(image)
+    }
+
+    func testClassifyReconnectErrorMapsAuthCancelAndNetwork() {
+        XCTAssertEqual(PlayerSessionController.classifyReconnectError("HTTP 401 Unauthorized"), .authenticationDenied)
+        XCTAssertEqual(PlayerSessionController.classifyReconnectError("403 Forbidden"), .authenticationDenied)
+        XCTAssertEqual(PlayerSessionController.classifyReconnectError("permission denied"), .authenticationDenied)
+        XCTAssertEqual(PlayerSessionController.classifyReconnectError("Request cancelled"), .cancelled)
+        XCTAssertEqual(PlayerSessionController.classifyReconnectError("404 Not Found"), .notFound)
+        XCTAssertEqual(PlayerSessionController.classifyReconnectError("connection reset by peer"), .transientNetwork)
+    }
+
+    func testAdaptiveBufferExpandsOnStallAndShrinksWhenHealthyWithBounds() {
+        var buffer = AdaptiveBufferController(initialMiB: 64, minMiB: 32, maxMiB: 256)
+        XCTAssertEqual(buffer.currentMiB, 64)
+        XCTAssertEqual(buffer.backMiB, 16)
+
+        XCTAssertEqual(buffer.update(cachedSeconds: 2, stalled: true), 128)
+        XCTAssertEqual(buffer.update(cachedSeconds: 1, stalled: true), 256)
+        XCTAssertEqual(buffer.update(cachedSeconds: 0, stalled: true), 256) // upper bound
+
+        XCTAssertEqual(buffer.update(cachedSeconds: 25, stalled: false), 240)
+        for _ in 0..<20 {
+            _ = buffer.update(cachedSeconds: 30, stalled: false)
+        }
+        XCTAssertEqual(buffer.currentMiB, 32) // lower bound
+        XCTAssertEqual(buffer.backMiB, 8)
+    }
+
+    @MainActor
+    func testSubtitleStyleReturnsFalseAndPreservesStateWithoutDynamicDriver() {
+        let controller = PlayerSessionController()
+        XCTAssertEqual(controller.subtitleScalePercent, 100)
+        XCTAssertEqual(controller.subtitleColorHex, "#FFFFFF")
+        let applied = controller.applySubtitleStyle(size: 150, color: "#FFE066", border: 6, overrideASS: true)
+        XCTAssertFalse(applied)
+        XCTAssertEqual(controller.subtitleScalePercent, 100)
+        XCTAssertEqual(controller.subtitleColorHex, "#FFFFFF")
+        XCTAssertEqual(controller.subtitleBorderSize, 3)
+        XCTAssertFalse(controller.subtitleOverrideASS)
+    }
+
+    @MainActor
+    func testStructuredErrorClassifierOverridesMessageClassification() {
+        let controller = PlayerSessionController()
+        controller.structuredErrorClassifier = { .authenticationDenied }
+        XCTAssertEqual(controller.structuredErrorClassifier?(), .authenticationDenied)
+        let decision = controller.evaluateReconnect(attempt: 0, error: .authenticationDenied)
+        XCTAssertFalse(decision.shouldRetry)
+    }
+
+    func testStablePlaybackTrackerRequiresContinuousForwardProgress() {
+        var tracker = StablePlaybackTracker(thresholdSeconds: 10.0)
+        tracker.beginPlaying(uptime: 0)
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 1, uptime: 1))
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 2, uptime: 2))
+        XCTAssertEqual(tracker.accumulated, 1.0, accuracy: 0.001)
+
+        // Stall resets accumulation
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 2, uptime: 3))
+        XCTAssertEqual(tracker.accumulated, 0)
+
+        // Long callback gap resets accumulation instead of adding entire gap
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 3, uptime: 4))
+        XCTAssertEqual(tracker.accumulated, 1.0, accuracy: 0.001)
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 4, uptime: 12))
+        XCTAssertEqual(tracker.accumulated, 0)
+
+        // Large jump resets accumulation
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 5, uptime: 13))
+        XCTAssertEqual(tracker.accumulated, 1.0, accuracy: 0.001)
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 25, uptime: 14))
+        XCTAssertEqual(tracker.accumulated, 0)
+
+        // Buffering interruption resets accumulation
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 26, uptime: 15))
+        tracker.reset()
+        XCTAssertEqual(tracker.accumulated, 0)
+
+        // Continuous 1s ticks reach 10s threshold and trigger reset
+        tracker.beginPlaying(uptime: 100)
+        XCTAssertFalse(tracker.recordProgress(mediaTime: 0, uptime: 100))
+        for i in 1...9 {
+            XCTAssertFalse(tracker.recordProgress(mediaTime: Double(i), uptime: 100 + Double(i)))
+        }
+        XCTAssertTrue(tracker.recordProgress(mediaTime: 10, uptime: 110))
+        XCTAssertEqual(tracker.accumulated, 0)
+    }
+
+    @MainActor
+    func testTemporaryPlaybackRateBoostDoesNotTriggerPreferencePersistence() {
+        let controller = PlayerSessionController()
+        var savedCount = 0
+        controller.onPreferenceChanged = { _ in savedCount += 1 }
+
+        controller.setRate(2.0, persist: false)
+        XCTAssertEqual(controller.playbackRate, 2.0, accuracy: 0.001)
+        XCTAssertEqual(savedCount, 0)
+
+        controller.setRate(1.0, persist: false)
+        XCTAssertEqual(controller.playbackRate, 1.0, accuracy: 0.001)
+        XCTAssertEqual(savedCount, 0)
+
+        controller.setRate(1.5)
+        XCTAssertEqual(controller.playbackRate, 1.5, accuracy: 0.001)
+        XCTAssertEqual(savedCount, 1)
     }
 }

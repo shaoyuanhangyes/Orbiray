@@ -41,11 +41,13 @@ public struct PlayerQueue {
     public let title: String
     public let labels: [String]
     public let selected: Int
+    public let autoPlayNext: Bool
     public let select: (Int) -> Void
-    public init(title: String, labels: [String], selected: Int, select: @escaping (Int) -> Void) {
+    public init(title: String, labels: [String], selected: Int, autoPlayNext: Bool = false, select: @escaping (Int) -> Void) {
         self.title = title
         self.labels = labels
         self.selected = selected
+        self.autoPlayNext = autoPlayNext
         self.select = select
     }
 }
@@ -67,12 +69,19 @@ public struct IOSHUD: View {
     @ObservedObject public var visibility: HUDVisibilityController
     public var title: String
     public var onDismiss: (() -> Void)?
+    public var onSearchOnlineSubtitle: (() -> Void)?
 
     @Environment(\.playerQueue) private var queue
     @State private var panel: Panel?
     @State private var scrubbing: Double?
     @State private var filled = false
     @State private var pip: AVPictureInPictureController?
+    @State private var pipDelegate: IOSPipDelegate?
+    @State private var pipObservation: NSKeyValueObservation?
+    @State private var pipActiveObservation: NSKeyValueObservation?
+    @State private var pipPendingStart = false
+    @State private var scrubThumbnail: CGImage?
+    @State private var scrubThumbnailTask: Task<Void, Never>?
     @State private var notice: String?
     @State private var importing = false
     @State private var adjusting = false
@@ -85,12 +94,14 @@ public struct IOSHUD: View {
         controller: PlayerSessionController,
         visibility: HUDVisibilityController,
         title: String = "",
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        onSearchOnlineSubtitle: (() -> Void)? = nil
     ) {
         self.controller = controller
         self.visibility = visibility
         self.title = title
         self.onDismiss = onDismiss
+        self.onSearchOnlineSubtitle = onSearchOnlineSubtitle
     }
 
     public var body: some View {
@@ -137,10 +148,11 @@ public struct IOSHUD: View {
                         if pressing {
                             normalRateBeforeBoost = controller.playbackRate
                             gestureState.isBoost2xActive = true
-                            controller.setRate(2.0)
+                            // 临时 2x 长按快进不写入每片持久化倍速偏好，也不触发 iCloud 同步。
+                            controller.setRate(2.0, persist: false)
                         } else if gestureState.isBoost2xActive {
                             gestureState.isBoost2xActive = false
-                            controller.setRate(normalRateBeforeBoost)
+                            controller.setRate(normalRateBeforeBoost, persist: false)
                         }
                     }, perform: {})
                     #endif
@@ -191,8 +203,44 @@ public struct IOSHUD: View {
             gestureState.brightness = Double(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.brightness ?? 0.7)
         }
         .onChange(of: controller.activeBackendType) { _, _ in
+            pipPendingStart = false
+            pipObservation?.invalidate()
+            pipObservation = nil
+            pipActiveObservation?.invalidate()
+            pipActiveObservation = nil
+            pip?.delegate = nil
+            pip?.stopPictureInPicture()
             pip = nil
+            pipDelegate = nil
+            controller.isPictureInPictureActive = false
             filled = false
+        }
+        .onChange(of: controller.avBackend.displayLayer.map(ObjectIdentifier.init)) { _, _ in
+            pipPendingStart = false
+            pipObservation?.invalidate()
+            pipObservation = nil
+            pipActiveObservation?.invalidate()
+            pipActiveObservation = nil
+            pip?.delegate = nil
+            pip?.stopPictureInPicture()
+            pip = nil
+            pipDelegate = nil
+            controller.isPictureInPictureActive = false
+        }
+        .onDisappear {
+            if gestureState.isBoost2xActive {
+                gestureState.isBoost2xActive = false
+                controller.setRate(normalRateBeforeBoost, persist: false)
+            }
+            pipPendingStart = false
+            pipObservation?.invalidate()
+            pipObservation = nil
+            pipActiveObservation?.invalidate()
+            pipActiveObservation = nil
+            pip?.delegate = nil
+            pip = nil
+            pipDelegate = nil
+            controller.isPictureInPictureActive = false
         }
         .onChange(of: panel) { _, value in
             visibility.isInteractionLocked = value != nil
@@ -244,9 +292,50 @@ public struct IOSHUD: View {
                             }
                             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
                             try? AVAudioSession.sharedInstance().setActive(true)
-                            if pip == nil { pip = AVPictureInPictureController(playerLayer: layer) }
-                            if pip?.isPictureInPicturePossible == true { pip?.startPictureInPicture() }
-                            else { notice = uiText("画中画暂不可用") }
+                            if pip == nil || pip?.playerLayer !== layer {
+                                pipObservation?.invalidate()
+                                pipObservation = nil
+                                pipActiveObservation?.invalidate()
+                                pipActiveObservation = nil
+                                pipPendingStart = false
+                                pip?.delegate = nil
+                                pip?.stopPictureInPicture()
+                                let created = AVPictureInPictureController(playerLayer: layer)
+                                let delegate = IOSPipDelegate(controller: controller)
+                                created?.delegate = delegate
+                                pipDelegate = delegate
+                                pip = created
+                                pipActiveObservation = created?.observe(\.isPictureInPictureActive, options: [.initial, .new]) { ctrl, _ in
+                                    DispatchQueue.main.async {
+                                        controller.isPictureInPictureActive = ctrl.isPictureInPictureActive
+                                    }
+                                }
+                            }
+                            if pip?.isPictureInPictureActive == true {
+                                pipPendingStart = false
+                                pipObservation?.invalidate()
+                                pipObservation = nil
+                                pip?.stopPictureInPicture()
+                            } else if pip?.isPictureInPicturePossible == true {
+                                pipPendingStart = false
+                                pipObservation?.invalidate()
+                                pipObservation = nil
+                                pip?.startPictureInPicture()
+                            } else if let pipController = pip {
+                                pipPendingStart = true
+                                pipObservation?.invalidate()
+                                pipObservation = pipController.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { ctrl, _ in
+                                    DispatchQueue.main.async {
+                                        guard pipPendingStart, pip === ctrl, ctrl.isPictureInPicturePossible else { return }
+                                        pipPendingStart = false
+                                        pipObservation?.invalidate()
+                                        pipObservation = nil
+                                        ctrl.startPictureInPicture()
+                                    }
+                                }
+                            } else {
+                                notice = uiText("画中画暂不可用")
+                            }
                         }
                     }.glassCapsule()
                     Spacer(minLength: 4)
@@ -322,12 +411,29 @@ public struct IOSHUD: View {
                 .frame(height: scrubbing == nil ? 6 : 10)
                 .frame(maxHeight: .infinity).contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    scrubbing = max(0, min(1, value.location.x / width)) * controller.duration
+                    let target = max(0, min(1, value.location.x / width)) * controller.duration
+                    scrubbing = target
+                    if let url = controller.currentMediaURL {
+                        scrubThumbnailTask?.cancel()
+                        scrubThumbnailTask = Task {
+                            let img = await controller.thumbnailGenerator.thumbnail(for: url, at: target)
+                            guard !Task.isCancelled else { return }
+                            scrubThumbnail = img
+                        }
+                    }
                 }.onEnded { _ in
+                    scrubThumbnailTask?.cancel()
+                    scrubThumbnail = nil
                     if let scrubbing { controller.seek(to: scrubbing, exact: true) }
                     scrubbing = nil
                     reveal()
                 })
+                .overlay(alignment: .top) {
+                    if let scrubbing {
+                        ScrubThumbnailOverlay(image: scrubThumbnail, seconds: scrubbing)
+                            .offset(y: -118)
+                    }
+                }
                 .accessibilityRepresentation {
                     Slider(value: Binding(get: { fraction }, set: {
                         controller.seek(to: $0 * controller.duration, exact: true)
@@ -406,11 +512,48 @@ public struct IOSHUD: View {
                     choice(item.name, selected: false) { controller.choose(item) }
                 }
             }
-            Button(uiText("加载外挂字幕…")) { importing = true }.frame(minHeight: 44)
+            if let onSearchOnlineSubtitle {
+                Button(uiText("在线搜索字幕…", "Search Online Subtitles…")) {
+                    panel = nil
+                    onSearchOnlineSubtitle()
+                }
+                .frame(minHeight: 44)
+                .disabled(!controller.supportsExternalSubtitleImport)
+            }
+            Button(uiText("加载外挂字幕…")) { importing = true }
+                .frame(minHeight: 44)
+                .disabled(!controller.supportsExternalSubtitleImport)
         case .advanced:
-            delay(uiText("字幕延迟"), controller.subtitleDelay, controller.setSubtitleDelay)
-            delay(uiText("音频延迟"), controller.audioDelay, controller.setAudioDelay)
-            Button(uiText("恢复同步")) { controller.setSubtitleDelay(0); controller.setAudioDelay(0) }.frame(minHeight: 44)
+            VStack(alignment: .leading, spacing: 10) {
+                delay(uiText("字幕延迟"), controller.subtitleDelay, controller.setSubtitleDelay)
+                delay(uiText("音频延迟"), controller.audioDelay, controller.setAudioDelay)
+                Button(uiText("恢复同步")) { controller.setSubtitleDelay(0); controller.setAudioDelay(0) }.frame(minHeight: 44)
+                if !controller.supportsDelayAdjustment {
+                    Text(uiText("当前 AV 内核不支持延迟调整", "Delay unavailable on AVPlayer"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(!controller.supportsDelayAdjustment)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(uiText("字幕字号", "Subtitle Size")).font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    ForEach([85, 100, 125, 150], id: \.self) { size in
+                        Button("\(size)%") { controller.applySubtitleStyle(size: size) }
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(controller.subtitleScalePercent == size ? Color.accentColor : Color.secondary)
+                    }
+                }
+                if !controller.supportsSubtitleStyling {
+                    Text(uiText("当前 AV 内核不支持字幕样式调整", "Style unavailable on AVPlayer"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(!controller.supportsSubtitleStyling)
         }
     }
 
@@ -471,6 +614,45 @@ public struct IOSHUD: View {
         .id(page)
         .padding(.trailing, right).padding(.bottom, bottom)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+    }
+}
+
+private final class IOSPipDelegate: NSObject, AVPictureInPictureControllerDelegate {
+    private weak var controller: PlayerSessionController?
+
+    init(controller: PlayerSessionController) {
+        self.controller = controller
+    }
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            self?.controller?.isPictureInPictureActive = true
+        }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            self?.controller?.isPictureInPictureActive = false
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error
+    ) {
+        Task { @MainActor [weak self] in
+            self?.controller?.isPictureInPictureActive = false
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        Task { @MainActor [weak self] in
+            self?.controller?.isPictureInPictureActive = false
+            completionHandler(true)
+        }
     }
 }
 

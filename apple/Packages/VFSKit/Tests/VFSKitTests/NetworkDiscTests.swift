@@ -41,3 +41,36 @@ final class NetworkDiscTests: XCTestCase {
         }
     }
 }
+
+extension NetworkDiscTests {
+    func testExtensionlessMediaHints() {
+        for (mime, expected) in [("VIDEO/X-MATROSKA; charset=binary", "mkv"),
+                                 ("application/x-matroska", "mkv"), ("video/webm", "webm"),
+                                 ("video/mp4", "mp4"), ("application/vnd.apple.mpegurl", "m3u8")] {
+            let entry = VFSEntry(name: "stream", relativePath: "stream", isDirectory: false,
+                                 size: 0, contentType: mime)
+            XCTAssertEqual(entry.mediaContainer, expected)
+            XCTAssertTrue(entry.isPlayableVideo)
+        }
+    }
+}
+
+extension NetworkDiscTests {
+    func testPlaybackIssuesAreScopedAndRedacted() {
+        XCTAssertEqual(PlaybackIssue.classify(VFSError.permissionDenied("hidden")), .authentication)
+        XCTAssertEqual(PlaybackIssue.classify("WebDAV HTTP 401"), .authentication)
+        XCTAssertEqual(PlaybackIssue.classify("HTTP 403"), .authentication)
+        XCTAssertNil(PlaybackIssue.classify("mpv failed to load Episode401.mkv"))
+        XCTAssertEqual(PlaybackIssue.classify(URLError(.timedOut)), .timeout)
+        XCTAssertEqual(PlaybackIssue.classify("Video decoder failed"), .decoding)
+        XCTAssertNil(PlaybackIssue.classify(URLError(.cancelled)))
+        let store = StreamIssues()
+        store.record(.timeout, token: "first")
+        let first = URL(string: "http://127.0.0.1:1234/stream/first/file")
+        XCTAssertEqual(store.issue(for: first), .timeout)
+        XCTAssertNil(store.issue(for: URL(string: "http://127.0.0.1:1234/stream/second/file")))
+        XCTAssertNil(store.issue(for: URL(string: "https://example.com/stream/first/file")))
+        store.record(nil, token: "first")
+        XCTAssertNil(store.issue(for: first))
+    }
+}

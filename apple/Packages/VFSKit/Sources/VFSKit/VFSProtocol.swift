@@ -35,6 +35,18 @@ public struct VFSEntry: Identifiable, Hashable, Sendable, Codable {
         self.contentType = contentType
     }
 
+    public var mediaContainer: String? {
+        let mime = contentType.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespaces).lowercased()
+        switch mime {
+        case "video/x-matroska", "video/matroska", "application/x-matroska": return "mkv"
+        case "video/webm": return "webm"
+        case "application/vnd.apple.mpegurl", "application/x-mpegurl": return "m3u8"
+        case "video/mp4": return "mp4"
+        case "video/quicktime": return "mov"
+        default: return nil
+        }
+    }
+
     public var isPlayableVideo: Bool {
         guard !isDirectory else { return false }
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
@@ -42,7 +54,7 @@ public struct VFSEntry: Identifiable, Hashable, Sendable, Codable {
             return true
         }
         let lowerMime = contentType.lowercased()
-        return lowerMime.hasPrefix("video/") || lowerMime.contains("mpegurl")
+        return mediaContainer != nil || lowerMime.hasPrefix("video/") || lowerMime.contains("mpegurl")
     }
 }
 

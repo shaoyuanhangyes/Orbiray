@@ -345,20 +345,15 @@ public final class FileNetworkSourceCredentialStore: NetworkSourceCredentialStor
 }
 
 /// 本地网络媒体源配置表持久化（不含密码/Token，离线未登录也可独立管理与点播）。
+/// 全平台统一读写 `storageURL`，由上层有界镜像在 tvOS 缓存回收或文件损坏时恢复，避免与标准 UserDefaults 域产生双轨冲突。
 public actor LocalNetworkSourceStore {
+    public static let legacyTVOSDefaultsKey = "Orbiray.networkSources"
+
     private let storageURL: URL?
     private var configs: [NetworkMediaSourceConfig] = []
 
     public init(storageURL: URL?) {
         self.storageURL = storageURL
-        #if os(tvOS)
-        if storageURL?.lastPathComponent == "network-sources.json",
-           let data = UserDefaults.standard.data(forKey: "Orbiray.networkSources"),
-           let saved = try? JSONDecoder().decode([NetworkMediaSourceConfig].self, from: data) {
-            configs = saved
-            return
-        }
-        #endif
         if let storageURL,
            let data = try? Data(contentsOf: storageURL),
            let decoded = try? JSONDecoder().decode([NetworkMediaSourceConfig].self, from: data) {
@@ -390,12 +385,6 @@ public actor LocalNetworkSourceStore {
 
     private func persist() throws {
         guard let storageURL else { return }
-        #if os(tvOS)
-        if storageURL.lastPathComponent == "network-sources.json" {
-            UserDefaults.standard.set(try JSONEncoder().encode(configs), forKey: "Orbiray.networkSources")
-            return
-        }
-        #endif
         let dir = storageURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()

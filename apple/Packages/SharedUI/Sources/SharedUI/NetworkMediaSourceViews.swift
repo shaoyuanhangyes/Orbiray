@@ -107,8 +107,13 @@ public struct NetworkSourceEditorSheet: View {
                             text: $rootPath
                         )
                         .autocorrectionDisabled()
-                    } else if protocolKind == .emby || protocolKind == .jellyfin {
-                        TextField(uiText("User ID（可选，留空自动识别）"), text: $remoteUserId)
+                    } else if protocolKind == .emby || protocolKind == .jellyfin || protocolKind == .plex {
+                        TextField(
+                            protocolKind == .plex
+                                ? uiText("账户标识 / User ID（可选，用于明确同步身份）", "Account / User ID (optional, for explicit sync identity)")
+                                : uiText("User ID（使用 API Token 同步时必填）", "User ID (required for API Token sync)"),
+                            text: $remoteUserId
+                        )
                             .autocorrectionDisabled()
                     }
                 }
@@ -263,17 +268,27 @@ public struct RemoteSourceBrowserView: View {
     public let onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)?
     public let onLoadSiblingPoster: ((VFSEntry) async -> Data?)?
     public let onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)?
-    public let onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)?
+    public let onLoadEpisodeStill: ((VFSEntry, Int, Int, String?, String?) async -> Data?)?
     public let onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)?
     public let onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)?
     public let onInvalidateMetadata: ((VFSEntry) async -> Void)?
+    public let isEntryWatched: ((VFSEntry) -> Bool)?
+    public let onToggleWatched: ((VFSEntry, Bool) -> Void)?
+    public let isEntryBookmarked: ((VFSEntry) -> Bool)?
+    public let onToggleBookmarked: ((VFSEntry, Bool) -> Void)?
+    public let isEntryFavorited: ((VFSEntry) -> Bool)?
+    public let onToggleFavorited: ((VFSEntry, Bool) -> Void)?
+    public let offlineStatus: ((VFSEntry) -> OfflineBadgeState?)?
+    public let onToggleOfflineDownload: ((VFSEntry) -> Void)?
 
     @State private var selectedEntry: VFSEntry?
     @State private var isAutoEnteredDetail: Bool = false
     @AppStorage("files.listMode") private var listMode = false
     @Environment(\.scanningArtwork) private var scanningArtwork
+    @Environment(\.directoryCacheVersion) private var directoryCacheVersion
     @State private var entryCardInfos: [String: FolderPosterCardInfo] = [:]
     @State private var editingMetadataEntry: VFSEntry?
+    @State private var refreshToken = 0
 
     public init(
         source: NetworkMediaSourceConfig,
@@ -291,10 +306,18 @@ public struct RemoteSourceBrowserView: View {
         onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)? = nil,
         onLoadSiblingPoster: ((VFSEntry) async -> Data?)? = nil,
         onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)? = nil,
-        onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)? = nil,
+        onLoadEpisodeStill: ((VFSEntry, Int, Int, String?, String?) async -> Data?)? = nil,
         onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)? = nil,
         onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)? = nil,
-        onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil
+        onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil,
+        isEntryWatched: ((VFSEntry) -> Bool)? = nil,
+        onToggleWatched: ((VFSEntry, Bool) -> Void)? = nil,
+        isEntryBookmarked: ((VFSEntry) -> Bool)? = nil,
+        onToggleBookmarked: ((VFSEntry, Bool) -> Void)? = nil,
+        isEntryFavorited: ((VFSEntry) -> Bool)? = nil,
+        onToggleFavorited: ((VFSEntry, Bool) -> Void)? = nil,
+        offlineStatus: ((VFSEntry) -> OfflineBadgeState?)? = nil,
+        onToggleOfflineDownload: ((VFSEntry) -> Void)? = nil
     ) {
         self.source = source
         self.breadcrumbs = breadcrumbs
@@ -315,6 +338,14 @@ public struct RemoteSourceBrowserView: View {
         self.onSearchMetadataCandidates = onSearchMetadataCandidates
         self.onApplyMetadataCandidate = onApplyMetadataCandidate
         self.onInvalidateMetadata = onInvalidateMetadata
+        self.isEntryWatched = isEntryWatched
+        self.onToggleWatched = onToggleWatched
+        self.isEntryBookmarked = isEntryBookmarked
+        self.onToggleBookmarked = onToggleBookmarked
+        self.isEntryFavorited = isEntryFavorited
+        self.onToggleFavorited = onToggleFavorited
+        self.offlineStatus = offlineStatus
+        self.onToggleOfflineDownload = onToggleOfflineDownload
     }
 
     @ViewBuilder private func metadataActions(_ entry: VFSEntry) -> some View {
@@ -356,11 +387,11 @@ public struct RemoteSourceBrowserView: View {
                     folderTitle: breadcrumbs.last?.title ?? source.name,
                     onBack: {
                         let shouldPopDir = isAutoEnteredDetail
-                        selectedEntry = nil
-                        isAutoEnteredDetail = false
                         if shouldPopDir && breadcrumbs.count > 1 {
                             onNavigateUp()
                         }
+                        selectedEntry = nil
+                        isAutoEnteredDetail = false
                     },
                     onPlay: { chosen in
                         onPlayEntry(chosen)
@@ -369,8 +400,27 @@ public struct RemoteSourceBrowserView: View {
                     onLoadSiblingPoster: onLoadSiblingPoster,
                     onLoadEpisodeStill: onLoadEpisodeStill,
                     onSearchMetadataCandidates: onSearchMetadataCandidates,
-                    onApplyMetadataCandidate: onApplyMetadataCandidate,
-                    onInvalidateMetadata: onInvalidateMetadata
+                    onApplyMetadataCandidate: { candidate, target in
+                        let updated = await onApplyMetadataCandidate?(candidate, target)
+                        if let updated {
+                            entryCardInfos[target.relativePath] = FolderPosterCardInfo(
+                                posterData: updated.posterData ?? updated.backdropData,
+                                year: updated.year,
+                                displayTitle: updated.displayTitle, originalTitle: updated.originalTitle
+                            )
+                            refreshToken &+= 1
+                        }
+                        return updated
+                    },
+                    onInvalidateMetadata: onInvalidateMetadata,
+                    isEntryWatched: isEntryWatched,
+                    onToggleWatched: onToggleWatched,
+                    initialBookmarked: isEntryBookmarked?(entry) ?? false,
+                    onToggleBookmarked: onToggleBookmarked.map { handler in { value in handler(entry, value) } },
+                    initialFavorited: isEntryFavorited?(entry) ?? false,
+                    onToggleFavorited: onToggleFavorited.map { handler in { value in handler(entry, value) } },
+                    offlineStatus: offlineStatus,
+                    onToggleOfflineDownload: onToggleOfflineDownload
                 )
             }
         }
@@ -388,6 +438,7 @@ public struct RemoteSourceBrowserView: View {
                             year: updated.year,
                             displayTitle: updated.displayTitle, originalTitle: updated.originalTitle
                         )
+                        refreshToken &+= 1
                     }
                     guard updated != nil else { return false }
                     editingMetadataEntry = nil
@@ -457,7 +508,7 @@ public struct RemoteSourceBrowserView: View {
                 .padding(.top, 12)
             }
 
-            if isLoading {
+            if isLoading && displayEntries.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text(uiText("正在连接并读取远端目录…"))
@@ -492,15 +543,16 @@ public struct RemoteSourceBrowserView: View {
                                 }
                             }
                             .contextMenu { metadataActions(entry) }
-                            .task(id: entry.relativePath + (scanningArtwork ? "#scan" : "#ready")) {
-                                guard entryCardInfos[entry.relativePath]?.posterData == nil else { return }
+                            .task(id: "\(entry.relativePath)#\(scanningArtwork ? "scan" : "ready")#\(directoryCacheVersion)#\(refreshToken)#\(selectedEntry == nil ? "grid" : "detail")") {
+                                guard selectedEntry == nil, entryCardInfos[entry.relativePath]?.posterData == nil else { return }
                                 if let infoLoader = onLoadCardInfo {
                                     let previous = entryCardInfos[entry.relativePath]
                                     let info = await infoLoader(entry)
-                                    guard !Task.isCancelled, entryCardInfos[entry.relativePath] == previous else { return }
+                                    guard !Task.isCancelled, selectedEntry == nil, entryCardInfos[entry.relativePath] == previous else { return }
                                     entryCardInfos[entry.relativePath] = info
                                 } else if let loader = onLoadSiblingPoster,
                                           let data = await loader(entry) {
+                                    guard !Task.isCancelled, selectedEntry == nil else { return }
                                     entryCardInfos[entry.relativePath] = FolderPosterCardInfo(posterData: data)
                                 }
                             }
@@ -561,7 +613,12 @@ public struct RemoteSourceBrowserView: View {
         }
         .modifier(DirectoryStyle(title: breadcrumbs.last?.title ?? source.name,
                                  back: breadcrumbs.count > 1 ? onNavigateUp : onClose,
-                                 root: breadcrumbs.count > 1 ? onClose : nil, refresh: onRefresh))
+                                 root: breadcrumbs.count > 1 ? onClose : nil,
+                                 refresh: {
+                                     entryCardInfos.removeAll()
+                                     refreshToken &+= 1
+                                     onRefresh()
+                                 }))
     }
 }
 
@@ -574,16 +631,99 @@ public enum FolderPosterGridHelper {
         "deleted scenes", "trailers", "artwork", "extrafanart", "extrathumbs"
     ]
 
-    /// 判断目录是否为「仅含 1 部影片」或「仅含一整季电视剧」的叶子媒体目录；若是，返回应展示详情的主视频。
-    /// 若目录下包含其他媒体子文件夹，或包含多部独立非剧集影片，则返回 `nil`（判定为普通分类/收纳文件夹，不参与刮削）。
-    public static func autoDetailPrimaryVideo(in entries: [VFSEntry]) -> VFSEntry? {
-        let meaningfulSubdirs = entries.filter { entry in
+    /// 返回目录下有意义的子目录（排除隐藏目录、系统目录及字幕/花絮等辅助目录）。
+    public static func meaningfulSubdirectories(in entries: [VFSEntry]) -> [VFSEntry] {
+        entries.filter { entry in
             guard entry.isDirectory else { return false }
             let lower = entry.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if lower.hasPrefix(".") || lower.hasPrefix("@") { return false }
             if ignorableAuxiliaryDirNames.contains(lower) { return false }
             return true
         }
+    }
+
+    /// 沿单子目录链向下递归查找唯一主视频（支持深层嵌套的电影/剧集目录，如 `剧名/修复版/001.mkv` 或 `A/B/movie.mkv`）。
+    /// 当任一层出现多个有意义的子目录、或出现多部非剧集独立影片时返回 `nil`（保持合集/分类文件夹不被刮削）。
+    public static func resolveDeepPrimaryVideo(
+        in entries: [VFSEntry],
+        maxDepth: Int = 6,
+        listChildren: (String) async -> [VFSEntry]?
+    ) async -> VFSEntry? {
+        var currentEntries = entries
+        var depth = 0
+        while depth < maxDepth {
+            guard !Task.isCancelled else { return nil }
+            if let direct = autoDetailPrimaryVideo(in: currentEntries) {
+                return direct
+            }
+            let videos = currentEntries.filter { !$0.isDirectory && $0.isPlayableVideo }
+            guard videos.isEmpty else { return nil }
+            let subdirs = meaningfulSubdirectories(in: currentEntries)
+            guard subdirs.count == 1 else { return nil }
+            guard let next = await listChildren(subdirs[0].relativePath), !Task.isCancelled else { return nil }
+            currentEntries = next
+            depth += 1
+        }
+        return autoDetailPrimaryVideo(in: currentEntries)
+    }
+
+    private static let categoryFolderNames: Set<String> = [
+        "anime", "film", "films", "movie", "movies", "tv", "tv series", "tv shows",
+        "series", "drama", "documentary", "documentaries", "video", "videos",
+        "动漫", "动画", "番剧", "电影", "电视剧", "剧集", "纪录片", "综艺"
+    ]
+
+    /// 仅用于海报网格视图：将「多季电视剧文件夹」或「电影合集文件夹」（如 `MCU`、`Mission.Impossible`、`Breaking.Bad`）
+    /// 递归平铺展开到外层网格，直到遇到「单一影片/一整季电视剧」叶子目录或直接视频文件为止。
+    /// 顶级分类目录（如 `Anime`、`Film`、`TV series`）及列表/文件夹视图不受影响，始终保持原始目录层级。
+    public static func flattenMultiSeasonFolders(
+        in entries: [VFSEntry],
+        maxDepth: Int = 3,
+        listChildren: (String) async -> [VFSEntry]?
+    ) async -> [VFSEntry] {
+        var result: [VFSEntry] = []
+        for entry in entries {
+            let lowerName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard entry.isDirectory,
+                  !categoryFolderNames.contains(lowerName),
+                  maxDepth > 0,
+                  !Task.isCancelled,
+                  let children = await listChildren(entry.relativePath) else {
+                result.append(entry)
+                continue
+            }
+            // 本身已是「单一影片/一整季电视剧」叶子目录 -> 作为一张海报卡片保留
+            if autoDetailPrimaryVideo(in: children) != nil {
+                result.append(entry)
+                continue
+            }
+            let videos = children.filter { !$0.isDirectory && $0.isPlayableVideo }
+            let subdirs = meaningfulSubdirectories(in: children)
+            guard !videos.isEmpty || !subdirs.isEmpty else {
+                result.append(entry)
+                continue
+            }
+            // 优先展开全季目录并按季号排序
+            if videos.isEmpty && subdirs.count >= 2 && subdirs.allSatisfy({ TMDBMetadataCacheService.explicitSeason(in: $0.name) != nil }) {
+                let sorted = subdirs.sorted {
+                    let ls = TMDBMetadataCacheService.explicitSeason(in: $0.name) ?? Int.max
+                    let rs = TMDBMetadataCacheService.explicitSeason(in: $1.name) ?? Int.max
+                    if ls != rs { return ls < rs }
+                    return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                }
+                result.append(contentsOf: sorted)
+            } else {
+                let expanded = await flattenMultiSeasonFolders(in: subdirs + videos, maxDepth: maxDepth - 1, listChildren: listChildren)
+                result.append(contentsOf: expanded)
+            }
+        }
+        return result
+    }
+
+    /// 判断目录是否为「仅含 1 部影片」或「仅含一整季电视剧」的叶子媒体目录；若是，返回应展示详情的主视频。
+    /// 若目录下包含其他媒体子文件夹，或包含多部独立非剧集影片，则返回 `nil`（判定为普通分类/收纳文件夹，不参与刮削）。
+    public static func autoDetailPrimaryVideo(in entries: [VFSEntry]) -> VFSEntry? {
+        let meaningfulSubdirs = meaningfulSubdirectories(in: entries)
         guard meaningfulSubdirs.isEmpty else { return nil }
 
         let videos = entries.filter { !$0.isDirectory && $0.isPlayableVideo }
@@ -591,19 +731,34 @@ public enum FolderPosterGridHelper {
         if videos.count == 1 {
             return videos[0]
         }
-        // 多集目录：若大部分视频文件名含季/集特征（S01E01 / E01 / 第01集 / EP01），视为一整季电视剧
-        let episodeMatches = videos.filter { VideoFilenameMetadataParser.extractSeasonEpisode(from: $0) != nil }
-        if episodeMatches.count * 2 >= videos.count {
-            let sorted = videos.sorted { lhs, rhs in
-                let lse = VideoFilenameMetadataParser.extractSeasonEpisode(from: lhs)
-                let rse = VideoFilenameMetadataParser.extractSeasonEpisode(from: rhs)
-                if let l = lse, let r = rse {
-                    if l.season != r.season { return l.season < r.season }
-                    if l.episode != r.episode { return l.episode < r.episode }
-                }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        // 多集目录：单趟 O(N) 解析季集号并找最小首集，避免 O(N log N) 正则排序拖慢长剧集文件夹进入。
+        var episodeCount = 0
+        var best: (entry: VFSEntry, se: (season: Int, episode: Int)?)?
+        for video in videos {
+            let se = VideoFilenameMetadataParser.extractSeasonEpisode(from: video)
+            if se != nil { episodeCount += 1 }
+            if let current = best {
+                let isBetter: Bool = {
+                    switch (se, current.se) {
+                    case let (l?, r?):
+                        if l.season != r.season { return l.season < r.season }
+                        if l.episode != r.episode { return l.episode < r.episode }
+                        return video.name.localizedStandardCompare(current.entry.name) == .orderedAscending
+                    case (_?, nil):
+                        return true
+                    case (nil, _?):
+                        return false
+                    default:
+                        return video.name.localizedStandardCompare(current.entry.name) == .orderedAscending
+                    }
+                }()
+                if isBetter { best = (video, se) }
+            } else {
+                best = (video, se)
             }
-            return sorted.first
+        }
+        if episodeCount * 2 >= videos.count {
+            return best?.entry
         }
         // 多部独立电影放在同一文件夹 -> 视为合集文件夹，不对应单一影片
         return nil
@@ -670,12 +825,12 @@ public struct FolderPosterCard: View {
             FileStyle.cover(entry.isDirectory ? "folder" : "film",
                             image: isPlainCollectionFolder ? nil : cardInfo?.posterData.flatMap { decodeImage(from: $0) })
             MediaTitleLabel(title: cleanTitle).foregroundStyle(.white)
-                .frame(minHeight: 28)
-            if !isPlainCollectionFolder {
-                Text(cardInfo?.needsReview == true ? uiText("待确认") : subtitleText)
-                    .font(.caption).foregroundStyle(cardInfo?.needsReview == true ? Color.orange : Color.secondary)
-                    .lineLimit(1)
-            }
+                .frame(minHeight: 28, alignment: .top)
+            Text(isPlainCollectionFolder ? " " : (cardInfo?.needsReview == true ? uiText("待确认") : subtitleText))
+                .font(.caption)
+                .foregroundStyle(cardInfo?.needsReview == true ? Color.orange : Color.secondary)
+                .lineLimit(1)
+                .opacity(isPlainCollectionFolder ? 0 : 1)
         }
     }
 

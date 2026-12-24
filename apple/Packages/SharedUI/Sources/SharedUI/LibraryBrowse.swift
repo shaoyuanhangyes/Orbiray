@@ -2,18 +2,77 @@ import CorePlayer
 import SwiftUI
 
 private struct PosterTile: View {
-    let item: GalleryTitle
-    let open: (GalleryTitle) -> Void
+    let item: GalleryDisplayItem
+    let unwatchedCount: Int
+    let progress: Double?
+    let bookmarked: Bool
+    let favorited: Bool
+    let open: (GallerySelection) -> Void
+
+    init(
+        item: GalleryDisplayItem,
+        unwatchedCount: Int = 0,
+        progress: Double? = nil,
+        bookmarked: Bool = false,
+        favorited: Bool = false,
+        open: @escaping (GallerySelection) -> Void
+    ) {
+        self.item = item
+        self.unwatchedCount = unwatchedCount
+        self.progress = progress
+        self.bookmarked = bookmarked
+        self.favorited = favorited
+        self.open = open
+    }
 
     var body: some View {
-        Button { open(item) } label: {
+        Button { open(item.selection) } label: {
             VStack(alignment: .leading, spacing: 5) {
                 Color.clear.aspectRatio(2/3, contentMode: .fit)
                     .overlay { LocalPosterImage(fileURL: item.poster) }
+                    .overlay(alignment: .topLeading) {
+                        if favorited || bookmarked {
+                            HStack(spacing: 3) {
+                                if favorited {
+                                    Image(systemName: "star.fill")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.yellow)
+                                        .padding(4)
+                                        .background(.black.opacity(0.55), in: Circle())
+                                }
+                                if bookmarked {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(Color.orbirayAccent)
+                                        .padding(4)
+                                        .background(.black.opacity(0.55), in: Circle())
+                                }
+                            }
+                            .padding(6)
+                        }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if item.isSeries, unwatchedCount > 0 {
+                            Text("\(unwatchedCount)")
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orbirayAccent, in: Capsule())
+                                .padding(6)
+                        }
+                    }
+                    .overlay(alignment: .bottomLeading) {
+                        if let progress, progress > 0 {
+                            GeometryReader { g in
+                                Color.orbirayAccent.frame(width: g.size.width * min(progress, 1))
+                            }.frame(height: 4).background(.black.opacity(0.5))
+                        }
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 15))
                     .overlay(RoundedRectangle(cornerRadius: 15).stroke(.white.opacity(0.13)))
-                MediaTitleLabel(title: item.title)
-                Text(item.year ?? (item.isSeries ? uiText("电视剧") : uiText("电影"))).font(.caption).foregroundStyle(.secondary)
+                MediaTitleLabel(title: item.title.title)
+                Text(item.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .foregroundStyle(.white)
         }
@@ -24,12 +83,32 @@ private struct PosterTile: View {
 }
 
 public struct LibraryResults: View {
-    public let items: [GalleryTitle]
-    public let open: (GalleryTitle) -> Void
-    public init(items: [GalleryTitle], open: @escaping (GalleryTitle) -> Void) {
+    public let items: [GalleryDisplayItem]
+    public let watching: [String: Double]
+    public let unwatchedCounts: [String: Int]
+    public let bookmarkedIDs: Set<String>
+    public let favoritedIDs: Set<String>
+    public let isObscured: Bool
+    public let open: (GallerySelection) -> Void
+
+    public init(
+        items: [GalleryDisplayItem],
+        watching: [String: Double] = [:],
+        unwatchedCounts: [String: Int] = [:],
+        bookmarkedIDs: Set<String> = [],
+        favoritedIDs: Set<String> = [],
+        isObscured: Bool = false,
+        open: @escaping (GallerySelection) -> Void
+    ) {
         self.items = items
+        self.watching = watching
+        self.unwatchedCounts = unwatchedCounts
+        self.bookmarkedIDs = bookmarkedIDs
+        self.favoritedIDs = favoritedIDs
+        self.isObscured = isObscured
         self.open = open
     }
+
     public var body: some View {
         #if os(tvOS)
         let width: CGFloat = 240
@@ -38,30 +117,82 @@ public struct LibraryResults: View {
         #endif
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: 14)], spacing: 22) {
-                ForEach(items) { PosterTile(item: $0, open: open) }
+                ForEach(items) { item in
+                    let count: Int = {
+                        guard item.isSeries else { return 0 }
+                        if let exact = unwatchedCounts[item.id] { return exact }
+                        if item.title.seasons.count == 1, let total = unwatchedCounts[item.title.id] { return total }
+                        return 0
+                    }()
+                    PosterTile(
+                        item: item,
+                        unwatchedCount: count,
+                        progress: watching[item.id] ?? (item.season == nil ? watching[item.title.id] : nil),
+                        bookmarked: bookmarkedIDs.contains(item.title.id),
+                        favorited: favoritedIDs.contains(item.title.id),
+                        open: open
+                    )
+                }
             }.padding()
             if items.isEmpty { Text(uiText("没有匹配的影片")).foregroundStyle(.secondary).padding() }
-        }.background(.black).environment(\.colorScheme, .dark)
+        }
+        .modifier(OptionalVerticalScrollPreserver(isObscured: isObscured))
+        .background(.black).environment(\.colorScheme, .dark)
     }
 }
 
 #if os(iOS)
+public enum PhoneHomeCollectionRoute: Hashable, Sendable {
+    case all(title: String)
+    case watchlist(title: String)
+    case favorites(title: String)
+    case movies(title: String)
+    case shows(title: String)
+    case genre(name: String)
+
+    var navigationTitle: String {
+        switch self {
+        case .all(let t), .watchlist(let t), .favorites(let t), .movies(let t), .shows(let t): return t
+        case .genre(let name): return name
+        }
+    }
+}
+
 public struct PhoneHome: View {
     let items: [GalleryTitle]
     let watching: [String: Double]
+    let watchingSeasons: [String: Int]
+    let seasonWatching: [String: Double]
+    let unwatchedCounts: [String: Int]
+    let seasonUnwatchedCounts: [String: Int]
+    let bookmarkedIDs: Set<String>
+    let favoritedIDs: Set<String>
+    let isObscured: Bool
     let scanning: Bool
     let error: String?
-    let open: (GalleryTitle) -> Void
-    let play: (GalleryTitle) -> Void
+    let open: (GallerySelection) -> Void
+    let play: (GallerySelection) -> Void
     let files: () -> Void
     let refresh: () -> Void
     @AppStorage("home.sort") private var sort = 0
 
-    public init(items: [GalleryTitle], watching: [String: Double], scanning: Bool, error: String?,
-                open: @escaping (GalleryTitle) -> Void, play: @escaping (GalleryTitle) -> Void,
+    public init(items: [GalleryTitle], watching: [String: Double],
+                watchingSeasons: [String: Int] = [:], seasonWatching: [String: Double] = [:],
+                unwatchedCounts: [String: Int] = [:], seasonUnwatchedCounts: [String: Int] = [:],
+                bookmarkedIDs: Set<String> = [], favoritedIDs: Set<String> = [],
+                isObscured: Bool = false,
+                scanning: Bool, error: String?,
+                open: @escaping (GallerySelection) -> Void, play: @escaping (GallerySelection) -> Void,
                 files: @escaping () -> Void, refresh: @escaping () -> Void) {
         self.items = items
         self.watching = watching
+        self.watchingSeasons = watchingSeasons
+        self.seasonWatching = seasonWatching
+        self.unwatchedCounts = unwatchedCounts
+        self.seasonUnwatchedCounts = seasonUnwatchedCounts
+        self.bookmarkedIDs = bookmarkedIDs
+        self.favoritedIDs = favoritedIDs
+        self.isObscured = isObscured
         self.scanning = scanning
         self.error = error
         self.open = open
@@ -70,58 +201,148 @@ public struct PhoneHome: View {
         self.refresh = refresh
     }
 
-    private var ordered: [GalleryTitle] {
+    private func unwatchedCount(for item: GalleryDisplayItem) -> Int {
+        guard item.isSeries else { return 0 }
+        if let exact = seasonUnwatchedCounts[item.id] { return exact }
+        if item.title.seasons.count == 1, let total = unwatchedCounts[item.title.id] { return total }
+        return 0
+    }
+
+    private var orderedDisplayItems: [GalleryDisplayItem] {
+        let visibleTitles = items.filter {
+            $0.poster != nil || watching[$0.id] != nil || bookmarkedIDs.contains($0.id) || favoritedIDs.contains($0.id)
+        }
+        let expanded = GalleryDisplayItem.expand(visibleTitles)
         switch sort {
-        case 1: return items.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        case 2: return items.sorted { ($0.year ?? "") > ($1.year ?? "") }
-        default: return items
+        case 1:
+            return expanded.sorted { lhs, rhs in
+                let cmp = lhs.title.title.localizedStandardCompare(rhs.title.title)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return (lhs.season ?? -1) < (rhs.season ?? -1)
+            }
+        case 2:
+            return expanded.sorted { lhs, rhs in
+                let ly = lhs.year ?? lhs.title.year ?? ""
+                let ry = rhs.year ?? rhs.title.year ?? ""
+                if ly != ry { return ly > ry }
+                let cmp = lhs.title.title.localizedStandardCompare(rhs.title.title)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return (lhs.season ?? -1) < (rhs.season ?? -1)
+            }
+        default:
+            return expanded
         }
     }
 
-    private func section(_ title: String, _ list: [GalleryTitle]) -> some View {
+    private func resultsView(_ list: [GalleryDisplayItem]) -> LibraryResults {
+        LibraryResults(
+            items: list,
+            watching: seasonWatching,
+            unwatchedCounts: seasonUnwatchedCounts,
+            bookmarkedIDs: bookmarkedIDs,
+            favoritedIDs: favoritedIDs,
+            open: open
+        )
+    }
+
+    private func posterTile(_ item: GalleryDisplayItem) -> PosterTile {
+        PosterTile(
+            item: item,
+            unwatchedCount: unwatchedCount(for: item),
+            progress: seasonWatching[item.id] ?? (item.season == nil ? watching[item.title.id] : nil),
+            bookmarked: bookmarkedIDs.contains(item.title.id),
+            favorited: favoritedIDs.contains(item.title.id),
+            open: open
+        )
+    }
+
+    private func items(for route: PhoneHomeCollectionRoute, in list: [GalleryDisplayItem]) -> [GalleryDisplayItem] {
+        switch route {
+        case .all: return list
+        case .watchlist: return list.filter { bookmarkedIDs.contains($0.title.id) }
+        case .favorites: return list.filter { favoritedIDs.contains($0.title.id) }
+        case .movies: return list.filter { !$0.isSeries }
+        case .shows: return list.filter(\.isSeries)
+        case .genre(let name): return list.filter { !$0.isSeries && $0.title.genres.contains(name) }
+        }
+    }
+
+    private func section(_ title: String, route: PhoneHomeCollectionRoute) -> some View {
         HStack {
             Text(title).font(.title3.bold())
             Spacer()
-            NavigationLink(uiText("查看全部")) {
-                LibraryResults(items: list, open: open).navigationTitle(title)
-            }.font(.subheadline).foregroundStyle(.orange)
+            NavigationLink(uiText("查看全部"), value: route)
+                .font(.subheadline).foregroundStyle(Color.orbirayAccent)
         }.padding(.horizontal, 20)
     }
 
-    private func hero(_ item: GalleryTitle) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func hero(_ item: GalleryDisplayItem, showProgress: Double?) -> some View {
+        let count = unwatchedCount(for: item)
+        let titleID = item.title.id
+        let playSelection = showProgress != nil ? GallerySelection(title: item.title, season: nil) : item.selection
+        return VStack(alignment: .leading, spacing: 6) {
             Color.clear.aspectRatio(16/9, contentMode: .fit)
                 .overlay {
-                    Button { open(item) } label: {
+                    Button { open(item.selection) } label: {
                         LocalPosterImage(fileURL: item.backdrop ?? item.poster)
                     }.buttonStyle(.plain)
                 }
                 .overlay {
-                    Button { play(item) } label: {
+                    Button { play(playSelection) } label: {
                         Image(systemName: "play.fill").font(.title2).padding(.leading, 3)
                             .frame(width: 52, height: 52).background(.black.opacity(0.32), in: Circle())
                             .overlay(Circle().stroke(.white, lineWidth: 3))
-                    }.buttonStyle(.plain).accessibilityLabel(uiText("播放") + item.title)
+                    }.buttonStyle(.plain).accessibilityLabel(uiText("播放") + item.title.title)
+                }
+                .overlay(alignment: .topLeading) {
+                    if favoritedIDs.contains(titleID) || bookmarkedIDs.contains(titleID) {
+                        HStack(spacing: 4) {
+                            if favoritedIDs.contains(titleID) {
+                                Image(systemName: "star.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.yellow)
+                                    .padding(4)
+                                    .background(.black.opacity(0.55), in: Circle())
+                            }
+                            if bookmarkedIDs.contains(titleID) {
+                                Image(systemName: "bookmark.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.orbirayAccent)
+                                    .padding(4)
+                                    .background(.black.opacity(0.55), in: Circle())
+                            }
+                        }
+                        .padding(8)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if item.isSeries, count > 0 {
+                        Text("\(count)")
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.orbirayAccent, in: Capsule())
+                            .padding(8)
+                    }
                 }
                 .overlay(alignment: .bottom) {
-                    if let value = watching[item.id] {
-                        GeometryReader { g in Color.orange.frame(width: g.size.width * value) }.frame(height: 4)
+                    if let value = showProgress {
+                        GeometryReader { g in Color.orbirayAccent.frame(width: g.size.width * value) }.frame(height: 4)
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 18)).contentShape(Rectangle())
-            Button { open(item) } label: {
+            Button { open(item.selection) } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    MediaTitleLabel(title: item.title)
-                    Text(item.year ?? (item.isSeries ? uiText("电视剧") : uiText("电影"))).font(.subheadline).foregroundStyle(.secondary)
+                    MediaTitleLabel(title: item.title.title)
+                    Text(item.caption).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
             }.buttonStyle(.plain)
         }.containerRelativeFrame(.horizontal) { length, _ in min(480, length * 0.75) }
     }
 
-    private func collection(_ name: String, _ icon: String, _ colors: [Color], _ list: [GalleryTitle]) -> some View {
-        NavigationLink {
-            LibraryResults(items: list, open: open).navigationTitle(name)
-        } label: {
+    private func collection(_ name: String, _ icon: String, _ colors: [Color], route: PhoneHomeCollectionRoute) -> some View {
+        NavigationLink(value: route) {
             VStack(alignment: .leading, spacing: 6) {
                 LinearGradient(colors: colors, startPoint: .bottomLeading, endPoint: .topTrailing)
                     .frame(width: 142, height: 76)
@@ -138,17 +359,15 @@ public struct PhoneHome: View {
         }.contentMargins(.horizontal, 20, for: .scrollContent).scrollTargetBehavior(.viewAligned)
     }
 
-    private func genres(_ movies: [GalleryTitle]) -> some View {
-        let names = Set(movies.flatMap(\.genres)).sorted()
+    private func genres(_ movies: [GalleryDisplayItem]) -> some View {
+        let names = Set(movies.flatMap { $0.title.genres }).sorted()
         return Group {
             if !names.isEmpty {
-                section(uiText("电影类型"), movies)
+                section(uiText("电影类型"), route: .movies(title: uiText("电影类型")))
                 row {
                     ForEach(Array(names.enumerated()), id: \.element) { i, name in
-                        let matches = movies.filter { $0.genres.contains(name) }
-                        NavigationLink {
-                            LibraryResults(items: matches, open: open).navigationTitle(name)
-                        } label: {
+                        let matches = movies.filter { $0.title.genres.contains(name) }
+                        NavigationLink(value: PhoneHomeCollectionRoute.genre(name: name)) {
                             Color.black.frame(width: 302, height: 136)
                                 .overlay { LocalPosterImage(fileURL: matches.first?.backdrop ?? matches.first?.poster) }
                                 .overlay(LinearGradient(colors: i.isMultiple(of: 2) ? [.indigo,.pink,.orange] : [.blue,.teal,.purple], startPoint: .leading, endPoint: .trailing).opacity(0.66))
@@ -162,12 +381,26 @@ public struct PhoneHome: View {
     }
 
     public var body: some View {
-        let list = ordered
+        let visibleTitles = items.filter {
+            $0.poster != nil || watching[$0.id] != nil || bookmarkedIDs.contains($0.id) || favoritedIDs.contains($0.id)
+        }
+        let list = orderedDisplayItems
+        let hasUnscrapedOnly = !items.isEmpty && list.isEmpty
         let movies = list.filter { !$0.isSeries }
         let shows = list.filter(\.isSeries)
-        let featured = list.filter { watching[$0.id] != nil } + list.filter { watching[$0.id] == nil }
+        let heroWatching: [(GalleryDisplayItem, Double?)] = visibleTitles.compactMap { show in
+            guard let progress = watching[show.id] else { return nil }
+            let activeSeason = show.isSeries ? (watchingSeasons[show.id] ?? show.seasonNumbers.first) : nil
+            return (GalleryDisplayItem(title: show, season: activeSeason), progress)
+        }
+        let heroOther: [(GalleryDisplayItem, Double?)] = visibleTitles.compactMap { show in
+            guard watching[show.id] == nil else { return nil }
+            let firstSeason = show.isSeries ? show.seasonNumbers.first : nil
+            return (GalleryDisplayItem(title: show, season: firstSeason), nil)
+        }
+        let featured = heroWatching + heroOther
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 15) {
+            VStack(alignment: .leading, spacing: 15) {
                 if let error {
                     Button { files() } label: { Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2) }.padding(.horizontal, 20)
                 }
@@ -175,30 +408,55 @@ public struct PhoneHome: View {
                     if scanning { ProgressView(uiText("正在扫描文件来源…")).frame(maxWidth: .infinity).padding(.top, 100) }
                     else {
                         ContentUnavailableView {
-                            Label(uiText("添加文件来源"), systemImage: "folder.badge.plus")
+                            Label(hasUnscrapedOnly ? uiText("暂无已刮削海报") : uiText("添加文件来源"),
+                                  systemImage: hasUnscrapedOnly ? "photo.on.rectangle.angled" : "folder.badge.plus")
                         } description: {
-                            Text(uiText("在「文件」中添加文件夹或网络共享，影片海报会自动出现在这里。"))
+                            Text(hasUnscrapedOnly
+                                 ? uiText("已扫描到媒体文件，可在「文件」中检查或手动匹配海报。")
+                                 : uiText("在「文件」中添加文件夹或网络共享，影片海报会自动出现在这里。"))
                         } actions: {
                             Button(uiText("前往文件"), action: files).buttonStyle(.borderedProminent)
                         }.padding(.top, 72)
                     }
                 } else {
-                    row { ForEach(featured.prefix(16)) { hero($0) } }
-                    section(uiText("收藏夹"), list)
+                    let watchlist = list.filter { bookmarkedIDs.contains($0.title.id) }
+                    let favorites = list.filter { favoritedIDs.contains($0.title.id) }
+                    row { ForEach(featured.prefix(16), id: \.0.id) { pair in hero(pair.0, showProgress: pair.1) } }
+                    section(uiText("收藏夹"), route: .all(title: uiText("收藏夹")))
                     row {
-                        collection(uiText("媒体库"), "play.rectangle.on.rectangle", [.red,.orange], list)
-                        collection(uiText("电影"), "movieclapper", [.blue,.cyan], movies)
-                        collection(uiText("电视剧"), "tv", [.pink,.purple], shows)
+                        collection(uiText("媒体库"), "play.rectangle.on.rectangle", [.red,.orange], route: .all(title: uiText("媒体库")))
+                        if !watchlist.isEmpty {
+                            collection(uiText("待看清单", "Watchlist"), "bookmark.fill", [.orange,.yellow], route: .watchlist(title: uiText("待看清单", "Watchlist")))
+                        }
+                        if !favorites.isEmpty {
+                            collection(uiText("我的收藏", "Favorites"), "star.fill", [.yellow,.pink], route: .favorites(title: uiText("我的收藏", "Favorites")))
+                        }
+                        collection(uiText("电影"), "movieclapper", [.blue,.cyan], route: .movies(title: uiText("电影")))
+                        collection(uiText("电视剧"), "tv", [.pink,.purple], route: .shows(title: uiText("电视剧")))
                     }
-                    section(sort == 0 ? uiText("最近添加") : uiText("媒体库"), list)
-                    row { ForEach(list.prefix(24)) { PosterTile(item: $0, open: open).frame(width: 92) } }
+                    if !watchlist.isEmpty {
+                        section(uiText("待看清单", "Watchlist"), route: .watchlist(title: uiText("待看清单", "Watchlist")))
+                        row { ForEach(watchlist.prefix(16)) { posterTile($0).frame(width: 96) } }
+                    }
+                    if !favorites.isEmpty {
+                        section(uiText("我的收藏", "Favorites"), route: .favorites(title: uiText("我的收藏", "Favorites")))
+                        row { ForEach(favorites.prefix(16)) { posterTile($0).frame(width: 96) } }
+                    }
+                    let recentTitle = sort == 0 ? uiText("最近添加") : uiText("媒体库")
+                    section(recentTitle, route: .all(title: recentTitle))
+                    row { ForEach(list.prefix(24)) { posterTile($0).frame(width: 92) } }
                     genres(movies)
                     if !shows.isEmpty {
-                        section(uiText("电视剧"), shows)
-                        row { ForEach(shows.prefix(16)) { PosterTile(item: $0, open: open).frame(width: 104) } }
+                        section(uiText("电视剧"), route: .shows(title: uiText("电视剧")))
+                        row { ForEach(shows.prefix(24)) { posterTile($0).frame(width: 104) } }
                     }
                 }
             }.padding(.bottom, 28)
+        }
+        .modifier(OptionalVerticalScrollPreserver(isObscured: isObscured))
+        .navigationDestination(for: PhoneHomeCollectionRoute.self) { route in
+            resultsView(items(for: route, in: orderedDisplayItems))
+                .navigationTitle(route.navigationTitle)
         }
         .background(Color.black.ignoresSafeArea()).navigationTitle(uiText("主屏幕")).navigationBarTitleDisplayMode(.large)
         .toolbar {

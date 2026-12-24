@@ -41,7 +41,7 @@ public actor WebDAVFileHandle: VFSFileHandle {
             req.setValue(v, forHTTPHeaderField: k)
         }
 
-        let (data, response) = try await session.data(for: req)
+        let (asyncBytes, response) = try await session.bytes(for: req)
         if isClosed { throw VFSError.closed }
         if cancelEpoch != epoch || Task.isCancelled { throw VFSError.cancelled }
 
@@ -57,10 +57,72 @@ public actor WebDAVFileHandle: VFSFileHandle {
             }
             throw VFSError.connectionFailed("WebDAV Range read failed (HTTP \(http.statusCode))")
         }
-        if http.statusCode == 200, offset > 0 {
-            let start = Int(offset)
-            guard start < data.count else { return Data() }
-            return data.subdata(in: start..<min(start + Int(clamped), data.count))
+        guard http.statusCode == 206 else {
+            // 服务端忽略 Range 返回 200/其他 2xx：绝不将整片缓冲进内存，立即取消读取并明确报错
+            asyncBytes.task.cancel()
+            throw VFSError.unsupported("WebDAV server ignored Range request (HTTP \(http.statusCode))")
+        }
+
+        // 严格校验 206 Content-Range：必须存在、格式合法、起止与请求匹配、总长合法且实际返回字节数一致
+        guard let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+              let parsedRange = WebDAVVFS.parseContentRange(contentRange) else {
+            asyncBytes.task.cancel()
+            throw VFSError.connectionFailed("WebDAV 206 missing or invalid Content-Range")
+        }
+        let expectedEnd = offset + clamped - 1
+        guard parsedRange.start == offset,
+              parsedRange.end == expectedEnd,
+              parsedRange.total >= parsedRange.end + 1,
+              (length == 0 || parsedRange.total == length) else {
+            asyncBytes.task.cancel()
+            throw VFSError.connectionFailed(
+                "WebDAV 206 Content-Range mismatch (expected \(offset)-\(expectedEnd)/\(length), got \(parsedRange.start)-\(parsedRange.end)/\(parsedRange.total))"
+            )
+        }
+
+        // 校验 Content-Length（若存在必须与请求的 targetCount 严格一致）
+        let targetCount = Int(clamped)
+        if let contentLengthStr = http.value(forHTTPHeaderField: "Content-Length"),
+           let contentLength = Int(contentLengthStr.trimmingCharacters(in: .whitespaces)),
+           contentLength != targetCount {
+            asyncBytes.task.cancel()
+            throw VFSError.connectionFailed("WebDAV 206 Content-Length mismatch (expected \(targetCount), got \(contentLength))")
+        }
+
+        // 按 64 KiB 块批量拷贝，避免逐字节 append 与逐字节 actor 状态检查的吞吐瓶颈
+        var data = Data()
+        data.reserveCapacity(targetCount)
+        var chunk = [UInt8]()
+        let chunkCap = 64 * 1024
+        chunk.reserveCapacity(min(targetCount, chunkCap))
+
+        for try await byte in asyncBytes {
+            if data.count + chunk.count >= targetCount {
+                // 收到超过请求长度的多余字节，严格拒绝而不是静默截断
+                asyncBytes.task.cancel()
+                throw VFSError.connectionFailed("WebDAV 206 body exceeds requested length (\(targetCount) bytes)")
+            }
+            chunk.append(byte)
+            if chunk.count >= chunkCap {
+                if isClosed {
+                    asyncBytes.task.cancel()
+                    throw VFSError.closed
+                }
+                if cancelEpoch != epoch || Task.isCancelled {
+                    asyncBytes.task.cancel()
+                    throw VFSError.cancelled
+                }
+                data.append(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        if !chunk.isEmpty {
+            if isClosed { throw VFSError.closed }
+            if cancelEpoch != epoch || Task.isCancelled { throw VFSError.cancelled }
+            data.append(contentsOf: chunk)
+        }
+        guard data.count == targetCount else {
+            throw VFSError.connectionFailed("WebDAV 206 truncated body (expected \(targetCount) bytes, got \(data.count))")
         }
         return data
     }
@@ -219,25 +281,115 @@ public actor WebDAVVFS: VFSFileSystem {
         guard let http = response as? HTTPURLResponse else {
             throw VFSError.connectionFailed("Invalid WebDAV HEAD response")
         }
-        guard (200...299).contains(http.statusCode) else {
-            if http.statusCode == 401 || http.statusCode == 403 {
-                throw VFSError.permissionDenied("WebDAV 认证失败（HTTP \(http.statusCode)）")
-            }
-            if http.statusCode == 404 {
-                throw VFSError.notFound(relativePath)
-            }
-            throw VFSError.connectionFailed("WebDAV HEAD failed (HTTP \(http.statusCode))")
+
+        let name = URL(fileURLWithPath: normalized).lastPathComponent
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw VFSError.permissionDenied("WebDAV 认证失败（HTTP \(http.statusCode)）")
+        }
+        if http.statusCode == 404 {
+            throw VFSError.notFound(relativePath)
         }
 
-        let size = http.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) ?? 0
-        let name = URL(fileURLWithPath: normalized).lastPathComponent
-        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? VFSMimeType.forFilename(name)
+        // HEAD 成功且带有效 Content-Length 时直接返回
+        if (200...299).contains(http.statusCode),
+           let size = http.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init),
+           size > 0 {
+            let mime = http.value(forHTTPHeaderField: "Content-Type") ?? VFSMimeType.forFilename(name)
+            return VFSEntry(
+                name: name,
+                relativePath: normalized,
+                isDirectory: false,
+                size: size,
+                contentType: mime
+            )
+        }
+
+        // HEAD 405 或缺少有效 Content-Length 时，改用 GET Range: bytes=0-0 探测文件总长度与随机读能力
+        if http.statusCode == 405 || (200...299).contains(http.statusCode) {
+            return try await probeStatWithRangeGET(url: url, normalized: normalized, name: name, fallbackMime: http.value(forHTTPHeaderField: "Content-Type"))
+        }
+
+        throw VFSError.connectionFailed("WebDAV HEAD failed (HTTP \(http.statusCode))")
+    }
+
+    private func probeStatWithRangeGET(url: URL, normalized: String, name: String, fallbackMime: String?) async throws -> VFSEntry {
+        var rangeReq = URLRequest(url: url)
+        rangeReq.httpMethod = "GET"
+        rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        for (k, v) in headers {
+            rangeReq.setValue(v, forHTTPHeaderField: k)
+        }
+
+        let (asyncBytes, response) = try await session.bytes(for: rangeReq)
+        defer { asyncBytes.task.cancel() }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid WebDAV Range probe response")
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw VFSError.permissionDenied("WebDAV 认证失败（HTTP \(http.statusCode)）")
+        }
+        if http.statusCode == 404 {
+            throw VFSError.notFound(normalized)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw VFSError.connectionFailed("WebDAV Range probe failed (HTTP \(http.statusCode))")
+        }
+        guard http.statusCode == 206,
+              let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+              let parsed = Self.parseContentRange(contentRange),
+              parsed.start == 0,
+              parsed.total > 0 else {
+            throw VFSError.unsupported("WebDAV server does not support Range requests or valid Content-Range (HTTP \(http.statusCode))")
+        }
+
+        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? fallbackMime ?? VFSMimeType.forFilename(name)
         return VFSEntry(
             name: name,
             relativePath: normalized,
             isDirectory: false,
-            size: size,
+            size: parsed.total,
             contentType: mime
+        )
+    }
+
+    /// 解析 `Content-Range: bytes <start>-<end>/<total>`。
+    public static func parseContentRange(_ header: String) -> (start: UInt64, end: UInt64, total: UInt64)? {
+        let trimmed = header.trimmingCharacters(in: .whitespaces)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+        let spec = trimmed.dropFirst(6)
+        let parts = spec.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2,
+              let total = UInt64(parts[1].trimmingCharacters(in: .whitespaces)),
+              total > 0 else {
+            return nil
+        }
+        let rangeParts = parts[0].split(separator: "-", maxSplits: 1)
+        guard rangeParts.count == 2,
+              let start = UInt64(rangeParts[0].trimmingCharacters(in: .whitespaces)),
+              let end = UInt64(rangeParts[1].trimmingCharacters(in: .whitespaces)),
+              start <= end else {
+            return nil
+        }
+        return (start, end, total)
+    }
+
+    /// 普通播放准备阶段专用：仅发一次 `GET Range: bytes=0-0` 探测随机读能力与总长度，避免重复 `HEAD`。
+    /// - 401/403 抛出 `permissionDenied`（不回退）
+    /// - 404 抛出 `notFound`（不回退）
+    /// - 5xx 等服务端错误抛出 `connectionFailed`（不回退）
+    /// - 200 / 无效 Content-Range 抛出 `unsupported`（供上层安全回退带鉴权直连）
+    public func openFileWithRangeProbe(at relativePath: String) async throws -> any VFSFileHandle {
+        let normalized = try Self.normalizeDAVPath(relativePath)
+        let url = try resolveURL(for: normalized, isDirectory: false)
+        let name = URL(fileURLWithPath: normalized).lastPathComponent
+        let info = try await probeStatWithRangeGET(url: url, normalized: normalized, name: name, fallbackMime: nil)
+        return WebDAVFileHandle(
+            url: url,
+            length: info.size,
+            contentType: info.contentType,
+            headers: headers,
+            session: session
         )
     }
 

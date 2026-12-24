@@ -325,6 +325,10 @@ public final class MPVBackend: PlayerProtocol {
     }
 
     public func load(url: URL, startPosition: Double = 0, headers: [String: String]? = nil) async throws {
+        try await load(url: url, startPosition: startPosition, headers: headers, container: url.pathExtension)
+    }
+
+    func load(url: URL, startPosition: Double, headers: [String: String]?, container: String) async throws {
         stopClockPolling()
         loadRevision &+= 1
         let revision = loadRevision
@@ -338,22 +342,15 @@ public final class MPVBackend: PlayerProtocol {
             guard revision == loadRevision else { throw CancellationError() }
             try Task.checkCancellation()
             var options = configuration
-            let matroska = url.pathExtension.lowercased() == "mkv"
+            let matroska = container == "mkv" || url.pathExtension.lowercased() == "mkv"
             let high10 = #"(?i)(?:hi10p|(?:[hx]\.?264|avc)[ ._\-]*10[ ._\-]*bit)"#
             if matroska && url.lastPathComponent.range(of: high10, options: .regularExpression) != nil {
                 options.hwdec = "no"
             }
             try driver.configure(options)
-            let metadata: MPVLoadedMetadata
-            do {
-                metadata = try await driver.load(url: url, startPosition: startPosition, headers: headers)
-            } catch PlayerError.loadFailed where matroska && options.hwdec != "no" {
-                guard revision == loadRevision else { throw CancellationError() }
-                try Task.checkCancellation()
-                options.hwdec = "no"
-                try driver.configure(options)
-                metadata = try await driver.load(url: url, startPosition: startPosition, headers: headers)
-            }
+            // libmpv handles hardware decode errors within this stream. Reopening
+            // on a generic load failure would replay network and authorization errors.
+            let metadata = try await driver.load(url: url, startPosition: startPosition, headers: headers)
             guard revision == loadRevision else { throw CancellationError() }
             duration = metadata.duration
             if let liveTime = driver.queryCurrentTime(), liveTime.isFinite, liveTime >= 0 {
@@ -376,6 +373,7 @@ public final class MPVBackend: PlayerProtocol {
 
     public func play() {
         guard isAvailable else { return }
+        PlaybackAudioSession.activateForMoviePlayback()
         driver.setPaused(false)
         state = .playing
         startClockPolling()

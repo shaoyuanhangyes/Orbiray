@@ -1,5 +1,8 @@
 import CorePlayer
 import SwiftUI
+#if os(macOS)
+import AVKit
+#endif
 
 /// macOS Infuse 风格极简播放 HUD：
 /// - 顶部完全无文件名栏，保持纯画面（悬停仅显示系统窗口按钮）
@@ -15,9 +18,12 @@ public struct MacHUD: View {
     public var onPictureInPicture: (() -> Void)?
     public var onToggleFullScreen: (() -> Void)?
     public var onLoadExternalSubtitle: (() -> Void)?
+    public var onSearchOnlineSubtitle: (() -> Void)?
 
     @State private var isScrubbing = false
     @State private var scrubPosition: Double = 0
+    @State private var scrubThumbnail: CGImage?
+    @State private var scrubThumbnailTask: Task<Void, Never>?
     @State private var localSettings = false
     private var settingsVisible: Binding<Bool>?
     private var showSettingsPopover: Bool { settingsVisible?.wrappedValue ?? localSettings }
@@ -31,7 +37,8 @@ public struct MacHUD: View {
         settingsVisible: Binding<Bool>? = nil,
         onPictureInPicture: (() -> Void)? = nil,
         onToggleFullScreen: (() -> Void)? = nil,
-        onLoadExternalSubtitle: (() -> Void)? = nil
+        onLoadExternalSubtitle: (() -> Void)? = nil,
+        onSearchOnlineSubtitle: (() -> Void)? = nil
     ) {
         self.onPictureInPicture = onPictureInPicture
         self.settingsVisible = settingsVisible
@@ -40,6 +47,7 @@ public struct MacHUD: View {
         self.isFullScreen = isFullScreen
         self.onToggleFullScreen = onToggleFullScreen
         self.onLoadExternalSubtitle = onLoadExternalSubtitle
+        self.onSearchOnlineSubtitle = onSearchOnlineSubtitle
         _ = title
     }
 
@@ -148,7 +156,8 @@ public struct MacHUD: View {
                             .sheet(isPresented: settingsVisible ?? $localSettings) {
                                 TrackAndDelayPanel(
                                     controller: controller,
-                                    onLoadExternalSubtitle: onLoadExternalSubtitle
+                                    onLoadExternalSubtitle: onLoadExternalSubtitle,
+                                    onSearchOnlineSubtitle: onSearchOnlineSubtitle
                                 )
                                 .padding()
                             }
@@ -156,12 +165,21 @@ public struct MacHUD: View {
                             .popover(isPresented: settingsVisible ?? $localSettings) {
                                 ScrollView { TrackAndDelayPanel(
                                     controller: controller,
-                                    onLoadExternalSubtitle: onLoadExternalSubtitle
+                                    onLoadExternalSubtitle: onLoadExternalSubtitle,
+                                    onSearchOnlineSubtitle: onSearchOnlineSubtitle
                                 )
                                 .padding() }.frame(width: 340, height: 420)
                             }
                             #endif
 
+                            #if os(macOS)
+                            if controller.activeBackendType == .avPlayer,
+                               let player = controller.avBackend.displayLayer?.player {
+                                MacRoutePickerButton(player: player)
+                                    .frame(width: 24, height: 22)
+                                    .help(uiText("隔空播放", "AirPlay"))
+                            }
+                            #endif
                             if let onPictureInPicture {
                                 Button(action: onPictureInPicture) {
                                     Image(systemName: "pip.enter").frame(width: 22, height: 22)
@@ -197,6 +215,14 @@ public struct MacHUD: View {
                                 get: { isScrubbing ? scrubPosition : controller.currentTime },
                                 set: { newVal in
                                     scrubPosition = newVal
+                                    if isScrubbing, let url = controller.currentMediaURL {
+                                        scrubThumbnailTask?.cancel()
+                                        scrubThumbnailTask = Task {
+                                            let img = await controller.thumbnailGenerator.thumbnail(for: url, at: newVal)
+                                            guard !Task.isCancelled else { return }
+                                            scrubThumbnail = img
+                                        }
+                                    }
                                     if !isScrubbing {
                                         controller.seek(to: newVal, exact: false)
                                     }
@@ -207,12 +233,20 @@ public struct MacHUD: View {
                                 isScrubbing = editing
                                 visibility.isInteractionLocked = editing || showSettingsPopover
                                 if !editing {
+                                    scrubThumbnailTask?.cancel()
+                                    scrubThumbnail = nil
                                     controller.seek(to: scrubPosition, exact: true)
                                 }
                                 visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
                             }
                         )
                         .controlSize(.small)
+                        .overlay(alignment: .top) {
+                            if isScrubbing {
+                                ScrubThumbnailOverlay(image: scrubThumbnail, seconds: scrubPosition)
+                                    .offset(y: -118)
+                            }
+                        }
                         #endif
 
                         Button {
@@ -260,13 +294,16 @@ public struct MacHUD: View {
 public struct TrackAndDelayPanel: View {
     @ObservedObject public var controller: PlayerSessionController
     public var onLoadExternalSubtitle: (() -> Void)?
+    public var onSearchOnlineSubtitle: (() -> Void)?
 
     public init(
         controller: PlayerSessionController,
-        onLoadExternalSubtitle: (() -> Void)? = nil
+        onLoadExternalSubtitle: (() -> Void)? = nil,
+        onSearchOnlineSubtitle: (() -> Void)? = nil
     ) {
         self.controller = controller
         self.onLoadExternalSubtitle = onLoadExternalSubtitle
+        self.onSearchOnlineSubtitle = onSearchOnlineSubtitle
     }
 
     public var body: some View {
@@ -287,18 +324,30 @@ public struct TrackAndDelayPanel: View {
 
             Divider()
 
-            SubtitleControls(controller: controller, onLoadExternalSubtitle: onLoadExternalSubtitle)
-
-            HStack {
-                Text(uiText("音频延迟"))
-                    .font(.caption)
-                Spacer()
-                Button("-0.1s") { controller.setAudioDelay(controller.audioDelay - 0.1) }
-                Text(String(format: "%+.1fs", controller.audioDelay))
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 48)
-                Button("+0.1s") { controller.setAudioDelay(controller.audioDelay + 0.1) }
-            }
+            SubtitleControls(
+                controller: controller,
+                onLoadExternalSubtitle: onLoadExternalSubtitle,
+                onSearchOnlineSubtitle: onSearchOnlineSubtitle
+            )
         }
     }
 }
+
+#if os(macOS)
+private struct MacRoutePickerButton: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.player = player
+        picker.isRoutePickerButtonBordered = false
+        return picker
+    }
+
+    func updateNSView(_ nsView: AVRoutePickerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+    }
+}
+#endif

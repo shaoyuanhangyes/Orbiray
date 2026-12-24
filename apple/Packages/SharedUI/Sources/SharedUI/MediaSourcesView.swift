@@ -62,10 +62,18 @@ public struct MediaSourcesView: View {
     public let onLoadRemoteEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)?
     public let onLoadSiblingPoster: ((VFSEntry) async -> Data?)?
     public let onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)?
-    public let onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)?
+    public let onLoadEpisodeStill: ((VFSEntry, Int, Int, String?, String?) async -> Data?)?
     public let onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)?
     public let onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)?
     public let onInvalidateMetadata: ((VFSEntry) async -> Void)?
+    public let isRemoteEntryWatched: ((VFSEntry) -> Bool)?
+    public let onToggleRemoteWatched: ((VFSEntry, Bool) -> Void)?
+    public let isRemoteEntryBookmarked: ((VFSEntry) -> Bool)?
+    public let onToggleRemoteBookmarked: ((VFSEntry, Bool) -> Void)?
+    public let isRemoteEntryFavorited: ((VFSEntry) -> Bool)?
+    public let onToggleRemoteFavorited: ((VFSEntry, Bool) -> Void)?
+    public let remoteOfflineStatus: ((VFSEntry) -> OfflineBadgeState?)?
+    public let onToggleRemoteOfflineDownload: ((VFSEntry) -> Void)?
 
     @State private var isPresentingEditor = false
     @State private var editingNetworkSource: NetworkMediaSourceConfig?
@@ -102,10 +110,18 @@ public struct MediaSourcesView: View {
         onLoadRemoteEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)? = nil,
         onLoadSiblingPoster: ((VFSEntry) async -> Data?)? = nil,
         onLoadCardInfo: ((VFSEntry) async -> FolderPosterCardInfo)? = nil,
-        onLoadEpisodeStill: ((VFSEntry, Int, Int, String?) async -> Data?)? = nil,
+        onLoadEpisodeStill: ((VFSEntry, Int, Int, String?, String?) async -> Data?)? = nil,
         onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)? = nil,
         onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)? = nil,
-        onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil
+        onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil,
+        isRemoteEntryWatched: ((VFSEntry) -> Bool)? = nil,
+        onToggleRemoteWatched: ((VFSEntry, Bool) -> Void)? = nil,
+        isRemoteEntryBookmarked: ((VFSEntry) -> Bool)? = nil,
+        onToggleRemoteBookmarked: ((VFSEntry, Bool) -> Void)? = nil,
+        isRemoteEntryFavorited: ((VFSEntry) -> Bool)? = nil,
+        onToggleRemoteFavorited: ((VFSEntry, Bool) -> Void)? = nil,
+        remoteOfflineStatus: ((VFSEntry) -> OfflineBadgeState?)? = nil,
+        onToggleRemoteOfflineDownload: ((VFSEntry) -> Void)? = nil
     ) {
         self.sources = sources
         self.networkSources = networkSources
@@ -142,6 +158,14 @@ public struct MediaSourcesView: View {
         self.onSearchMetadataCandidates = onSearchMetadataCandidates
         self.onApplyMetadataCandidate = onApplyMetadataCandidate
         self.onInvalidateMetadata = onInvalidateMetadata
+        self.isRemoteEntryWatched = isRemoteEntryWatched
+        self.onToggleRemoteWatched = onToggleRemoteWatched
+        self.isRemoteEntryBookmarked = isRemoteEntryBookmarked
+        self.onToggleRemoteBookmarked = onToggleRemoteBookmarked
+        self.isRemoteEntryFavorited = isRemoteEntryFavorited
+        self.onToggleRemoteFavorited = onToggleRemoteFavorited
+        self.remoteOfflineStatus = remoteOfflineStatus
+        self.onToggleRemoteOfflineDownload = onToggleRemoteOfflineDownload
     }
 
     private func connect(_ source: NetworkMediaSourceConfig) {
@@ -178,7 +202,15 @@ public struct MediaSourcesView: View {
                     onLoadEpisodeStill: onLoadEpisodeStill,
                     onSearchMetadataCandidates: onSearchMetadataCandidates,
                     onApplyMetadataCandidate: onApplyMetadataCandidate,
-                    onInvalidateMetadata: onInvalidateMetadata
+                    onInvalidateMetadata: onInvalidateMetadata,
+                    isEntryWatched: isRemoteEntryWatched,
+                    onToggleWatched: onToggleRemoteWatched,
+                    isEntryBookmarked: isRemoteEntryBookmarked,
+                    onToggleBookmarked: onToggleRemoteBookmarked,
+                    isEntryFavorited: isRemoteEntryFavorited,
+                    onToggleFavorited: onToggleRemoteFavorited,
+                    offlineStatus: remoteOfflineStatus,
+                    onToggleOfflineDownload: onToggleRemoteOfflineDownload
                 )
             } else {
                 sourceManagementList
@@ -277,10 +309,10 @@ public struct MediaSourcesView: View {
                 }.fixedSize().accessibilityLabel(uiText("管理") + source.name)
             }
             if scanningNetworkSourceIDs.contains(source.id) {
-                Text(uiText("后台更新媒体库中")).font(.caption).foregroundStyle(.orange)
+                Text(uiText("后台更新媒体库中")).font(.caption).foregroundStyle(Color.orbirayAccent)
             } else if let summary = networkScanSummaries[source.id], summary.contains("\n") {
                 Button(uiText("部分目录未读取 · 查看")) { scanReport = summary }
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(Color.orbirayAccent)
             }
         }
     }
@@ -412,7 +444,7 @@ public struct MediaSourcesView: View {
                         .disabled(locations.isEmpty)
                 } label: { Label(uiText("更多"), systemImage: "ellipsis") }
                 Button { showAdd = true } label: { Label(uiText("新增文件来源"), systemImage: "plus") }
-                    .tint(.orange).buttonStyle(.borderedProminent)
+                    .tint(Color.orbirayAccent).buttonStyle(.borderedProminent)
             }
         }
         #endif
@@ -451,7 +483,7 @@ enum FileStyle {
         return GridItem(.adaptive(minimum: minimum), spacing: 15)
     }
 
-    static func cover(_ symbol: String, compact: Bool = false, image: Image? = nil) -> some View {
+    @MainActor static func cover(_ symbol: String, compact: Bool = false, image: Image? = nil) -> some View {
         Color(white: 0.135)
             .aspectRatio(compact ? 1 : 2/3, contentMode: .fit)
             .frame(width: compact ? 58 : nil)
@@ -460,7 +492,7 @@ enum FileStyle {
                     image.resizable().scaledToFill()
                 } else {
                     Image(systemName: symbol)
-                        .font(.system(size: compact ? 25 : 40, weight: .medium)).foregroundStyle(.orange)
+                        .font(.system(size: compact ? 25 : 40, weight: .medium)).foregroundStyle(Color.orbirayAccent)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -500,7 +532,7 @@ struct DirectoryStyle: ViewModifier {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.black.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
-        .tint(.orange)
+        .tint(Color.orbirayAccent)
         #if !os(tvOS)
         .navigationTitle(title)
         .toolbar {
@@ -618,9 +650,18 @@ private struct ArtworkRefreshKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct DirectoryCacheVersionKey: EnvironmentKey {
+    static let defaultValue = 0
+}
+
 public extension EnvironmentValues {
     var scanningArtwork: Bool {
         get { self[ArtworkRefreshKey.self] }
         set { self[ArtworkRefreshKey.self] = newValue }
+    }
+
+    var directoryCacheVersion: Int {
+        get { self[DirectoryCacheVersionKey.self] }
+        set { self[DirectoryCacheVersionKey.self] = newValue }
     }
 }

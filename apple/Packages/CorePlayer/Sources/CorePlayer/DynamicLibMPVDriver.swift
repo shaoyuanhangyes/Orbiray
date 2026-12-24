@@ -240,6 +240,9 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     }
 
     public private(set) var tuning = PlaybackTuning()
+    private var adaptiveBuffer = AdaptiveBufferController(initialMiB: 64, minMiB: 32, maxMiB: 256)
+    private var lastBufferAdjustAt: Date = .distantPast
+    private var isCurrentMediaRemote: Bool = false
     #if os(macOS)
     private let display = PlaybackDisplay()
     public private(set) var matchingRefresh = false
@@ -499,6 +502,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         guard let sym = symbols else {
             throw PlayerError.dynamicBackendUnavailable(unavailableReason ?? "Unavailable")
         }
+        PlaybackAudioSession.activateForMoviePlayback()
         #if os(macOS)
         matchRefresh(false)
         #endif
@@ -538,7 +542,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             UserDefaults.standard.string(forKey: "Orbiray.decoder." + $0) != "software"
         }.joined(separator: ",")
         _ = setOption(ctx, sym: sym, key: "hwdec-codecs", value: allowed.isEmpty ? "none" : allowed)
-        _ = setOption(ctx, sym: sym, key: "hwdec-software-fallback", value: "3")
+        _ = setOption(ctx, sym: sym, key: "hwdec-software-fallback", value: "1")
         // Negotiate PCM with the active audio device. Do not force encoded passthrough.
         _ = setOption(ctx, sym: sym, key: "audio-channels", value: "auto")
         hdrEnabled = configuration.enableHDR
@@ -568,7 +572,20 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         _ = setOption(ctx, sym: sym, key: "embeddedfonts", value: "yes")
         _ = setOption(ctx, sym: sym, key: "keep-open", value: "yes")
         _ = setOption(ctx, sym: sym, key: "cache", value: "yes")
+        let initialBuffer = AdaptiveBufferController(initialMiB: 64, minMiB: 32, maxMiB: 256)
         _ = setOption(ctx, sym: sym, key: "demuxer-readahead-secs", value: String(Int(configuration.cacheSeconds)))
+        _ = setOption(ctx, sym: sym, key: "demuxer-max-bytes", value: "\(initialBuffer.currentMiB)MiB")
+        _ = setOption(ctx, sym: sym, key: "demuxer-max-back-bytes", value: "\(initialBuffer.backMiB)MiB")
+        _ = setOption(ctx, sym: sym, key: "demuxer-lavf-probesize", value: "1048576")
+        _ = setOption(ctx, sym: sym, key: "demuxer-lavf-analyzeduration", value: "1.5")
+        _ = setOption(ctx, sym: sym, key: "cache-pause-wait", value: "0.2")
+        _ = setOption(ctx, sym: sym, key: "initial-audio-sync", value: "yes")
+        // 持久化 gpu-next/MoltenVK 着色器缓存，显著缩短冷启动出画耗时，避免每次重新编译着色器导致先声后画
+        if let cachesRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let shaderCacheDir = cachesRoot.appendingPathComponent("Orbiray/mpv-shaders", isDirectory: true)
+            try? FileManager.default.createDirectory(at: shaderCacheDir, withIntermediateDirectories: true)
+            _ = setOption(ctx, sym: sym, key: "gpu-shader-cache-dir", value: shaderCacheDir.path)
+        }
         _ = setOption(ctx, sym: sym, key: "terminal", value: "no")
 
         if headlessMode {
@@ -604,6 +621,9 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     }
 
     public func load(url: URL, startPosition: Double, headers: [String: String]?) async throws -> MPVLoadedMetadata {
+        isCurrentMediaRemote = !url.isFileURL
+        adaptiveBuffer = AdaptiveBufferController(initialMiB: 64, minMiB: 32, maxMiB: 256)
+        lastBufferAdjustAt = .distantPast
         guard let sym = symbols, let ctx = mpvHandle else {
             throw PlayerError.dynamicBackendUnavailable(unavailableReason ?? "MPV not configured")
         }
@@ -633,8 +653,9 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             throw PlayerError.loadFailed("mpv loadfile failed (\(rc)): \(errorDescription(rc, sym: sym))")
         }
 
-        // 轮询事件队列直至 FILE_LOADED 或当前条目的 END_FILE/超时
-        let deadline = Date().addingTimeInterval(15.0)
+        // 轮询事件队列直至 FILE_LOADED 或当前条目的 END_FILE/超时（网络流/大容量 BDRip 在移动端首包与字体解析较慢，给予更宽裕超时）
+        let timeoutSeconds: TimeInterval = url.isFileURL ? 20.0 : 45.0
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
         var loaded = false
         while Date() < deadline {
             try Task.checkCancellation()
@@ -697,6 +718,33 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     public func queryCurrentTime() -> Double? {
         guard let sym = symbols, let ctx = mpvHandle else { return nil }
         drainPendingEvents(ctx, sym: sym)
+        if isCurrentMediaRemote, Date().timeIntervalSince(lastBufferAdjustAt) >= 5.0 {
+            lastBufferAdjustAt = Date()
+            if let cached = getDoubleProperty(ctx, sym: sym, key: "demuxer-cache-duration"),
+               let stalledStr = getStringProperty(ctx, sym: sym, key: "paused-for-cache") {
+                let stalled = stalledStr == "yes"
+                let previousMiB = adaptiveBuffer.currentMiB
+                var candidate = adaptiveBuffer
+                let updatedMiB = candidate.update(cachedSeconds: cached, stalled: stalled)
+                if updatedMiB != previousMiB {
+                    let prevBackMiB = adaptiveBuffer.backMiB
+                    let okMax = setProperty(ctx, sym: sym, key: "demuxer-max-bytes", value: "\(updatedMiB)MiB")
+                    let okBack = setProperty(ctx, sym: sym, key: "demuxer-max-back-bytes", value: "\(candidate.backMiB)MiB")
+                    if okMax >= 0 && okBack >= 0 {
+                        adaptiveBuffer = candidate
+                    } else {
+                        if okMax >= 0 {
+                            _ = setProperty(ctx, sym: sym, key: "demuxer-max-bytes", value: "\(previousMiB)MiB")
+                        }
+                        if okBack >= 0 {
+                            _ = setProperty(ctx, sym: sym, key: "demuxer-max-back-bytes", value: "\(prevBackMiB)MiB")
+                        }
+                    }
+                } else {
+                    adaptiveBuffer = candidate
+                }
+            }
+        }
         if let pos = getDoubleProperty(ctx, sym: sym, key: "time-pos"), pos.isFinite, pos >= 0 {
             lastObservedTimePos = pos
             return pos

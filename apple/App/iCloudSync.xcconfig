@@ -1,0 +1,6 @@
+// 可选真实签名 iCloud 同步配置文件（覆盖 macOS / iOS / tvOS 三端共享 KVS 标识）。
+// 默认构建不引用本文件，避免未在 Apple Developer Portal 勾选 iCloud Key-Value Storage 时破坏默认签名。
+// 需要开启真实三端 iCloud 同步时，在 xcodebuild 命令行传入：
+//   -xcconfig apple/App/iCloudSync.xcconfig
+CODE_SIGN_ENTITLEMENTS = App/Orbiray-iCloud.entitlements
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) ORBIRAY_ICLOUD_SYNC_ENTITLED

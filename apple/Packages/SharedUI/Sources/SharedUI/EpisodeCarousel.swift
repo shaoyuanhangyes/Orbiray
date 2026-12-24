@@ -106,8 +106,17 @@ struct PagedShelf<Header: View, Content: View>: View {
                 .scrollTargetBehavior(.viewAligned)
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
                 .padding(.horizontal, inset)
-                .onChange(of: selected, initial: true) { _, id in
-                    if let id { proxy.scrollTo(id, anchor: .center) }
+                .onChange(of: selected, initial: true) { previous, id in
+                    guard let id else { return }
+                    // 首次挂载且默认就在第 1 集时无需同步触发 scrollTo；深集定位延迟一帧以免阻塞详情页入场动画。
+                    if previous == nil {
+                        guard id != ids.first else { return }
+                        Task { @MainActor in
+                            proxy.scrollTo(id, anchor: .center)
+                        }
+                    } else {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
                 }
             }
         }

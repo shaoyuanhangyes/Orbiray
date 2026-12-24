@@ -170,6 +170,45 @@ final class SharedUITests: XCTestCase {
         XCTAssertGreaterThan(stats.totalBytes, 0)
     }
 
+    func testConanTVRemasteredSubfolderUsesSeriesDirectoryTitle() {
+        let entry = VFSEntry(
+            name: "1071 工藤优作的推理秀（上集）.mkv",
+            relativePath: "Anime/名侦探柯南/柯南TV 修复版/1071 工藤优作的推理秀（上集）.mkv",
+            isDirectory: false,
+            size: 100,
+            modifiedAt: nil
+        )
+        let se = VideoFilenameMetadataParser.extractSeasonEpisode(from: entry)
+        XCTAssertEqual(se?.season, 1)
+        XCTAssertEqual(se?.episode, 1071)
+        XCTAssertEqual(
+            VideoFilenameMetadataParser.metadataFilename(for: entry),
+            "名侦探柯南.S01E1071.mkv"
+        )
+
+        let entry619 = VFSEntry(
+            name: "619集 福尔摩斯默示录 code break.mkv",
+            relativePath: "Anime/名侦探柯南/柯南TV 修复版/619集 福尔摩斯默示录 code break.mkv",
+            isDirectory: false,
+            size: 100,
+            modifiedAt: nil
+        )
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: entry619)?.episode, 619)
+        XCTAssertEqual(
+            VideoFilenameMetadataParser.metadataFilename(for: entry619),
+            "名侦探柯南.S01E619.mkv"
+        )
+
+        let coldWar1994 = VFSEntry(
+            name: "1994.Cold.War.mkv",
+            relativePath: "Movies/Cold War 1994/1994.Cold.War.mkv",
+            isDirectory: false,
+            size: 100,
+            modifiedAt: nil
+        )
+        XCTAssertNil(VideoFilenameMetadataParser.extractSeasonEpisode(from: coldWar1994))
+    }
+
     func testSeasonEpisodeParsingAndAirDateFormatting() {
         let se1 = VideoFilenameMetadataParser.extractSeasonEpisode(
             from: "Agatha.All.Along.S01E03.Through.Many.Miles.Of.Tricks.And.Trials.2160p.DSNP.WEB-DL.mkv"
@@ -262,7 +301,18 @@ final class SharedUITests: XCTestCase {
             episode: 1,
             stillURLString: nil
         )
-        XCTAssertEqual(cached, fakeStill)
+        XCTAssertNil(cached)
+        func read(_ cache: TMDBMetadataCacheService) async -> Data? {
+            await cache.resolveEpisodeStillData(forShowFilename: "Agatha.All.Along.S01E01.mkv",
+                season: 1, episode: 1, stillURLString: "https://example.test/still-s1e1.jpg")
+        }
+        let offline = await read(cold)
+        XCTAssertEqual(offline, fakeStill)
+        await cold.invalidateCache(for: "Agatha.All.Along.S01E01.mkv")
+        let memory = await read(cold)
+        let disk = await read(TMDBMetadataCacheService(cacheDirectory: tempRoot, urlSession: session))
+        XCTAssertNil(memory)
+        XCTAssertNil(disk)
     }
 
     func testMetadataTitleCleaningAndNumberOnlyFiles() {
@@ -776,5 +826,747 @@ extension SharedUITests {
         let titles = await cache.gallery(sources: [source])
         XCTAssertEqual(titles.count, 1)
         XCTAssertEqual(titles.first?.seasons[1]?.count, 3)
+    }
+
+    func testRemoveGallerySourcesPreservesValidAndPropagatesWriteFailure() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-gallery-prune-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let service = TMDBMetadataCacheService(cacheDirectory: tempRoot)
+
+        let keepSource = NetworkMediaSourceConfig(id: "local-1", name: "Local", protocolKind: .local, host: "", rootPath: "/movies")
+        let staleSource = NetworkMediaSourceConfig(id: "net-1", name: "Old", protocolKind: .webdav, host: "https://old.local", rootPath: "/old")
+        let keepKey = GalleryTitle.key(keepSource)
+        let staleKey = GalleryTitle.key(staleSource)
+
+        let entryKeep = VFSEntry(name: "Dune.2021.mkv", relativePath: "Dune.2021.mkv", isDirectory: false, size: 100)
+        let entryStale = VFSEntry(name: "Old.2020.mkv", relativePath: "Old.2020.mkv", isDirectory: false, size: 100)
+        try await service.rememberGallery(source: keepSource, files: [entryKeep], replaceAll: true)
+        try await service.rememberGallery(source: staleSource, files: [entryStale], replaceAll: true)
+
+        try await service.removeGallerySources(keeping: [keepKey])
+        let cold = TMDBMetadataCacheService(cacheDirectory: tempRoot)
+        let loaded = await cold.gallery(sources: [keepSource, staleSource])
+        XCTAssertEqual(Set(loaded.map(\.sourceKey)), [keepKey])
+
+        let raw = try Data(contentsOf: tempRoot.appendingPathComponent("gallery.json"))
+        let dict = try JSONDecoder().decode([String: [String: VFSEntry]].self, from: raw)
+        XCTAssertNotNil(dict[keepKey])
+        XCTAssertNil(dict[staleKey])
+    }
+
+    func testResolveDeepPrimaryVideoForNestedFolders() async {
+        let tree: [String: [VFSEntry]] = [
+            "名侦探柯南": [
+                VFSEntry(name: "柯南TV 修复版", relativePath: "名侦探柯南/柯南TV 修复版", isDirectory: true, size: 0)
+            ],
+            "名侦探柯南/柯南TV 修复版": [
+                VFSEntry(name: "002.mkv", relativePath: "名侦探柯南/柯南TV 修复版/002.mkv", isDirectory: false, size: 100),
+                VFSEntry(name: "001.mkv", relativePath: "名侦探柯南/柯南TV 修复版/001.mkv", isDirectory: false, size: 100)
+            ],
+            "Movie": [
+                VFSEntry(name: "1080p", relativePath: "Movie/1080p", isDirectory: true, size: 0)
+            ],
+            "Movie/1080p": [
+                VFSEntry(name: "Dune.2021.mkv", relativePath: "Movie/1080p/Dune.2021.mkv", isDirectory: false, size: 100)
+            ],
+            "Category": [
+                VFSEntry(name: "A", relativePath: "Category/A", isDirectory: true, size: 0),
+                VFSEntry(name: "B", relativePath: "Category/B", isDirectory: true, size: 0)
+            ],
+            "Mixed": [
+                VFSEntry(name: "Season 2", relativePath: "Mixed/Season 2", isDirectory: true, size: 0),
+                VFSEntry(name: "a.mkv", relativePath: "Mixed/a.mkv", isDirectory: false, size: 100)
+            ]
+        ]
+
+        let conan = await FolderPosterGridHelper.resolveDeepPrimaryVideo(in: tree["名侦探柯南"]!) { tree[$0] }
+        XCTAssertEqual(conan?.name, "001.mkv")
+
+        let movie = await FolderPosterGridHelper.resolveDeepPrimaryVideo(in: tree["Movie"]!) { tree[$0] }
+        XCTAssertEqual(movie?.name, "Dune.2021.mkv")
+
+        let category = await FolderPosterGridHelper.resolveDeepPrimaryVideo(in: tree["Category"]!) { tree[$0] }
+        XCTAssertNil(category)
+
+        let mixed = await FolderPosterGridHelper.resolveDeepPrimaryVideo(in: tree["Mixed"]!) { tree[$0] }
+        XCTAssertNil(mixed)
+    }
+
+    func testNarutoShippuudenBracketEpisodeParsing() {
+        let ep0 = "[Naruto Shippuuden][001][Chs Cht Jpn][x264 AAC][DVDRip][VFR].mkv"
+        let ep1 = "[Naruto_Shippuuden][276(56)][Chs_Cht_Jpn][x264_AAC][1280x720][VFR][1F5D411E].mkv"
+        let ep2 = "[Naruto_Shippuuden][541(321)][Chs_Cht_Jpn][x264_AAC][1280x720][F867D6FB].mkv"
+
+        let se0 = VideoFilenameMetadataParser.extractSeasonEpisode(from: ep0)
+        XCTAssertEqual(se0?.season, 1)
+        XCTAssertEqual(se0?.episode, 1)
+
+        let se1 = VideoFilenameMetadataParser.extractSeasonEpisode(from: ep1)
+        XCTAssertEqual(se1?.season, 1)
+        XCTAssertEqual(se1?.episode, 56)
+
+        let se2 = VideoFilenameMetadataParser.extractSeasonEpisode(from: ep2)
+        XCTAssertEqual(se2?.season, 1)
+        XCTAssertEqual(se2?.episode, 321)
+
+        let q0 = TMDBMetadataCacheService.extractSearchQuery(from: ep0)
+        XCTAssertEqual(q0.title, "Naruto Shippuuden")
+        XCTAssertTrue(q0.isTV)
+
+        let q2 = TMDBMetadataCacheService.extractSearchQuery(from: ep2)
+        XCTAssertEqual(q2.title, "Naruto Shippuuden")
+        XCTAssertTrue(q2.isTV)
+
+        let entries = [
+            VFSEntry(name: ep2, relativePath: "Naruto Shippuuden/296-311(516-531)/" + ep2, isDirectory: false, size: 100),
+            VFSEntry(name: ep1, relativePath: "Naruto Shippuuden/033-056(253-276)/" + ep1, isDirectory: false, size: 100)
+        ]
+        XCTAssertEqual(FolderPosterGridHelper.autoDetailPrimaryVideo(in: entries)?.name, ep1)
+
+        // 年份与无前导零分辨率方括号不应误判为剧集
+        XCTAssertNil(VideoFilenameMetadataParser.extractSeasonEpisode(from: "Movie [2024].mkv"))
+        XCTAssertNil(VideoFilenameMetadataParser.extractSeasonEpisode(from: "Movie [1080].mkv"))
+        XCTAssertFalse(TMDBMetadataCacheService.extractSearchQuery(from: "Movie [2024].mkv").isTV)
+        XCTAssertFalse(TMDBMetadataCacheService.extractSearchQuery(from: "Movie [1080].mkv").isTV)
+
+        // 前导零的真实第 480 / 720 集应正确识别
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: "[Show][0480].mkv")?.episode, 480)
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: "[Show][0720].mkv")?.episode, 720)
+
+        // 多英文括号时优先取剧名而非字幕组
+        let qGroup = TMDBMetadataCacheService.extractSearchQuery(from: "[Group][Naruto Shippuuden][001][Chs Cht Jpn][x264 AAC].mkv")
+        XCTAssertEqual(qGroup.title, "Naruto Shippuuden")
+        XCTAssertTrue(qGroup.isTV)
+    }
+
+    func testScopedManualBindingsIsolateSourcesAndPaths() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-scoped-bindings-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cacheDir = root.appendingPathComponent("metadata-cache", isDirectory: true)
+        let service = TMDBMetadataCacheService(cacheDirectory: cacheDir)
+
+        let sourceA = NetworkMediaSourceConfig(id: "src-a", name: "A", protocolKind: .smb, host: "a.invalid", rootPath: "/movies")
+        let sourceB = NetworkMediaSourceConfig(id: "src-b", name: "B", protocolKind: .smb, host: "b.invalid", rootPath: "/movies")
+        let keyA = GalleryTitle.key(sourceA)
+        let keyB = GalleryTitle.key(sourceB)
+
+        let candA = MetadataSearchCandidate(provider: .manual, remoteId: UUID().uuidString, mediaType: "movie", title: "Alpha", year: "2021")
+        let candB = MetadataSearchCandidate(provider: .manual, remoteId: UUID().uuidString, mediaType: "movie", title: "Beta", year: "2022")
+        let candPath2 = MetadataSearchCandidate(provider: .manual, remoteId: UUID().uuidString, mediaType: "movie", title: "Gamma", year: "2023")
+
+        // 两个不同源，同名同路径
+        let resA = await service.applyCandidate(candA, forFilename: "Same.2020.mkv", apiKey: nil, sourceKey: keyA, relativePath: "dir/Same.2020.mkv")
+        let resB = await service.applyCandidate(candB, forFilename: "Same.2020.mkv", apiKey: nil, sourceKey: keyB, relativePath: "dir/Same.2020.mkv")
+        // 同源不同路径，同名
+        let resA2 = await service.applyCandidate(candPath2, forFilename: "Same.2020.mkv", apiKey: nil, sourceKey: keyA, relativePath: "other/Same.2020.mkv")
+
+        XCTAssertEqual(resA?.displayTitle, "Alpha")
+        XCTAssertEqual(resB?.displayTitle, "Beta")
+        XCTAssertEqual(resA2?.displayTitle, "Gamma")
+
+        // 冷启动新实例验证持久化隔离
+        let cold = TMDBMetadataCacheService(cacheDirectory: cacheDir)
+        let readA = await cold.resolveCardInfo(for: "Same.2020.mkv", apiKey: nil, sourceKey: keyA, relativePath: "dir/Same.2020.mkv")
+        let readB = await cold.resolveCardInfo(for: "Same.2020.mkv", apiKey: nil, sourceKey: keyB, relativePath: "dir/Same.2020.mkv")
+        let readA2 = await cold.resolveCardInfo(for: "Same.2020.mkv", apiKey: nil, sourceKey: keyA, relativePath: "other/Same.2020.mkv")
+        XCTAssertEqual(readA.displayTitle, "Alpha")
+        XCTAssertEqual(readB.displayTitle, "Beta")
+        XCTAssertEqual(readA2.displayTitle, "Gamma")
+
+        // 验证 matches.json 仅写入 item- 作用域键，未写入全局键
+        let raw = try Data(contentsOf: cacheDir.appendingPathExtension("matches.json"))
+        let savedKeys = Set((try JSONSerialization.jsonObject(with: raw) as? [String: Any])?.keys.map { $0 } ?? [])
+        XCTAssertEqual(savedKeys.count, 3)
+        XCTAssertTrue(savedKeys.allSatisfy { $0.hasPrefix("item-") })
+    }
+
+    func testFlattenMultiSeasonFoldersExpandsBreakingBadSeasons() async {
+        let tvRoot = [
+            VFSEntry(name: "Breaking.Bad", relativePath: "TV series/Breaking.Bad", isDirectory: true, size: 0),
+            VFSEntry(name: "MixedShow", relativePath: "TV series/MixedShow", isDirectory: true, size: 0)
+        ]
+        let tree: [String: [VFSEntry]] = [
+            "TV series/Breaking.Bad": [
+                VFSEntry(name: "Breaking.Bad.S02", relativePath: "TV series/Breaking.Bad/S02", isDirectory: true, size: 0),
+                VFSEntry(name: "Breaking.Bad.S01", relativePath: "TV series/Breaking.Bad/S01", isDirectory: true, size: 0)
+            ],
+            "TV series/MixedShow": [
+                VFSEntry(name: "Season 1", relativePath: "TV series/MixedShow/Season 1", isDirectory: true, size: 0),
+                VFSEntry(name: "Extras", relativePath: "TV series/MixedShow/Extras", isDirectory: true, size: 0)
+            ]
+        ]
+
+        let flattened = await FolderPosterGridHelper.flattenMultiSeasonFolders(in: tvRoot) { tree[$0] }
+        XCTAssertEqual(flattened.map(\.name), ["Breaking.Bad.S01", "Breaking.Bad.S02", "Season 1"])
+
+        let filmRoot = [
+            VFSEntry(name: "MCU", relativePath: "Film/MCU", isDirectory: true, size: 0),
+            VFSEntry(name: "Green.Book.2018.mkv", relativePath: "Film/Green.Book.2018.mkv", isDirectory: false, size: 100)
+        ]
+        let filmTree: [String: [VFSEntry]] = [
+            "Film/MCU": [
+                VFSEntry(name: "Iron.Man.2008.mkv", relativePath: "Film/MCU/Iron.Man.2008.mkv", isDirectory: false, size: 100),
+                VFSEntry(name: "Thor.2011.mkv", relativePath: "Film/MCU/Thor.2011.mkv", isDirectory: false, size: 100)
+            ]
+        ]
+        let flatFilm = await FolderPosterGridHelper.flattenMultiSeasonFolders(in: filmRoot) { filmTree[$0] }
+        XCTAssertEqual(flatFilm.map(\.name), ["Iron.Man.2008.mkv", "Thor.2011.mkv", "Green.Book.2018.mkv"])
+    }
+
+    func testResolvedCacheLanguageDoesNotMapChineseToAuto() async {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-lang-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = TMDBMetadataCacheService(cacheDirectory: root)
+        let zh = await cache.resolvedCacheLanguage("zh-CN")
+        let en = await cache.resolvedCacheLanguage("en-US")
+        let enCN = await cache.resolvedCacheLanguage("en-CN")
+        XCTAssertEqual(zh, "zh-CN")
+        XCTAssertEqual(en, "en-US")
+        XCTAssertEqual(enCN, "en-US")
+    }
+
+    func testJapaneseEpisode1000AndBare12Parsing() {
+        let ep1000 = VideoFilenameMetadataParser.extractSeasonEpisode(from: "第1000話 「記念」(BDrip 1080p).mkv")
+        XCTAssertEqual(ep1000?.season, 1)
+        XCTAssertEqual(ep1000?.episode, 1000)
+
+        let bare12 = VideoFilenameMetadataParser.extractSeasonEpisode(from: "12話 決戦.mkv")
+        XCTAssertEqual(bare12?.season, 1)
+        XCTAssertEqual(bare12?.episode, 12)
+
+        let s2e12 = VideoFilenameMetadataParser.extractSeasonEpisode(from: "第2季第12話 終章.mkv")
+        XCTAssertEqual(s2e12?.season, 2)
+        XCTAssertEqual(s2e12?.episode, 12)
+
+        // Negative cases: totals and >4-digit numbers must not be parsed as bare episodes.
+        XCTAssertNil(VideoFilenameMetadataParser.extractSeasonEpisode(from: "全55集 合集.mkv"))
+        XCTAssertNil(VideoFilenameMetadataParser.extractSeasonEpisode(from: "共12集 完结.mkv"))
+        XCTAssertNil(VideoFilenameMetadataParser.extractSeasonEpisode(from: "12345話 测试.mkv"))
+    }
+
+    func testEpisodeStillV2KeyIgnoresLegacyCacheAndNilURL() async {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-still-v2-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = TMDBMetadataCacheService(cacheDirectory: root)
+        let missing = await cache.resolveEpisodeStillData(
+            forShowFilename: "[Naruto][002].mkv",
+            season: 1,
+            episode: 2,
+            stillURLString: nil
+        )
+        XCTAssertNil(missing)
+    }
+
+    func testRetryAfterParsingHandlesExtremeValuesAndHTTPDate() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(TMDBMetadataCacheService.parseRetryAfterSeconds("30", now: now), 30)
+        XCTAssertEqual(TMDBMetadataCacheService.parseRetryAfterSeconds("999999999999999", now: now), 86_400)
+        XCTAssertEqual(TMDBMetadataCacheService.parseRetryAfterSeconds("inf", now: now), 2)
+        XCTAssertEqual(TMDBMetadataCacheService.parseRetryAfterSeconds("nan", now: now), 2)
+        XCTAssertEqual(TMDBMetadataCacheService.parseRetryAfterSeconds("-5", now: now), 1)
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        let header = formatter.string(from: now.addingTimeInterval(45))
+        XCTAssertEqual(TMDBMetadataCacheService.parseRetryAfterSeconds(header, now: now), 45, accuracy: 1.0)
+    }
+
+    func testRateLimit429CooldownPersistsAcrossRoundsAndOriginalUsesV2Key() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-429-orig-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+        let cache = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+
+        let source = NetworkMediaSourceConfig(id: "src-429", name: "Test", protocolKind: .smb, host: "test.invalid", rootPath: "/")
+        let file = VFSEntry(name: "Naruto.S01E01.mkv", relativePath: "Naruto.S01E01.mkv", isDirectory: false, size: 100)
+        try await cache.rememberGallery(source: source, files: [file], replaceAll: true)
+
+        // Seed meta.json and a legacy poisoned localized-46260-original.json with language=ja
+        let query = TMDBMetadataCacheService.extractSearchQuery(from: file.name)
+        let key = TMDBMetadataCacheService.cacheKey(for: query)
+        let dir = root.appendingPathComponent(key, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let metaJSON = #"{"tmdbId":46260,"mediaType":"tv","displayTitle":"Wrong","originalTitle":"ナルト","year":"2002","genres":[],"cast":[],"cachedAt":0}"#
+        try Data(metaJSON.utf8).write(to: dir.appendingPathComponent("meta.json"))
+        let poisoned = #"{"title":"POISONED","overview":"bad","language":"ja"}"#
+        try Data(poisoned.utf8).write(to: dir.appendingPathComponent("localized-46260-original.json"))
+
+        var hits = 0
+        TMDBStubProtocol.handler = { req in
+            hits += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "30"])!
+            return (resp, Data())
+        }
+        defer { TMDBStubProtocol.handler = nil }
+
+        // First call should NOT skip because of legacy localized-46260-original.json (must use original-v2)
+        let first = await cache.ensureLocalizedMetadata(for: [source], apiKey: "k", targetLanguage: "original", artworkLanguage: "auto")
+        XCTAssertEqual(first, 0)
+        XCTAssertGreaterThan(hits, 0)
+        let firstIssue = await cache.lastBackfillIssueMessage()
+        XCTAssertNotNil(firstIssue)
+
+        // Second immediate call must stay in cooldown without issuing new HTTP requests
+        let hitsAfterFirst = hits
+        let second = await cache.ensureLocalizedMetadata(for: [source], apiKey: "k", targetLanguage: "original", artworkLanguage: "auto")
+        XCTAssertEqual(second, 0)
+        XCTAssertEqual(hits, hitsAfterFirst)
+    }
+
+    func testLocalizedArtworkDoesNotOverwriteSeasonPosterWithSeasonOneShowPoster() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-season-art-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root); TMDBStubProtocol.handler = nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let defaults = UserDefaults.standard
+        let metaKey = "orbiray.mediaLanguage.metadata"
+        let artKey = "orbiray.mediaLanguage.artwork"
+        let oldMeta = defaults.string(forKey: metaKey)
+        let oldArt = defaults.string(forKey: artKey)
+        defer { defaults.set(oldMeta, forKey: metaKey); defaults.set(oldArt, forKey: artKey) }
+
+        defaults.set("zh-CN", forKey: metaKey)
+        defaults.set("zh-CN", forKey: artKey)
+
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            let path = url.path
+            func ok(_ s: String) -> (HTTPURLResponse, Data) {
+                (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(s.utf8))
+            }
+            if path.hasSuffix("/search/tv") {
+                return ok(#"{"results":[{"id":1399,"name":"权力的游戏","original_name":"Game of Thrones","first_air_date":"2011-04-17"}]}"#)
+            }
+            if path.hasSuffix("/tv/1399") {
+                return ok(#"{"name":"权力的游戏","original_name":"Game of Thrones","original_language":"en","first_air_date":"2011-04-17","poster_path":"/show-s1.jpg"}"#)
+            }
+            if path.hasSuffix("/tv/1399/season/1") {
+                return ok(#"{"air_date":"2011-04-17","poster_path":"/s1-zh.jpg","episodes":[{"episode_number":1,"name":"S1E1"}]}"#)
+            }
+            if path.hasSuffix("/tv/1399/season/2") {
+                if url.query?.contains("language=en") == true {
+                    return ok(#"{"air_date":"2012-04-01","poster_path":"/s2-en.jpg","episodes":[{"episode_number":1,"name":"S2E1 EN"}]}"#)
+                }
+                return ok(#"{"air_date":"2012-04-01","poster_path":"/s2-zh.jpg","episodes":[{"episode_number":1,"name":"S2E1"}]}"#)
+            }
+            if path.hasSuffix("/tv/1399/season/3") {
+                return ok(#"{"air_date":"2013-04-01","poster_path":"/s3-zh.jpg","episodes":[{"episode_number":1,"name":"S3E1"}]}"#)
+            }
+            if path.hasSuffix("/show-s1.jpg") { return ok("SHOW_S1") }
+            if path.hasSuffix("/s1-zh.jpg") { return ok("SEASON1_ZH") }
+            if path.hasSuffix("/s2-zh.jpg") { return ok("SEASON2_ZH") }
+            if path.hasSuffix("/s2-en.jpg") { return ok("SEASON2_EN") }
+            if path.hasSuffix("/s3-zh.jpg") { return ok("SEASON3_ZH") }
+            return ok("OTHER")
+        }
+
+        let service = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let s1 = await service.resolveCardInfo(for: "Game.of.Thrones.S01E01.mkv", apiKey: "k")
+        let s2 = await service.resolveCardInfo(for: "Game.of.Thrones.S02E01.mkv", apiKey: "k")
+        let s3 = await service.resolveCardInfo(for: "Game.of.Thrones.S03E01.mkv", apiKey: "k")
+
+        XCTAssertEqual(s1.posterData, Data("SEASON1_ZH".utf8))
+        XCTAssertEqual(s2.posterData, Data("SEASON2_ZH".utf8), "Season 2 must not be overwritten by show/Season 1 localized zh-CN poster")
+        XCTAssertEqual(s3.posterData, Data("SEASON3_ZH".utf8), "Season 3 must not be overwritten by show/Season 1 localized zh-CN poster")
+
+        // Switch artwork to original (en): Season 2 must fetch/show Season 2's original poster, never SHOW_S1
+        defaults.set("original", forKey: artKey)
+        let s2Orig = await service.resolveCardInfo(for: "Game.of.Thrones.S02E01.mkv", apiKey: "k")
+        XCTAssertEqual(s2Orig.posterData, Data("SEASON2_EN".utf8))
+
+        // Switch artwork to en-US before cacheEnglish completes: must keep Season 2 poster instead of SHOW_S1
+        defaults.set("en-US", forKey: artKey)
+        let s2EnBeforeBackfill = await service.resolveCardInfo(for: "Game.of.Thrones.S02E01.mkv", apiKey: "k")
+        XCTAssertEqual(s2EnBeforeBackfill.posterData, Data("SEASON2_ZH".utf8))
+    }
+
+    func testLocalizedSeasonOverviewPreservedAndOriginalSeasonPosterResolvesWhenShowOriginalExists() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-season-p1-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root); TMDBStubProtocol.handler = nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let defaults = UserDefaults.standard
+        let metaKey = "orbiray.mediaLanguage.metadata"
+        let artKey = "orbiray.mediaLanguage.artwork"
+        let oldMeta = defaults.string(forKey: metaKey)
+        let oldArt = defaults.string(forKey: artKey)
+        defer { defaults.set(oldMeta, forKey: metaKey); defaults.set(oldArt, forKey: artKey) }
+
+        defaults.set("zh-CN", forKey: metaKey)
+        defaults.set("zh-CN", forKey: artKey)
+
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            let path = url.path
+            func ok(_ s: String) -> (HTTPURLResponse, Data) {
+                (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(s.utf8))
+            }
+            if path.hasSuffix("/search/tv") {
+                return ok(#"{"results":[{"id":1399,"name":"权力的游戏","original_name":"Game of Thrones","first_air_date":"2011-04-17"}]}"#)
+            }
+            if path.hasSuffix("/tv/1399") {
+                return ok(#"{"name":"权力的游戏","original_name":"Game of Thrones","original_language":"en","overview":"权游剧集总简介","first_air_date":"2011-04-17","poster_path":"/show-s1.jpg"}"#)
+            }
+            if path.hasSuffix("/tv/1399/season/2") {
+                if url.query?.contains("language=en") == true {
+                    return ok(#"{"air_date":"2012-04-01","overview":"Season 2 English overview","poster_path":"/s2-orig.jpg","episodes":[{"episode_number":1,"name":"S2E1 EN"}]}"#)
+                }
+                return ok(#"{"air_date":"2012-04-01","overview":"权游第二季中文简介","poster_path":"/s2-zh.jpg","episodes":[{"episode_number":1,"name":"S2E1"}]}"#)
+            }
+            if path.hasSuffix("/show-s1.jpg") { return ok("SHOW_S1") }
+            if path.hasSuffix("/s2-zh.jpg") { return ok("SEASON2_ZH") }
+            if path.hasSuffix("/s2-orig.jpg") { return ok("SEASON2_ORIG") }
+            return ok("OTHER")
+        }
+
+        let service = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let s2ZHRaw = await service.resolveMetadata(for: "Game.of.Thrones.S02E01.mkv", apiKey: "k")
+        let s2ZH = try XCTUnwrap(s2ZHRaw)
+        XCTAssertEqual(s2ZH.overview, "权游第二季中文简介", "Season 2 Chinese overview must not be overwritten by show-level overview")
+        XCTAssertEqual(s2ZH.posterData, Data("SEASON2_ZH".utf8))
+
+        // Pre-seed show-level original artwork so show poster already exists on disk while zh-CN text has language == nil.
+        let query = TMDBMetadataCacheService.extractSearchQuery(from: "Game.of.Thrones.S02E01.mkv")
+        let key = TMDBMetadataCacheService.cacheKey(for: query)
+        let showOrigPoster = root.appendingPathComponent(key, isDirectory: true)
+            .appendingPathComponent("localized-1399-original-v2.jpg")
+        try Data("SHOW_ORIG_EXISTING".utf8).write(to: showOrigPoster)
+
+        defaults.set("original", forKey: artKey)
+        let s2OrigRaw = await service.resolveMetadata(for: "Game.of.Thrones.S02E01.mkv", apiKey: "k")
+        let s2Orig = try XCTUnwrap(s2OrigRaw)
+        XCTAssertEqual(s2Orig.overview, "权游第二季中文简介")
+        XCTAssertEqual(s2Orig.posterData, Data("SEASON2_ORIG".utf8), "Season 2 must still resolve original_language and fetch its own original poster even when show-level original poster already exists")
+    }
+
+    func testCrossDeviceTitleKeyStableAcrossScrapingAndAvoidsFlatCategoryCollision() {
+        let sourceA = NetworkMediaSourceConfig(
+            id: UUID().uuidString,
+            name: "NAS A",
+            protocolKind: .smb,
+            host: "nas.local",
+            port: 445,
+            shareName: "Video",
+            rootPath: "/TV"
+        )
+        let sourceB = NetworkMediaSourceConfig(
+            id: UUID().uuidString,
+            name: "NAS B",
+            protocolKind: .smb,
+            host: "NAS.LOCAL",
+            port: 445,
+            shareName: "video",
+            rootPath: "/TV/"
+        )
+        let s1 = VFSEntry(name: "Game.of.Thrones.S01E01.mkv", relativePath: "Game of Thrones/Season 01/Game.of.Thrones.S01E01.mkv", isDirectory: false, size: 100)
+        let s2 = VFSEntry(name: "Game.of.Thrones.S02E01.mkv", relativePath: "Game of Thrones/Season 02/Game.of.Thrones.S02E01.mkv", isDirectory: false, size: 100)
+
+        let unscraped = GalleryTitle(
+            id: "a",
+            sourceKey: GalleryTitle.key(sourceA),
+            title: "权力的游戏",
+            originalTitle: nil,
+            year: nil,
+            genres: [],
+            poster: nil,
+            backdrop: nil,
+            added: Date(timeIntervalSince1970: 0),
+            seasons: [1: [s1], 2: [s2]]
+        )
+        let scraped = GalleryTitle(
+            id: "b",
+            sourceKey: GalleryTitle.key(sourceB),
+            title: "权力的游戏",
+            originalTitle: "Game of Thrones",
+            year: "2011",
+            genres: [],
+            poster: nil,
+            backdrop: nil,
+            added: Date(timeIntervalSince1970: 0),
+            seasons: [1: [s1], 2: [s2]]
+        )
+        let keyUnscraped = CrossDeviceSyncKey.titleKey(for: sourceA, title: unscraped)
+        let keyScraped = CrossDeviceSyncKey.titleKey(for: sourceB, title: scraped)
+        XCTAssertNotNil(keyUnscraped)
+        XCTAssertEqual(keyUnscraped, keyScraped, "Series titleKey must remain identical across devices regardless of scraping status")
+
+        // Flat files directly inside generic category folder TV/ must NOT collide on titleKey.
+        let flatA = GalleryTitle(
+            id: "fa",
+            sourceKey: GalleryTitle.key(sourceA),
+            title: "Show Alpha",
+            originalTitle: "Show Alpha",
+            year: "2020",
+            genres: [],
+            poster: nil,
+            backdrop: nil,
+            added: Date(timeIntervalSince1970: 0),
+            seasons: [1: [VFSEntry(name: "Show.Alpha.S01E01.mkv", relativePath: "TV/Show.Alpha.S01E01.mkv", isDirectory: false, size: 10)]]
+        )
+        let flatB = GalleryTitle(
+            id: "fb",
+            sourceKey: GalleryTitle.key(sourceA),
+            title: "Show Beta",
+            originalTitle: "Show Beta",
+            year: "2021",
+            genres: [],
+            poster: nil,
+            backdrop: nil,
+            added: Date(timeIntervalSince1970: 0),
+            seasons: [1: [VFSEntry(name: "Show.Beta.S01E01.mkv", relativePath: "TV/Show.Beta.S01E01.mkv", isDirectory: false, size: 10)]]
+        )
+        XCTAssertNotEqual(
+            CrossDeviceSyncKey.titleKey(for: sourceA, title: flatA),
+            CrossDeviceSyncKey.titleKey(for: sourceA, title: flatB),
+            "Flat shows directly inside a generic TV/ directory must not share the same titleKey"
+        )
+    }
+
+    func testOnlineSubtitleDownloadRejectsOversizedResponse() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-sub-cap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root); TMDBStubProtocol.handler = nil }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+        let service = OnlineSubtitleService(cacheDirectory: root, urlSession: session)
+
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            if url.path.hasSuffix("/download") {
+                let body = Data(#"{"link":"https://files.example.test/huge.srt"}"#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, body)
+            }
+            let headers = [
+                "Content-Type": "text/plain",
+                "Content-Length": "\(OnlineSubtitleService.maxSubtitleBytes + 1024)"
+            ]
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data("1\n00:00:01,000 --> 00:00:02,000\nHi\n".utf8))
+        }
+
+        let item = OnlineSubtitleResult(
+            id: "1",
+            fileId: 1,
+            fileName: "huge.srt",
+            language: "zh-cn",
+            releaseName: "huge.srt",
+            downloadCount: 10
+        )
+        do {
+            _ = try await service.download(result: item, mediaKey: "m1", apiKey: "k")
+            XCTFail("Expected oversized subtitle download to throw fileTooLarge")
+        } catch let error as OnlineSubtitleError {
+            XCTAssertEqual(error, .fileTooLarge)
+        }
+    }
+
+    func testGalleryExpandsSeasonsWithOwnPostersAndSearchReturnsAllSeasons() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-season-expand-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = TMDBMetadataCacheService(cacheDirectory: root)
+        let source = NetworkMediaSourceConfig(id: "src-expand", name: "NAS", protocolKind: .smb, host: "nas.invalid", rootPath: "/Video")
+
+        let files = [
+            VFSEntry(name: "Sherlock.S01E01.mkv", relativePath: "TV/Sherlock/Sherlock.S01E01.mkv", isDirectory: false, size: 10),
+            VFSEntry(name: "Sherlock.S02E01.mkv", relativePath: "TV/Sherlock/Sherlock.S02E01.mkv", isDirectory: false, size: 10),
+            VFSEntry(name: "Sherlock.S03E01.mkv", relativePath: "TV/Sherlock/Sherlock.S03E01.mkv", isDirectory: false, size: 10),
+            VFSEntry(name: "Dune.2021.mkv", relativePath: "Film/Dune.2021.mkv", isDirectory: false, size: 10)
+        ]
+        try await service.rememberGallery(source: source, files: files, replaceAll: true)
+
+        // Seed TV show cache + distinct per-season posters & years
+        let tvKey = TMDBMetadataCacheService.cacheKey(for: TMDBMetadataCacheService.extractSearchQuery(from: "Sherlock.S01E01.mkv"))
+        let tvDir = root.appendingPathComponent(tvKey, isDirectory: true)
+        try FileManager.default.createDirectory(at: tvDir, withIntermediateDirectories: true)
+        try Data(#"{"tmdbId":19885,"mediaType":"tv","displayTitle":"神探夏洛克","originalTitle":"Sherlock","year":"2010","genres":["悬疑"],"cast":[],"cachedAt":100}"#.utf8)
+            .write(to: tvDir.appendingPathComponent("meta.json"))
+        try Data("SHOW_POSTER".utf8).write(to: tvDir.appendingPathComponent("poster.jpg"))
+        for (season, year) in [(1, "2010"), (2, "2012"), (3, "2014")] {
+            let sDir = tvDir.appendingPathComponent("seasons/s\(season)", isDirectory: true)
+            try FileManager.default.createDirectory(at: sDir, withIntermediateDirectories: true)
+            try Data("S\(season)_POSTER".utf8).write(to: sDir.appendingPathComponent("poster.jpg"))
+            try Data("{\"season\":\(season),\"year\":\"\(year)\",\"episodes\":[]}".utf8)
+                .write(to: sDir.appendingPathComponent("season.json"))
+        }
+
+        // Seed movie cache
+        let movieKey = TMDBMetadataCacheService.cacheKey(for: TMDBMetadataCacheService.extractSearchQuery(from: "Dune.2021.mkv"))
+        let movieDir = root.appendingPathComponent(movieKey, isDirectory: true)
+        try FileManager.default.createDirectory(at: movieDir, withIntermediateDirectories: true)
+        try Data(#"{"tmdbId":438631,"mediaType":"movie","displayTitle":"沙丘","originalTitle":"Dune","year":"2021","genres":["科幻"],"cast":[],"cachedAt":50}"#.utf8)
+            .write(to: movieDir.appendingPathComponent("meta.json"))
+        try Data("MOVIE_POSTER".utf8).write(to: movieDir.appendingPathComponent("poster.jpg"))
+
+        let titles = await service.gallery(sources: [source])
+        XCTAssertEqual(titles.count, 2)
+        let show = try XCTUnwrap(titles.first(where: \.isSeries))
+        XCTAssertEqual(show.seasonNumbers, [1, 2, 3])
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(show.posterURL(forSeason: 1))), Data("S1_POSTER".utf8))
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(show.posterURL(forSeason: 2))), Data("S2_POSTER".utf8))
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(show.posterURL(forSeason: 3))), Data("S3_POSTER".utf8))
+        XCTAssertEqual(show.yearText(forSeason: 2), "2012")
+        XCTAssertEqual(show.yearText(forSeason: 3), "2014")
+
+        // Home display expansion: 3 season cards + 1 movie card = 4 cards
+        let expanded = GalleryDisplayItem.expand(titles)
+        XCTAssertEqual(expanded.count, 4)
+        let tvCards = expanded.filter(\.isSeries)
+        XCTAssertEqual(tvCards.map(\.season), [1, 2, 3])
+        XCTAssertEqual(tvCards.map(\.selection.season), [1, 2, 3])
+
+        // Search by Chinese or English title must return ALL 3 season posters in order
+        let searchCN = GalleryDisplayItem.search(in: titles, query: "夏洛克", sort: 0)
+        XCTAssertEqual(searchCN.map(\.season), [1, 2, 3])
+        let searchEN = GalleryDisplayItem.search(in: titles, query: "Sherlock", sort: 0)
+        XCTAssertEqual(searchEN.map(\.season), [1, 2, 3])
+        // Year descending sort uses per-season years (2014 -> 2012 -> 2010)
+        let searchNewest = GalleryDisplayItem.search(in: titles, query: "Sherlock", sort: 1)
+        XCTAssertEqual(searchNewest.map(\.season), [3, 2, 1])
+    }
+
+    func testFolderOverrideAndLegacySingleEpisodeTVBindingAlignAllEpisodesAndBracketAnimeParsing() async throws {
+        // 1. Bracketed anime & 4-digit episode query parsing
+        let digimonQ = TMDBMetadataCacheService.extractSearchQuery(
+            from: "[Digimon Adventure][02][爆裂進化！グレイモン][1080P][BDRIP][GB] [136FC352].mp4"
+        )
+        XCTAssertEqual(digimonQ.title, "Digimon Adventure")
+        XCTAssertTrue(digimonQ.isTV)
+
+        let narutoV3 = TMDBMetadataCacheService.extractSearchQuery(
+            from: "[Naruto][082][Chs_Cht][x264_aac][DVDRip][VFR][1AA958D9][v3].mkv"
+        )
+        XCTAssertEqual(narutoV3.title, "Naruto")
+        XCTAssertTrue(narutoV3.isTV)
+
+        let shippuudenDouble = "[Naruto_Shippuuden][277-278(57-58)][Chs_Cht_Jpn][x264_AAC][1280x720][812431D2].mkv"
+        XCTAssertEqual(TMDBMetadataCacheService.extractSearchQuery(from: shippuudenDouble).title, "Naruto Shippuuden")
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: shippuudenDouble)?.episode, 57)
+
+        let conan4Digit = TMDBMetadataCacheService.extractSearchQuery(from: "名侦探柯南.S01E1078.mkv")
+        XCTAssertEqual(conan4Digit.title, "名侦探柯南")
+        XCTAssertTrue(conan4Digit.isTV)
+
+        // 2. Folder override & legacy single-episode TV item binding align ALL episodes inside the folder
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-folder-align-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = TMDBMetadataCacheService(cacheDirectory: root)
+        let source = NetworkMediaSourceConfig(id: "src-align", name: "NAS", protocolKind: .smb, host: "nas.invalid", rootPath: "/Video")
+        let sourceKey = GalleryTitle.key(source)
+
+        let saoDir = "Anime/Sword Art Online/SAO_S1"
+        let tigerDir = "TV/虎啸龙吟"
+        let files = [
+            VFSEntry(name: "第01話 「剣の世界」.mkv", relativePath: "\(saoDir)/第01話 「剣の世界」.mkv", isDirectory: false, size: 10),
+            VFSEntry(name: "第02話 「ビーター」.mkv", relativePath: "\(saoDir)/第02話 「ビーター」.mkv", isDirectory: false, size: 10),
+            VFSEntry(name: "第03話 「赤鼻のトナカイ」.mkv", relativePath: "\(saoDir)/第03話 「赤鼻のトナカイ」.mkv", isDirectory: false, size: 10),
+            VFSEntry(name: "虎啸龙吟.E01.1080P.mp4", relativePath: "\(tigerDir)/虎啸龙吟.E01.1080P.mp4", isDirectory: false, size: 10),
+            VFSEntry(name: "虎啸龙吟.E02.1080P.mp4", relativePath: "\(tigerDir)/虎啸龙吟.E02.1080P.mp4", isDirectory: false, size: 10),
+            VFSEntry(name: "虎啸龙吟.E03.1080P.mp4", relativePath: "\(tigerDir)/虎啸龙吟.E03.1080P.mp4", isDirectory: false, size: 10)
+        ]
+        try await service.rememberGallery(source: source, files: files, replaceAll: true)
+
+        // Bind SAO_S1 via folder override (Season 1)
+        var saoCand = MetadataSearchCandidate(
+            provider: .manual, remoteId: UUID().uuidString, mediaType: "tv",
+            title: "刀剑神域", year: "2012"
+        )
+        saoCand.season = 1
+        let saoApplied = await service.applyCandidate(saoCand, forFilename: "SAO_S1.mkv", apiKey: nil, folder: (source, saoDir))
+        XCTAssertEqual(saoApplied?.displayTitle, "刀剑神域")
+
+        // Simulate legacy single-episode TV binding on ONLY E01 of 虎啸龙吟 (Season 2)
+        var tigerCand = MetadataSearchCandidate(
+            provider: .manual, remoteId: UUID().uuidString, mediaType: "tv",
+            title: "大军师司马懿", year: "2017"
+        )
+        tigerCand.season = 2
+        let tigerApplied = await service.applyCandidate(
+            tigerCand,
+            forFilename: "虎啸龙吟.E01.1080P.mp4",
+            apiKey: nil,
+            sourceKey: sourceKey,
+            relativePath: "\(tigerDir)/虎啸龙吟.E01.1080P.mp4"
+        )
+        XCTAssertEqual(tigerApplied?.displayTitle, "大军师司马懿")
+
+        let cold = TMDBMetadataCacheService(cacheDirectory: root)
+        let titles = await cold.gallery(sources: [source])
+        let saoTitle = try XCTUnwrap(titles.first(where: { $0.title == "刀剑神域" }))
+        XCTAssertEqual(saoTitle.seasons[1]?.count, 3, "All 3 episodes inside folder-bound SAO_S1 must align with folder binding")
+
+        let tigerTitle = try XCTUnwrap(titles.first(where: { $0.title == "大军师司马懿" }))
+        XCTAssertEqual(tigerTitle.seasons[2]?.count, 3, "All 3 sibling episodes inside 虎啸龙吟 must inherit legacy E01 TV binding")
+
+        // Individual episode resolveCardInfo inside folder must match folder poster identity
+        let ep2Card = await cold.resolveCardInfo(
+            for: "第02話 「ビーター」.mkv",
+            apiKey: nil,
+            sourceKey: sourceKey,
+            relativePath: "\(saoDir)/第02話 「ビーター」.mkv"
+        )
+        XCTAssertEqual(ep2Card.displayTitle, "刀剑神域")
+
+        let tigerEp3Card = await cold.resolveCardInfo(
+            for: "虎啸龙吟.E03.1080P.mp4",
+            apiKey: nil,
+            sourceKey: sourceKey,
+            relativePath: "\(tigerDir)/虎啸龙吟.E03.1080P.mp4"
+        )
+        XCTAssertEqual(tigerEp3Card.displayTitle, "大军师司马懿")
+    }
+
+    @MainActor
+    func testLongSeriesDetailInitAndPrimarySelectionPerformance() {
+        let count = 326
+        // 逆序构造 326 集（模拟 NAS 未排序目录），验证预编译正则与 O(N) 扫描、详情页 init 均可在毫秒级完成且准确选出第 1 集。
+        let entries: [VFSEntry] = (1...count).reversed().map { ep in
+            let num = String(format: "%03d", ep)
+            let name = "[U2-Rip] Naruto Shippuuden - [\(num)][BDRip][1920x1080][HEVC 10bit FLAC].mkv"
+            return VFSEntry(
+                name: name,
+                relativePath: "Anime/Naruto Shippuuden/Season 01/\(name)",
+                isDirectory: false,
+                size: 1_500_000_000,
+                modifiedAt: nil,
+                contentType: "video/x-matroska"
+            )
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let primary = FolderPosterGridHelper.autoDetailPrimaryVideo(in: entries)
+        XCTAssertNotNil(primary)
+        XCTAssertTrue(primary?.name.contains("[001]") == true, "Expected episode 1 as primary, got \(primary?.name ?? "nil")")
+
+        // 连续初始化 5 次模拟多次进入/父视图重绘，总耗时应远低于 0.5 秒
+        var view: VideoEntryDetailView?
+        for _ in 0..<5 {
+            view = VideoEntryDetailView(
+                entry: primary!,
+                siblingEntries: entries,
+                sourceLabel: "NAS",
+                folderTitle: "Naruto Shippuuden",
+                onBack: {},
+                onPlay: { _ in }
+            )
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertNotNil(view)
+        XCTAssertLessThan(elapsed, 0.5, "326-episode detail initialization took too long: \(elapsed)s")
     }
 }

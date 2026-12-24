@@ -1,5 +1,28 @@
 import Foundation
 
+/// 媒体服务器（Emby / Jellyfin / Plex）用户级播放进度与已看状态快照。
+public struct MediaServerPlaybackState: Codable, Equatable, Sendable {
+    public let positionSeconds: Double
+    public let durationSeconds: Double
+    public let played: Bool
+    public let updatedAt: Date?
+    public let userIdentity: String
+
+    public init(
+        positionSeconds: Double,
+        durationSeconds: Double,
+        played: Bool,
+        updatedAt: Date? = nil,
+        userIdentity: String
+    ) {
+        self.positionSeconds = (positionSeconds.isFinite && positionSeconds > 0) ? positionSeconds : 0
+        self.durationSeconds = (durationSeconds.isFinite && durationSeconds > 0) ? durationSeconds : 0
+        self.played = played
+        self.updatedAt = updatedAt
+        self.userIdentity = userIdentity
+    }
+}
+
 // MARK: - Emby / Jellyfin VFS Adapter
 
 /// Emby / Jellyfin 媒体服务器只读适配器：
@@ -11,8 +34,12 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
     public let baseURL: URL
     private let username: String?
     private let password: String?
+    private let configuredUserId: String?
     private var accessToken: String?
     private var resolvedUserId: String?
+    private var hasVerifiedTokenUser: Bool = false
+    private var markedPlayedItems: Set<String> = []
+    private var activePlaySessions: [String: String] = [:]
     private let customHeaders: [String: String]
     private let session: URLSession
 
@@ -31,15 +58,31 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
         self.username = username?.isEmpty == true ? nil : username
         self.password = password?.isEmpty == true ? nil : password
         self.accessToken = apiToken?.isEmpty == true ? nil : apiToken
-        self.resolvedUserId = userId?.isEmpty == true ? nil : userId
+        let trimmedUser = userId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.configuredUserId = trimmedUser?.isEmpty == true ? nil : trimmedUser
+        self.resolvedUserId = self.configuredUserId
         self.customHeaders = customHeaders
         self.session = session
     }
 
     public func ensureAuthenticated() async throws {
         if let token = accessToken, !token.isEmpty {
-            if resolvedUserId == nil {
-                resolvedUserId = try? await fetchFirstUserId(token: token)
+            if !hasVerifiedTokenUser {
+                // 即使已配置显式 User ID，使用 API Token 时也必须通过 /Users/Me 核验当前 Token 真实所属用户，拒绝写错他人。
+                let meUserId = try await fetchCurrentTokenUserId(token: token)
+                if let configured = configuredUserId {
+                    guard let meUserId, meUserId.caseInsensitiveCompare(configured) == .orderedSame else {
+                        resolvedUserId = nil
+                        throw VFSError.permissionDenied("\(protocolKind.rawValue.capitalized) Token 对应用户与配置的 User ID 不一致，拒绝访问与同步。")
+                    }
+                    resolvedUserId = meUserId
+                    hasVerifiedTokenUser = true
+                } else if let meUserId {
+                    resolvedUserId = meUserId
+                    hasVerifiedTokenUser = true
+                } else {
+                    resolvedUserId = nil
+                }
             }
             return
         }
@@ -81,9 +124,17 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
             }
         }
         let decoded = try JSONDecoder().decode(AuthResp.self, from: data)
+        let loginUid = decoded.user?.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let configured = configuredUserId {
+            guard let loginUid, !loginUid.isEmpty,
+                  loginUid.caseInsensitiveCompare(configured) == .orderedSame else {
+                throw VFSError.permissionDenied("\(protocolKind.rawValue.capitalized) 登录账号与配置的 User ID 不一致，拒绝同步。")
+            }
+        }
         self.accessToken = decoded.accessToken
-        if let uid = decoded.user?.id, !uid.isEmpty {
-            self.resolvedUserId = uid
+        if let loginUid, !loginUid.isEmpty {
+            self.resolvedUserId = loginUid
+            self.hasVerifiedTokenUser = true
         }
     }
 
@@ -243,14 +294,240 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
         )
     }
 
-    private func fetchFirstUserId(token: String) async throws -> String? {
-        let url = baseURL.appendingPathComponent("Users")
+    /// 强制要求明确的 Emby/Jellyfin 用户身份；绝不允许猜测用户列表第一人。
+    public func explicitUserId() async throws -> String {
+        try await ensureAuthenticated()
+        guard let uid = resolvedUserId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !uid.isEmpty else {
+            throw VFSError.permissionDenied("\(protocolKind.rawValue.capitalized) 未指定明确的用户 ID，请使用账号密码登录或在来源设置中填写 User ID。")
+        }
+        return uid
+    }
+
+    public func fetchPlaybackState(for relativePath: String) async throws -> MediaServerPlaybackState {
+        let uid = try await explicitUserId()
+        guard let token = accessToken else {
+            throw VFSError.permissionDenied("Missing Emby/Jellyfin access token")
+        }
+        let (itemId, _) = try parseItemDescriptor(relativePath)
+        let url = baseURL.appendingPathComponent("Users/\(uid)/Items/\(itemId)")
+        let data = try await sendGET(url: url, token: token)
+        struct ItemPlaybackResp: Decodable {
+            struct UserData: Decodable {
+                let playbackPositionTicks: Int64?
+                let played: Bool?
+                let lastPlayedDate: String?
+                enum CodingKeys: String, CodingKey {
+                    case playbackPositionTicks = "PlaybackPositionTicks"
+                    case played = "Played"
+                    case lastPlayedDate = "LastPlayedDate"
+                }
+            }
+            let runTimeTicks: Int64?
+            let userData: UserData?
+            enum CodingKeys: String, CodingKey {
+                case runTimeTicks = "RunTimeTicks"
+                case userData = "UserData"
+            }
+        }
+        let decoded = try JSONDecoder().decode(ItemPlaybackResp.self, from: data)
+        let posSec = Double(decoded.userData?.playbackPositionTicks ?? 0) / 10_000_000.0
+        let durSec = Double(decoded.runTimeTicks ?? 0) / 10_000_000.0
+        let played = decoded.userData?.played ?? false
+        let updated: Date? = decoded.userData?.lastPlayedDate.flatMap { raw in
+            let isoFrac = ISO8601DateFormatter()
+            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = isoFrac.date(from: raw) { return d }
+            return ISO8601DateFormatter().date(from: raw)
+        }
+        return MediaServerPlaybackState(
+            positionSeconds: posSec,
+            durationSeconds: durSec,
+            played: played,
+            updatedAt: updated,
+            userIdentity: uid
+        )
+    }
+
+    public func reportPlaybackStarted(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double
+    ) async throws {
+        let uid = try await explicitUserId()
+        guard let token = accessToken else {
+            throw VFSError.permissionDenied("Missing Emby/Jellyfin access token")
+        }
+        let (itemId, _) = try parseItemDescriptor(relativePath)
+        let ticks = Self.safeTicks(fromSeconds: positionSeconds)
+        let playSessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        activePlaySessions[itemId] = playSessionId
+        var req = URLRequest(url: baseURL.appendingPathComponent("Sessions/Playing"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        applyAuthHeaders(to: &req, token: token)
+        for (k, v) in customHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        let payload: [String: Any] = [
+            "ItemId": itemId,
+            "UserId": uid,
+            "PositionTicks": ticks,
+            "IsPaused": false,
+            "PlayMethod": "DirectStream",
+            "PlaySessionId": playSessionId
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid Emby/Jellyfin playback start response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw VFSError.permissionDenied("\(protocolKind.rawValue.capitalized) 同步认证失败（HTTP \(http.statusCode)）")
+            }
+            throw VFSError.connectionFailed("\(protocolKind.rawValue.capitalized) playback start sync failed (HTTP \(http.statusCode))")
+        }
+    }
+
+    public func reportPlaybackProgress(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double,
+        isPaused: Bool
+    ) async throws {
+        let uid = try await explicitUserId()
+        guard let token = accessToken else {
+            throw VFSError.permissionDenied("Missing Emby/Jellyfin access token")
+        }
+        let (itemId, _) = try parseItemDescriptor(relativePath)
+        let ticks = Self.safeTicks(fromSeconds: positionSeconds)
+        var req = URLRequest(url: baseURL.appendingPathComponent("Sessions/Playing/Progress"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        applyAuthHeaders(to: &req, token: token)
+        for (k, v) in customHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        var payload: [String: Any] = [
+            "ItemId": itemId,
+            "UserId": uid,
+            "PositionTicks": ticks,
+            "IsPaused": isPaused,
+            "PlayMethod": "DirectStream"
+        ]
+        if let playSessionId = activePlaySessions[itemId] {
+            payload["PlaySessionId"] = playSessionId
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid Emby/Jellyfin progress response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw VFSError.permissionDenied("\(protocolKind.rawValue.capitalized) 同步认证失败（HTTP \(http.statusCode)）")
+            }
+            throw VFSError.connectionFailed("\(protocolKind.rawValue.capitalized) progress sync failed (HTTP \(http.statusCode))")
+        }
+        if durationSeconds.isFinite, durationSeconds > 0, positionSeconds.isFinite,
+           positionSeconds / durationSeconds >= 0.90 {
+            if !markedPlayedItems.contains(itemId) {
+                try await setPlayed(true, for: relativePath)
+            }
+        } else {
+            markedPlayedItems.remove(itemId)
+        }
+    }
+
+    public func reportPlaybackStopped(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double
+    ) async throws {
+        let uid = try await explicitUserId()
+        guard let token = accessToken else {
+            throw VFSError.permissionDenied("Missing Emby/Jellyfin access token")
+        }
+        let (itemId, _) = try parseItemDescriptor(relativePath)
+        let ticks = Self.safeTicks(fromSeconds: positionSeconds)
+        var req = URLRequest(url: baseURL.appendingPathComponent("Sessions/Playing/Stopped"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        applyAuthHeaders(to: &req, token: token)
+        for (k, v) in customHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        var payload: [String: Any] = [
+            "ItemId": itemId,
+            "UserId": uid,
+            "PositionTicks": ticks
+        ]
+        if let playSessionId = activePlaySessions.removeValue(forKey: itemId) {
+            payload["PlaySessionId"] = playSessionId
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid Emby/Jellyfin stopped response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw VFSError.permissionDenied("\(protocolKind.rawValue.capitalized) 同步认证失败（HTTP \(http.statusCode)）")
+            }
+            throw VFSError.connectionFailed("\(protocolKind.rawValue.capitalized) playback stop sync failed (HTTP \(http.statusCode))")
+        }
+        if durationSeconds.isFinite, durationSeconds > 0, positionSeconds.isFinite,
+           positionSeconds / durationSeconds >= 0.90 {
+            if !markedPlayedItems.contains(itemId) {
+                try await setPlayed(true, for: relativePath)
+            }
+        }
+    }
+
+    public func setPlayed(_ played: Bool, for relativePath: String) async throws {
+        let uid = try await explicitUserId()
+        guard let token = accessToken else {
+            throw VFSError.permissionDenied("Missing Emby/Jellyfin access token")
+        }
+        let (itemId, _) = try parseItemDescriptor(relativePath)
+        var req = URLRequest(url: baseURL.appendingPathComponent("Users/\(uid)/PlayedItems/\(itemId)"))
+        req.httpMethod = played ? "POST" : "DELETE"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        applyAuthHeaders(to: &req, token: token)
+        for (k, v) in customHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid Emby/Jellyfin played state response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw VFSError.permissionDenied("\(protocolKind.rawValue.capitalized) 同步认证失败（HTTP \(http.statusCode)）")
+            }
+            throw VFSError.connectionFailed("\(protocolKind.rawValue.capitalized) played state update failed (HTTP \(http.statusCode))")
+        }
+        if played {
+            markedPlayedItems.insert(itemId)
+        } else {
+            markedPlayedItems.remove(itemId)
+        }
+    }
+
+    private static func safeTicks(fromSeconds seconds: Double) -> Int64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        // 钳制到 10 亿秒以内，避免乘以 10_000_000 转换 Int64 溢出崩溃。
+        let clamped = min(seconds, 1_000_000_000.0)
+        return Int64((clamped * 10_000_000.0).rounded())
+    }
+
+    /// 仅解析当前认证 Token 自身对应的用户（`GET /Users/Me`），绝不读取 `/Users` 列表猜测第一人。
+    private func fetchCurrentTokenUserId(token: String) async throws -> String? {
+        let url = baseURL.appendingPathComponent("Users/Me")
         let data = try await sendGET(url: url, token: token)
         struct MinimalUser: Decodable {
-            let id: String
+            let id: String?
             enum CodingKeys: String, CodingKey { case id = "Id" }
         }
-        return try JSONDecoder().decode([MinimalUser].self, from: data).first?.id
+        let user = try JSONDecoder().decode(MinimalUser.self, from: data)
+        let trimmed = user.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func sendGET(url: URL, token: String) async throws -> Data {
@@ -301,10 +578,15 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
             throw VFSError.invalidPath("Invalid Emby/Jellyfin item path: \(relativePath)")
         }
         let body = String(relativePath.dropFirst("item:".count))
-        let parts = body.split(separator: "|", maxSplits: 1).map(String.init)
-        let itemId = parts[0]
-        let container = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "mp4"
-        return (itemId, container)
+        let parts = body.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard let rawId = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawId.isEmpty else {
+            throw VFSError.invalidPath("Empty Emby/Jellyfin item id: \(relativePath)")
+        }
+        let container = parts.count > 1 && !parts[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            : "mp4"
+        return (rawId, container)
     }
 }
 
@@ -316,17 +598,22 @@ public actor PlexVFS: VFSFileSystem {
 
     public let baseURL: URL
     private let token: String
+    private let explicitUserId: String?
+    private var verifiedAccountIdentity: String?
+    private var markedPlayedKeys: Set<String> = []
     private let customHeaders: [String: String]
     private let session: URLSession
 
     public init(
         baseURL: URL,
         token: String,
+        userId: String? = nil,
         customHeaders: [String: String] = [:],
         session: URLSession = URLSession(configuration: .ephemeral)
     ) {
         self.baseURL = baseURL
         self.token = token
+        self.explicitUserId = userId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : userId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.customHeaders = customHeaders
         self.session = session
     }
@@ -415,7 +702,7 @@ public actor PlexVFS: VFSFileSystem {
                 let mime = VFSMimeType.forFilename("media.\(container)")
                 return VFSEntry(
                     name: item.title,
-                    relativePath: "part:\(part.key)|\(container)",
+                    relativePath: "part:\(part.key)|\(container)|\(item.ratingKey)",
                     isDirectory: false,
                     size: part.size ?? 0,
                     contentType: mime == "application/octet-stream" ? "video/\(container)" : mime
@@ -432,7 +719,7 @@ public actor PlexVFS: VFSFileSystem {
     }
 
     public func stat(at relativePath: String) async throws -> VFSEntry {
-        let (_, container) = try parsePartDescriptor(relativePath)
+        let (_, container, _) = try parsePartDescriptor(relativePath)
         return VFSEntry(
             name: URL(fileURLWithPath: relativePath).lastPathComponent,
             relativePath: relativePath,
@@ -459,7 +746,7 @@ public actor PlexVFS: VFSFileSystem {
         guard !token.isEmpty else {
             throw VFSError.permissionDenied("Plex 需要配置 X-Plex-Token")
         }
-        let (partKey, container) = try parsePartDescriptor(entry.relativePath)
+        let (partKey, container, _) = try parsePartDescriptor(entry.relativePath)
         let cleanedKey = partKey.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         // 令牌仅通过内存态 X-Plex-Token HTTP Header 传递，绝不写入播放 URL
         let streamURL = baseURL.appendingPathComponent(cleanedKey)
@@ -472,6 +759,202 @@ public actor PlexVFS: VFSFileSystem {
             hintsExtension: container,
             onRelease: nil
         )
+    }
+
+    /// 校验当前 `X-Plex-Token` 对应的明确账户身份；若同时配置了 `explicitUserId`，必须与 Token 真实账户一致，严禁写错用户或猜测第一人。
+    public func explicitAccountIdentity() async throws -> String {
+        guard !token.isEmpty else {
+            throw VFSError.permissionDenied("Plex 需要配置 X-Plex-Token")
+        }
+        if let verified = verifiedAccountIdentity, !verified.isEmpty {
+            return verified
+        }
+        let data = try await sendGET(url: baseURL.appendingPathComponent("myplex/account"))
+        struct MyPlexResp: Decodable {
+            struct MyPlex: Decodable {
+                let id: String?
+                let username: String?
+                let title: String?
+                let email: String?
+
+                private enum CodingKeys: String, CodingKey {
+                    case id, username, title, email
+                }
+
+                init(from decoder: Decoder) throws {
+                    let c = try decoder.container(keyedBy: CodingKeys.self)
+                    if let s = try? c.decode(String.self, forKey: .id) {
+                        self.id = s
+                    } else if let n = try? c.decode(Int.self, forKey: .id) {
+                        self.id = String(n)
+                    } else {
+                        self.id = nil
+                    }
+                    self.username = try c.decodeIfPresent(String.self, forKey: .username)
+                    self.title = try c.decodeIfPresent(String.self, forKey: .title)
+                    self.email = try c.decodeIfPresent(String.self, forKey: .email)
+                }
+            }
+            let myPlex: MyPlex?
+            enum CodingKeys: String, CodingKey { case myPlex = "MyPlex" }
+        }
+        guard let decoded = try? JSONDecoder().decode(MyPlexResp.self, from: data),
+              let account = decoded.myPlex else {
+            throw VFSError.permissionDenied("Plex 无法确认当前 Token 对应的明确账户身份，拒绝同步。")
+        }
+        let aliases = [account.username, account.title, account.email, account.id]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let primaryIdentity = aliases.first else {
+            throw VFSError.permissionDenied("Plex 无法确认当前 Token 对应的明确账户身份，拒绝同步。")
+        }
+        if let configured = explicitUserId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty {
+            let matches = aliases.contains { $0.caseInsensitiveCompare(configured) == .orderedSame }
+            guard matches else {
+                throw VFSError.permissionDenied("Plex Token 对应账户（\(primaryIdentity)）与配置的 User ID 不一致，拒绝同步。")
+            }
+        }
+        verifiedAccountIdentity = primaryIdentity
+        return primaryIdentity
+    }
+
+    public func fetchPlaybackState(for relativePath: String) async throws -> MediaServerPlaybackState {
+        let identity = try await explicitAccountIdentity()
+        let (_, _, ratingKey) = try parsePartDescriptor(relativePath)
+        guard let ratingKey, !ratingKey.isEmpty else {
+            throw VFSError.invalidPath("Plex 条目缺少 ratingKey，无法同步进度")
+        }
+        let data = try await sendGET(url: baseURL.appendingPathComponent("library/metadata/\(ratingKey)"))
+        struct MetadataResp: Decodable {
+            struct Container: Decodable {
+                struct Item: Decodable {
+                    let viewOffset: Int64?
+                    let duration: Int64?
+                    let viewCount: Int?
+                    let lastViewedAt: Double?
+                }
+                let metadata: [Item]?
+                enum CodingKeys: String, CodingKey { case metadata = "Metadata" }
+            }
+            let mediaContainer: Container
+            enum CodingKeys: String, CodingKey { case mediaContainer = "MediaContainer" }
+        }
+        let decoded = try JSONDecoder().decode(MetadataResp.self, from: data)
+        let first = decoded.mediaContainer.metadata?.first
+        let posSec = Double(first?.viewOffset ?? 0) / 1000.0
+        let durSec = Double(first?.duration ?? 0) / 1000.0
+        let played = (first?.viewCount ?? 0) > 0
+        let updated = first?.lastViewedAt.map { Date(timeIntervalSince1970: $0) }
+        return MediaServerPlaybackState(
+            positionSeconds: posSec,
+            durationSeconds: durSec,
+            played: played,
+            updatedAt: updated,
+            userIdentity: identity
+        )
+    }
+
+    public func reportPlaybackStarted(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double
+    ) async throws {
+        try await sendTimeline(
+            for: relativePath,
+            positionSeconds: positionSeconds,
+            durationSeconds: durationSeconds,
+            state: "playing"
+        )
+    }
+
+    public func reportPlaybackProgress(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double,
+        isPaused: Bool
+    ) async throws {
+        try await sendTimeline(
+            for: relativePath,
+            positionSeconds: positionSeconds,
+            durationSeconds: durationSeconds,
+            state: isPaused ? "paused" : "playing"
+        )
+    }
+
+    public func reportPlaybackStopped(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double
+    ) async throws {
+        try await sendTimeline(
+            for: relativePath,
+            positionSeconds: positionSeconds,
+            durationSeconds: durationSeconds,
+            state: "stopped"
+        )
+    }
+
+    private func sendTimeline(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double,
+        state: String
+    ) async throws {
+        _ = try await explicitAccountIdentity()
+        let (_, _, ratingKey) = try parsePartDescriptor(relativePath)
+        guard let ratingKey, !ratingKey.isEmpty else {
+            throw VFSError.invalidPath("Plex 条目缺少 ratingKey，无法上报进度")
+        }
+        var comps = URLComponents(url: baseURL.appendingPathComponent(":/timeline"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [
+            URLQueryItem(name: "ratingKey", value: ratingKey),
+            URLQueryItem(name: "key", value: "/library/metadata/\(ratingKey)"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "time", value: String(Self.safeMilliseconds(fromSeconds: positionSeconds))),
+            URLQueryItem(name: "duration", value: String(Self.safeMilliseconds(fromSeconds: durationSeconds)))
+        ]
+        guard let url = comps?.url else {
+            throw VFSError.invalidPath("Invalid Plex timeline URL")
+        }
+        _ = try await sendGET(url: url)
+        if durationSeconds.isFinite, durationSeconds > 0, positionSeconds.isFinite,
+           positionSeconds / durationSeconds >= 0.90 {
+            if !markedPlayedKeys.contains(ratingKey) {
+                try await setPlayed(true, for: relativePath)
+            }
+        } else {
+            markedPlayedKeys.remove(ratingKey)
+        }
+    }
+
+    public func setPlayed(_ played: Bool, for relativePath: String) async throws {
+        _ = try await explicitAccountIdentity()
+        let (_, _, ratingKey) = try parsePartDescriptor(relativePath)
+        guard let ratingKey, !ratingKey.isEmpty else {
+            throw VFSError.invalidPath("Plex 条目缺少 ratingKey，无法更新已看状态")
+        }
+        let endpoint = played ? ":/scrobble" : ":/unscrobble"
+        var comps = URLComponents(url: baseURL.appendingPathComponent(endpoint), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [
+            URLQueryItem(name: "identifier", value: "com.plexapp.plugins.library"),
+            URLQueryItem(name: "key", value: ratingKey)
+        ]
+        guard let url = comps?.url else {
+            throw VFSError.invalidPath("Invalid Plex scrobble URL")
+        }
+        _ = try await sendGET(url: url)
+        if played {
+            markedPlayedKeys.insert(ratingKey)
+        } else {
+            markedPlayedKeys.remove(ratingKey)
+        }
+    }
+
+    private static func safeMilliseconds(fromSeconds seconds: Double) -> Int64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let clamped = min(seconds, 1_000_000_000.0)
+        return Int64((clamped * 1000.0).rounded())
     }
 
     private func sendGET(url: URL) async throws -> Data {
@@ -495,15 +978,23 @@ public actor PlexVFS: VFSFileSystem {
         return data
     }
 
-    private func parsePartDescriptor(_ relativePath: String) throws -> (String, String) {
+    private func parsePartDescriptor(_ relativePath: String) throws -> (String, String, String?) {
         guard relativePath.hasPrefix("part:") else {
             throw VFSError.invalidPath("Invalid Plex part path: \(relativePath)")
         }
         let body = String(relativePath.dropFirst("part:".count))
-        let parts = body.split(separator: "|", maxSplits: 1).map(String.init)
-        let key = parts[0]
-        let container = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "mp4"
-        return (key, container)
+        let parts = body.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+        guard let rawKey = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawKey.isEmpty else {
+            throw VFSError.invalidPath("Empty Plex part key: \(relativePath)")
+        }
+        let container = parts.count > 1 && !parts[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            : "mp4"
+        let ratingKey = parts.count > 2 && !parts[2].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        return (rawKey, container, ratingKey)
     }
 }
 
@@ -512,7 +1003,7 @@ public actor PlexVFS: VFSFileSystem {
 /// 统一网络媒体源连接会话：屏蔽 SMB / WebDAV / HTTP(HLS) / Emby / Jellyfin / Plex 差异，
 /// 提供统一的目录浏览、点播目标解析与会话断开释放。
 public actor NetworkSourceSession {
-    public let config: NetworkMediaSourceConfig
+    public nonisolated let config: NetworkMediaSourceConfig
     private let secret: NetworkSourceSecret?
     private let session: URLSession
 
@@ -618,8 +1109,8 @@ public actor NetworkSourceSession {
     public func preparePlaybackTarget(relativePath: String, title: String? = nil) async throws -> RemotePlaybackTarget {
         let resolvedName: String
         if relativePath.hasPrefix("item:") || relativePath.hasPrefix("part:") {
-            let parts = relativePath.split(separator: "|", maxSplits: 1).map(String.init)
-            let ext = parts.count > 1 ? parts[1] : "mp4"
+            let parts = relativePath.split(separator: "|", maxSplits: 2).map(String.init)
+            let ext = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "mp4"
             resolvedName = title.map { "\($0).\(ext)" } ?? "media.\(ext)"
         } else {
             let last = URL(fileURLWithPath: relativePath).lastPathComponent
@@ -685,7 +1176,29 @@ public actor NetworkSourceSession {
             )
         case .webdav:
             let vfs = try getOrCreateWebDAVVFS()
-            return try await vfs.directPlaybackTarget(for: entry)
+            let ext = URL(fileURLWithPath: entry.name).pathExtension.lowercased()
+            if ext == "m3u8" || entry.mediaContainer == "m3u8" {
+                return try await vfs.directPlaybackTarget(for: entry)
+            }
+            do {
+                let handle = try await vfs.openFileWithRangeProbe(at: entry.relativePath)
+                return .proxiedFile(
+                    handle: handle,
+                    filename: entry.name,
+                    title: entry.name,
+                    hintsExtension: ext.isEmpty ? nil : ext,
+                    onRelease: {
+                        await handle.cancel()
+                        await handle.close()
+                    }
+                )
+            } catch VFSError.unsupported {
+                // 服务端不支持 Range 随机读或无法通过 HEAD/Range 探测长度时，安全回退至带鉴权头的直连播放
+                return try await vfs.directPlaybackTarget(for: entry)
+            } catch let urlError as URLError where Self.isOfflineReachabilityError(urlError) {
+                // 断网或网络不可达时允许回退返回可准备的直连 URL（保留 401/403/404 与服务端 5xx 错误不吞掉）
+                return try await vfs.directPlaybackTarget(for: entry)
+            }
         case .http:
             let vfs = try getOrCreateHTTPVFS()
             return try await vfs.directPlaybackTarget(for: entry)
@@ -697,6 +1210,123 @@ public actor NetworkSourceSession {
             return try await vfs.directPlaybackTarget(for: entry)
         case .local:
             throw VFSError.unsupported("Use LocalVFS for local sources")
+        }
+    }
+
+    /// 打开远端可读文件句柄，供离线下载队列按字节偏移断点续传（支持 SMB / WebDAV / HTTP / Emby / Jellyfin / Plex）。
+    /// 关闭返回的句柄时会自动释放底层网络会话连接，避免 SMB 等长连接泄漏。
+    public func openFileForDownload(relativePath: String) async throws -> any VFSFileHandle {
+        let underlying: any VFSFileHandle
+        switch config.protocolKind {
+        case .smb:
+            underlying = try await getOrCreateSMBVFS().openFile(at: relativePath)
+        case .webdav:
+            underlying = try await getOrCreateWebDAVVFS().openFile(at: relativePath)
+        case .http:
+            underlying = try await getOrCreateHTTPVFS().openFile(at: relativePath)
+        case .emby, .jellyfin:
+            underlying = try await getOrCreateEmbyVFS().openFile(at: relativePath)
+        case .plex:
+            underlying = try await getOrCreatePlexVFS().openFile(at: relativePath)
+        case .local:
+            throw VFSError.unsupported("Local source does not require network download session")
+        }
+        return SessionReleasingFileHandle(underlying: underlying, onClose: { [weak self] in
+            await self?.disconnect()
+        })
+    }
+
+    public func fetchServerPlaybackState(for relativePath: String) async throws -> MediaServerPlaybackState? {
+        switch config.protocolKind {
+        case .emby, .jellyfin:
+            return try await getOrCreateEmbyVFS().fetchPlaybackState(for: relativePath)
+        case .plex:
+            return try await getOrCreatePlexVFS().fetchPlaybackState(for: relativePath)
+        default:
+            return nil
+        }
+    }
+
+    public func reportServerPlaybackStarted(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double
+    ) async throws {
+        switch config.protocolKind {
+        case .emby, .jellyfin:
+            try await getOrCreateEmbyVFS().reportPlaybackStarted(
+                for: relativePath,
+                positionSeconds: positionSeconds,
+                durationSeconds: durationSeconds
+            )
+        case .plex:
+            try await getOrCreatePlexVFS().reportPlaybackStarted(
+                for: relativePath,
+                positionSeconds: positionSeconds,
+                durationSeconds: durationSeconds
+            )
+        default:
+            break
+        }
+    }
+
+    public func reportServerPlaybackProgress(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double,
+        isPaused: Bool
+    ) async throws {
+        switch config.protocolKind {
+        case .emby, .jellyfin:
+            try await getOrCreateEmbyVFS().reportPlaybackProgress(
+                for: relativePath,
+                positionSeconds: positionSeconds,
+                durationSeconds: durationSeconds,
+                isPaused: isPaused
+            )
+        case .plex:
+            try await getOrCreatePlexVFS().reportPlaybackProgress(
+                for: relativePath,
+                positionSeconds: positionSeconds,
+                durationSeconds: durationSeconds,
+                isPaused: isPaused
+            )
+        default:
+            break
+        }
+    }
+
+    public func reportServerPlaybackStopped(
+        for relativePath: String,
+        positionSeconds: Double,
+        durationSeconds: Double
+    ) async throws {
+        switch config.protocolKind {
+        case .emby, .jellyfin:
+            try await getOrCreateEmbyVFS().reportPlaybackStopped(
+                for: relativePath,
+                positionSeconds: positionSeconds,
+                durationSeconds: durationSeconds
+            )
+        case .plex:
+            try await getOrCreatePlexVFS().reportPlaybackStopped(
+                for: relativePath,
+                positionSeconds: positionSeconds,
+                durationSeconds: durationSeconds
+            )
+        default:
+            break
+        }
+    }
+
+    public func setServerPlayed(_ played: Bool, for relativePath: String) async throws {
+        switch config.protocolKind {
+        case .emby, .jellyfin:
+            try await getOrCreateEmbyVFS().setPlayed(played, for: relativePath)
+        case .plex:
+            try await getOrCreatePlexVFS().setPlayed(played, for: relativePath)
+        default:
+            break
         }
     }
 
@@ -712,6 +1342,15 @@ public actor NetworkSourceSession {
     }
 
     // MARK: - Private Builders
+
+    private static func isOfflineReachabilityError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed:
+            return true
+        default:
+            return false
+        }
+    }
 
     private func makeSMBCredentials() -> SMBCredentials? {
         let user = config.username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -785,10 +1424,41 @@ public actor NetworkSourceSession {
         let vfs = PlexVFS(
             baseURL: url,
             token: secret?.apiToken ?? secret?.password ?? "",
+            userId: config.remoteUserId,
             customHeaders: secret?.customHeaders ?? [:],
             session: session
         )
         self.plexVFS = vfs
         return vfs
+    }
+}
+
+private actor SessionReleasingFileHandle: VFSFileHandle {
+    nonisolated let length: UInt64
+    nonisolated let contentType: String
+    private let underlying: any VFSFileHandle
+    private var onClose: (@Sendable () async -> Void)?
+
+    init(underlying: any VFSFileHandle, onClose: @escaping @Sendable () async -> Void) {
+        self.length = underlying.length
+        self.contentType = underlying.contentType
+        self.underlying = underlying
+        self.onClose = onClose
+    }
+
+    func read(at offset: UInt64, length: Int) async throws -> Data {
+        try await underlying.read(at: offset, length: length)
+    }
+
+    func cancel() async {
+        await underlying.cancel()
+    }
+
+    func close() async {
+        await underlying.close()
+        if let release = onClose {
+            onClose = nil
+            await release()
+        }
     }
 }

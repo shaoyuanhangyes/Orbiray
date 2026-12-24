@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- macOS / iOS / tvOS 三端共享同一 iCloud Key-Value Store 标识符。
+	     此文件为可选真实签名配置：默认构建不强制挂接，以免缺少 Apple iCloud capability 时签名失败。
+	     启用方式：xcodebuild ... -xcconfig apple/App/iCloudSync.xcconfig -->
+	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
+	<string>$(TeamIdentifierPrefix)com.orbiray.player.shared</string>
+</dict>
+</plist>

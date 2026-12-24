@@ -771,17 +771,40 @@ final class VFSKitTests: XCTestCase {
                 }
                 return (HTTPURLResponse(url: url, statusCode: 207, httpVersion: nil, headerFields: nil)!, Data(xml.utf8))
             }
+            if url.path.hasSuffix(".mkv") {
+                XCTAssertEqual(url.absoluteString, "https://dav.example.local/dav/Dune/Dune.2021.mkv")
+                XCTAssertTrue(req.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Basic ") == true)
+                if req.httpMethod == "HEAD" {
+                    XCTFail("preparePlaybackTarget should probe with bytes=0-0 directly without redundant HEAD")
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length": "1024"])!, Data())
+                }
+                if req.value(forHTTPHeaderField: "Range") == "bytes=0-0" {
+                    return (HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: ["Content-Range": "bytes 0-0/1024"])!, Data([0]))
+                }
+                XCTAssertEqual(req.value(forHTTPHeaderField: "Range"), "bytes=10-13")
+                return (HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: ["Content-Range": "bytes 10-13/1024"])!, Data([1,2,3,4]))
+            }
             if url.path.hasSuffix(".nfo") {
                 if req.httpMethod == "HEAD" {
                     return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length": "\(nfoBody.count)"])!, Data())
                 }
-                return (HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: nil)!, nfoBody)
+                return (HTTPURLResponse(
+                    url: url,
+                    statusCode: 206,
+                    httpVersion: nil,
+                    headerFields: ["Content-Range": "bytes 0-\(nfoBody.count - 1)/\(nfoBody.count)"]
+                )!, nfoBody)
             }
             if url.path.hasSuffix("poster.jpg") {
                 if req.httpMethod == "HEAD" {
                     return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length": "\(posterBody.count)"])!, Data())
                 }
-                return (HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: nil)!, posterBody)
+                return (HTTPURLResponse(
+                    url: url,
+                    statusCode: 206,
+                    httpVersion: nil,
+                    headerFields: ["Content-Range": "bytes 0-\(posterBody.count - 1)/\(posterBody.count)"]
+                )!, posterBody)
             }
             return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
         }
@@ -811,14 +834,111 @@ final class VFSKitTests: XCTestCase {
         XCTAssertEqual(fetchedPoster, posterBody)
 
         let target = try await netSession.preparePlaybackTarget(relativePath: "Dune/Dune.2021.mkv", title: "Dune")
-        if case .directURL(let playURL, let headers, let title, let ext, _) = target {
-            XCTAssertEqual(playURL.absoluteString, "https://dav.example.local/dav/Dune/Dune.2021.mkv")
-            XCTAssertTrue(headers["Authorization"]?.hasPrefix("Basic ") == true)
+        if case .proxiedFile(let handle, let filename, let title, let ext, let release) = target {
+            XCTAssertEqual(filename, "Dune.2021.mkv")
             XCTAssertEqual(title, "Dune")
             XCTAssertEqual(ext, "mkv")
+            let bytes = try await handle.read(at: 10, length: 4)
+            XCTAssertEqual(bytes, Data([1,2,3,4]))
+            await release()
+            do {
+                _ = try await handle.read(at: 0, length: 1)
+                XCTFail("Released handle must be closed")
+            } catch VFSError.closed {}
         } else {
-            XCTFail("Expected directURL target for WebDAV library playback")
+            XCTFail("Expected WebDAV range proxy")
         }
+        await netSession.disconnect()
+    }
+
+    func testWebDAVP1RegressionRangeIgnoreHead405MissingLengthAndAuth() async throws {
+        final class MockWebDAVURLProtocol: URLProtocol {
+            nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let handler = Self.handler else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                do {
+                    let (resp, data) = try handler(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockWebDAVURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { MockWebDAVURLProtocol.handler = nil }
+
+        let base = URL(string: "https://dav.example.local")!
+        let dav = WebDAVVFS(baseURL: base, rootPath: "/dav", username: "viewer", password: "pw", session: session)
+
+        // 1. HEAD 正常带长度但 GET 忽略 Range 返回 200 -> 播放准备回退直连且保留鉴权头
+        MockWebDAVURLProtocol.handler = { req in
+            let url = req.url!
+            if req.httpMethod == "HEAD" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length": "1048576"])!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(repeating: 0xAB, count: 64))
+        }
+        let sourceConfig = NetworkMediaSourceConfig(
+            id: "src-dav-p1",
+            name: "DAV P1",
+            protocolKind: .webdav,
+            host: "https://dav.example.local",
+            rootPath: "/dav",
+            username: "viewer",
+            isSyncedWithBackend: true
+        )
+        let netSession = NetworkSourceSession(config: sourceConfig, secret: NetworkSourceSecret(password: "pw"), urlSession: session)
+        let fallbackTarget = try await netSession.preparePlaybackTarget(relativePath: "movie.mkv", title: "Movie")
+        if case .directURL(_, let headers, _, _, _) = fallbackTarget {
+            XCTAssertTrue(headers["Authorization"]?.hasPrefix("Basic ") == true)
+        } else {
+            XCTFail("Expected directURL fallback when GET ignores Range with 200")
+        }
+
+        // 2. HEAD 405 -> 回退 bytes=0-0 探测总长度
+        MockWebDAVURLProtocol.handler = { req in
+            let url = req.url!
+            if req.httpMethod == "HEAD" {
+                return (HTTPURLResponse(url: url, statusCode: 405, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Range"), "bytes=0-0")
+            return (HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: ["Content-Range": "bytes 0-0/2048"])!, Data([0]))
+        }
+        let entry405 = try await dav.stat(at: "movie.mkv")
+        XCTAssertEqual(entry405.size, 2048)
+
+        // 3. HEAD 200 缺 Content-Length -> 回退 bytes=0-0 探测总长度
+        MockWebDAVURLProtocol.handler = { req in
+            let url = req.url!
+            if req.httpMethod == "HEAD" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Range"), "bytes=0-0")
+            return (HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: ["Content-Range": "bytes 0-0/4096"])!, Data([0]))
+        }
+        let entryNoLen = try await dav.stat(at: "movie.mkv")
+        XCTAssertEqual(entryNoLen.size, 4096)
+
+        // 4. 403 鉴权拒绝 -> 直接抛出 permissionDenied，不误回退直连
+        MockWebDAVURLProtocol.handler = { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        do {
+            _ = try await netSession.preparePlaybackTarget(relativePath: "movie.mkv", title: "Movie")
+            XCTFail("Expected permissionDenied on 403")
+        } catch VFSError.permissionDenied {}
+
         await netSession.disconnect()
     }
 }

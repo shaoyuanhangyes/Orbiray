@@ -459,10 +459,11 @@ struct OrbiraySelfTestMain {
         let localVFS = LocalVFS(rootURL: mkvURL.deletingLastPathComponent())
         let handle = try await localVFS.openFile(at: mkvURL.lastPathComponent)
         let proxy = LocalHTTPStreamProxy(chunkSize: 128 * 1024, maxCacheBytesPerResource: 1024 * 1024)
-        let reg = try await proxy.register(handle: handle, filename: mkvURL.lastPathComponent)
+        let reg = try await proxy.register(handle: handle, filename: "stream")
         defer { Task { await proxy.stop() } }
 
-        try await mpv.load(url: reg.url, startPosition: 1.0, headers: nil)
+        let router = await MainActor.run { PlayerSessionController(mpvBackend: mpv) }
+        try await router.load(url: reg.url, startPosition: 1.0, autoPlay: false)
         try await MainActor.run {
             try expectEqual(driver.lastLoadedWidth, 3840, "Loopback-streamed MKV width must be 3840")
             try expect(mpv.duration >= 2.5, "Loopback-streamed MKV duration >= 2.5s")

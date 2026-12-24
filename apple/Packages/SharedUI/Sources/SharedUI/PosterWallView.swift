@@ -213,34 +213,124 @@ private struct ShelfButton<Label: View>: View {
     }
 }
 
+/// 在详情页滑出或导航栈返回时保护主屏幕/列表的垂直滚动位置，避免回到顶部。
+struct OptionalVerticalScrollPreserver: ViewModifier {
+    let isObscured: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, tvOS 18, *) {
+            content.modifier(MeasuredVerticalScrollPreserver(isObscured: isObscured))
+        } else {
+            content
+        }
+    }
+}
+
+@available(iOS 18, macOS 15, tvOS 18, *)
+private struct MeasuredVerticalScrollPreserver: ViewModifier {
+    let isObscured: Bool
+    @State private var position = ScrollPosition(edge: .top)
+    @State private var savedY: CGFloat = 0
+    @State private var currentY: CGFloat = 0
+    @State private var restoring = false
+    @State private var isAppeared = true
+
+    private func restoreIfNeeded() {
+        guard savedY > 1 else { return }
+        let target = savedY
+        restoring = true
+        if abs(currentY - target) > 2 {
+            position.scrollTo(y: target)
+        }
+        Task { @MainActor in
+            if abs(currentY - target) > 2 {
+                position.scrollTo(y: target)
+            }
+            restoring = false
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                max(0, geo.contentOffset.y + geo.contentInsets.top)
+            } action: { _, newY in
+                currentY = newY
+                if isAppeared && !isObscured && !restoring {
+                    savedY = newY
+                }
+            }
+            .onChange(of: isObscured) { wasObscured, nowObscured in
+                if wasObscured && !nowObscured {
+                    restoreIfNeeded()
+                }
+            }
+            .onDisappear {
+                isAppeared = false
+            }
+            .onAppear {
+                let returning = !isAppeared
+                isAppeared = true
+                if returning || !isObscured {
+                    restoreIfNeeded()
+                }
+            }
+    }
+}
+
 public struct PosterWallView: View {
     public let isLoading: Bool
+    let isObscured: Bool
     let watching: [String: Double]
+    let watchingSeasons: [String: Int]
+    let seasonWatching: [String: Double]
+    let unwatchedCounts: [String: Int]
+    let seasonUnwatchedCounts: [String: Int]
+    let bookmarkedIDs: Set<String>
+    let favoritedIDs: Set<String>
     public let errorMessage: String?
     public let onOpenLocalFile: () -> Void
     public let onRefresh: (() -> Void)?
 
     let gallery: [GalleryTitle]
-    let onSelectGallery: (GalleryTitle) -> Void
+    let onSelectGallery: (GallerySelection) -> Void
+    let onPlayGallery: ((GallerySelection) -> Void)?
     let onBrowseSources: () -> Void
     @State private var expanded: Set<String> = []
     @State private var genre: String?
 
     public init(
         isLoading: Bool = false,
+        isObscured: Bool = false,
         watching: [String: Double] = [:],
+        watchingSeasons: [String: Int] = [:],
+        seasonWatching: [String: Double] = [:],
+        unwatchedCounts: [String: Int] = [:],
+        seasonUnwatchedCounts: [String: Int] = [:],
+        bookmarkedIDs: Set<String> = [],
+        favoritedIDs: Set<String> = [],
         errorMessage: String? = nil,
         gallery: [GalleryTitle] = [],
-        onSelectGallery: @escaping (GalleryTitle) -> Void = { _ in },
+        onSelectGallery: @escaping (GallerySelection) -> Void = { _ in },
+        onPlayGallery: ((GallerySelection) -> Void)? = nil,
         onBrowseSources: @escaping () -> Void = {},
         onOpenLocalFile: @escaping () -> Void,
         onRefresh: (() -> Void)? = nil
     ) {
         self.gallery = gallery
         self.onSelectGallery = onSelectGallery
+        self.onPlayGallery = onPlayGallery
         self.onBrowseSources = onBrowseSources
         self.isLoading = isLoading
+        self.isObscured = isObscured
         self.watching = watching
+        self.watchingSeasons = watchingSeasons
+        self.seasonWatching = seasonWatching
+        self.unwatchedCounts = unwatchedCounts
+        self.seasonUnwatchedCounts = seasonUnwatchedCounts
+        self.bookmarkedIDs = bookmarkedIDs
+        self.favoritedIDs = favoritedIDs
         self.errorMessage = errorMessage
         self.onOpenLocalFile = onOpenLocalFile
         self.onRefresh = onRefresh
@@ -254,33 +344,68 @@ public struct PosterWallView: View {
         let poster: URL?
         let wide: URL?
         let progress: Double?
+        let unwatchedCount: Int
+        let bookmarked: Bool
+        let favorited: Bool
         let series: Bool
         let genres: [String]
         let select: () -> Void
+        let quickPlay: (() -> Void)?
     }
 
-    private func card(_ item: GalleryTitle) -> Card {
-        Card(id: item.id, title: item.title, originalTitle: item.originalTitle, caption: item.isSeries ? uiText("\(item.seasons.count) 季", "\(item.seasons.count) seasons") : item.year ?? "",
-             poster: item.poster, wide: item.backdrop, progress: watching[item.id], series: item.isSeries,
-             genres: item.genres, select: { onSelectGallery(item) })
+    private func seasonCard(_ item: GalleryDisplayItem, progressOverride: Double? = nil, useShowQuickPlay: Bool = false) -> Card {
+        let unwatched: Int = {
+            guard item.isSeries else { return 0 }
+            if let exact = seasonUnwatchedCounts[item.id] { return exact }
+            if item.title.seasons.count == 1, let total = unwatchedCounts[item.title.id] { return total }
+            return 0
+        }()
+        let progress = progressOverride ?? seasonWatching[item.id] ?? (item.season == nil ? watching[item.title.id] : nil)
+        let selection = item.selection
+        let playSelection = useShowQuickPlay ? GallerySelection(title: item.title, season: nil) : selection
+        return Card(
+            id: item.id,
+            title: item.title.title,
+            originalTitle: item.title.originalTitle,
+            caption: item.isSeries ? item.caption : (item.year ?? ""),
+            poster: item.poster,
+            wide: item.title.backdrop,
+            progress: progress,
+            unwatchedCount: unwatched,
+            bookmarked: bookmarkedIDs.contains(item.title.id),
+            favorited: favoritedIDs.contains(item.title.id),
+            series: item.isSeries,
+            genres: item.title.genres,
+            select: { onSelectGallery(selection) },
+            quickPlay: onPlayGallery.map { play in { play(playSelection) } }
+        )
     }
 
     public var body: some View {
-        let all = unique(gallery.map(card))
+        let visibleTitles = gallery.filter {
+            $0.poster != nil || watching[$0.id] != nil || bookmarkedIDs.contains($0.id) || favoritedIDs.contains($0.id)
+        }
+        let expandedItems = GalleryDisplayItem.expand(visibleTitles)
+        let all = unique(expandedItems.map { seasonCard($0) })
+        let hasUnscrapedOnly = !gallery.isEmpty && all.isEmpty
         let picks = daily(all)
 
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 26) {
+            VStack(alignment: .leading, spacing: 26) {
                 if let errorMessage { Text(errorMessage).foregroundStyle(.orange) }
                 if all.isEmpty {
                     if isLoading { ProgressView(uiText("正在扫描媒体源…")) }
                     else {
                         VStack(spacing: 16) {
-                            Image(systemName: "film.stack").font(.largeTitle)
-                            Text(uiText("在「文件」中添加来源，开始浏览海报")).font(.headline)
+                            Image(systemName: hasUnscrapedOnly ? "photo.on.rectangle.angled" : "film.stack").font(.largeTitle)
+                            Text(hasUnscrapedOnly
+                                 ? uiText("已扫描到媒体，但暂无已刮削海报")
+                                 : uiText("在「文件」中添加来源，开始浏览海报")).font(.headline)
                             Button(uiText("前往文件"), action: onBrowseSources).buttonStyle(.borderedProminent)
                             #if os(macOS)
-                            Button(uiText("打开本地文件"), action: onOpenLocalFile)
+                            if !hasUnscrapedOnly {
+                                Button(uiText("打开本地文件"), action: onOpenLocalFile)
+                            }
                             #endif
                         }
                         .frame(maxWidth: .infinity)
@@ -292,10 +417,24 @@ public struct PosterWallView: View {
                         #endif
                     }
                 } else {
-                    let featured = picks.filter { $0.wide != nil }
-                    let ongoing = all.filter { $0.progress != nil }
+                    // 「继续观看」按部合并并指向当前正在追的季；「今日推荐」每剧仅展示一张横图，避免多季横图重复。
+                    let ongoing: [Card] = unique(visibleTitles.compactMap { show in
+                        guard let fraction = watching[show.id] else { return nil }
+                        let activeSeason = show.isSeries ? (watchingSeasons[show.id] ?? show.seasonNumbers.first) : nil
+                        let display = GalleryDisplayItem(title: show, season: activeSeason)
+                        return seasonCard(display, progressOverride: fraction, useShowQuickPlay: true)
+                    })
+                    let featured: [Card] = daily(unique(visibleTitles.compactMap { show in
+                        guard show.backdrop != nil else { return nil }
+                        let display = GalleryDisplayItem(title: show, season: show.isSeries ? show.seasonNumbers.first : nil)
+                        return seasonCard(display)
+                    }))
+                    let watchlist = all.filter(\.bookmarked)
+                    let favorites = all.filter(\.favorited)
                     if !ongoing.isEmpty { shelf(uiText("继续观看"), ongoing, wide: true) }
                     else if !featured.isEmpty { shelf(uiText("今日推荐"), Array(featured.suffix(10)), wide: true) }
+                    if !watchlist.isEmpty { shelf(uiText("待看清单", "Watchlist"), watchlist) }
+                    if !favorites.isEmpty { shelf(uiText("我的收藏", "Favorites"), favorites) }
                     if all.count > 5 { shelf(uiText("每日精选"), Array(picks.prefix(20))) }
                     categories(all)
                     shelf(uiText("电影"), all.filter { !$0.series })
@@ -303,6 +442,7 @@ public struct PosterWallView: View {
                 }
             }.padding(22)
         }
+        .modifier(OptionalVerticalScrollPreserver(isObscured: isObscured))
         #if os(iOS)
         .defaultScrollAnchor(all.isEmpty ? .center : .top)
         .scrollBounceBehavior(.basedOnSize)
@@ -363,20 +503,51 @@ public struct PosterWallView: View {
             if count > 1 {
                 Button(expanded.contains(title) ? uiText("收起") : uiText("查看全部")) {
                     if expanded.contains(title) { expanded.remove(title) } else { expanded.insert(title) }
-                }.buttonStyle(.plain).foregroundStyle(.orange)
+                }.buttonStyle(.plain).foregroundStyle(Color.orbirayAccent)
             }
         }
     }
 
     private func tile(_ card: Card, wide: Bool) -> some View {
-        let button = ShelfButton(action: card.select) {
+        let action: () -> Void = (wide && card.progress != nil) ? (card.quickPlay ?? card.select) : card.select
+        let button = ShelfButton(action: action) {
             VStack(alignment: .leading, spacing: 5) {
                 Color.gray.opacity(0.16).aspectRatio(wide ? 16/9 : 2/3, contentMode: .fit)
                     .overlay { LocalPosterImage(fileURL: wide ? card.wide ?? card.poster : card.poster) }
+                    .overlay(alignment: .topLeading) {
+                        HStack(spacing: 4) {
+                            if card.favorited {
+                                Image(systemName: "star.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.yellow)
+                                    .padding(4)
+                                    .background(.black.opacity(0.55), in: Circle())
+                            }
+                            if card.bookmarked {
+                                Image(systemName: "bookmark.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.orbirayAccent)
+                                    .padding(4)
+                                    .background(.black.opacity(0.55), in: Circle())
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if card.series, card.unwatchedCount > 0 {
+                            Text("\(card.unwatchedCount)")
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orbirayAccent, in: Capsule())
+                                .padding(6)
+                        }
+                    }
                     .overlay(alignment: .bottomLeading) {
                         if let progress = card.progress, progress > 0 {
                             GeometryReader { g in
-                                Color.orange.frame(width: g.size.width * min(progress, 1))
+                                Color.orbirayAccent.frame(width: g.size.width * min(progress, 1))
                             }.frame(height: 4).background(.black.opacity(0.5))
                         }
                     }
@@ -389,6 +560,12 @@ public struct PosterWallView: View {
         return button.buttonStyle(.card)
         #else
         return button.buttonStyle(.plain)
+            .contextMenu {
+                Button(uiText("查看详情", "Details"), action: card.select)
+                if let quickPlay = card.quickPlay {
+                    Button(uiText("继续播放", "Play"), action: quickPlay)
+                }
+            }
         #endif
     }
 
@@ -408,7 +585,7 @@ public struct PosterWallView: View {
                                 .overlay(colors[index % colors.count].opacity(0.58))
                                 .overlay { Text(name).font(.title2.bold()).shadow(radius: 4) }
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
-                                .overlay { RoundedRectangle(cornerRadius: 10).stroke(genre == name ? Color.orange : .clear, lineWidth: 3) }
+                                .overlay { RoundedRectangle(cornerRadius: 10).stroke(genre == name ? Color.orbirayAccent : .clear, lineWidth: 3) }
                         }.buttonStyle(.plain).id(name)
                     }
                 }
@@ -518,7 +695,7 @@ public struct MediaDetailView: View {
                 if !activeItem.isSourceBoundLocally {
                     Text(uiText("此媒体源尚未绑定本机文件夹（或目录已移动），出于安全策略不会直接信任服务端路径。请先点击「在本机重新指定目录…」。"))
                         .font(.callout)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.orbirayAccent)
                 }
 
                 if !activeItem.overview.isEmpty {

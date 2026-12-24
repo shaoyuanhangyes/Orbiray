@@ -32,9 +32,15 @@ public enum SidebarDestination: String, CaseIterable, Identifiable {
 public struct OrbirayApp: App {
     @StateObject private var appState = OrbirayAppState()
     @State private var selectedSection: SidebarDestination? = .home
+    @ObservedObject private var theme = OrbirayTheme.shared
     @State private var searchText = ""
-    @State private var searchSelection: GalleryTitle?
-    @State private var selectedGallery: GalleryTitle?
+    @State private var searchSort = 0
+    @State private var searchSelection: GallerySelection?
+    @State private var selectedGallery: GallerySelection?
+    @State private var didInitializeHome = false
+    #if !os(macOS)
+    @State private var homePath = NavigationPath()
+    #endif
     #if os(iOS)
     @State private var choosingFolder = false
     @State private var rebindingID: String?
@@ -43,23 +49,27 @@ public struct OrbirayApp: App {
     private struct MobileLaunch: Identifiable {
         let id = UUID()
         let title: String
+        let sourceKey: String?
         let files: [VFSEntry]
         let selected: Int
+        let autoPlayNext: Bool
         let prepare: @MainActor (VFSEntry?) async -> PlaybackLaunchRequest?
     }
     @State private var mobileLaunch: MobileLaunch?
     private func startPlayback(_ file: VFSEntry, files: [VFSEntry], title: String = "",
+                               sourceKey: String? = nil,
+                               autoPlayNext: Bool = false,
                                prepare: @escaping @MainActor (VFSEntry) async -> PlaybackLaunchRequest?) {
         guard mobileLaunch == nil else { return }
         let list = files.contains(where: { $0.id == file.id }) ? files : [file]
-        mobileLaunch = MobileLaunch(title: title, files: list, selected: list.firstIndex { $0.id == file.id } ?? 0) {
+        mobileLaunch = MobileLaunch(title: title, sourceKey: sourceKey, files: list, selected: list.firstIndex { $0.id == file.id } ?? 0, autoPlayNext: autoPlayNext) {
             await prepare($0 ?? file)
         }
     }
 
     private func startGallery(_ title: GalleryTitle, file: VFSEntry) {
         let files = title.seasonNumbers.flatMap { title.seasons[$0] ?? [] }
-        startPlayback(file, files: files, title: title.title) {
+        startPlayback(file, files: files, title: title.title, sourceKey: title.sourceKey, autoPlayNext: title.isSeries) {
             await appState.prepareGalleryPlayback($0, sourceKey: title.sourceKey)
         }
     }
@@ -73,14 +83,18 @@ public struct OrbirayApp: App {
     @State private var failure: String?
     @State private var playlist: [PendingPlayback] = []
     @State private var index = 0
+    @State private var playlistAutoPlayNext = false
     private var showingPlayer: Bool { pending != nil || activeFullscreenRequest != nil || failure != nil }
 
     private func playList<T: Identifiable>(_ entries: [T], selected: T,
+        label: (T) -> String = { _ in "" },
+        autoPlayNext: Bool = false,
         error: @escaping @MainActor () -> String? = { nil },
         load: @escaping @MainActor (T) async -> PlaybackLaunchRequest?) {
         let position = entries.firstIndex { $0.id == selected.id }
         let list = position == nil ? [selected] : entries
-        playlist = list.map { entry in PendingPlayback(error: error) { await load(entry) } }
+        playlistAutoPlayNext = autoPlayNext
+        playlist = list.map { entry in PendingPlayback(title: label(entry), error: error) { await load(entry) } }
         selectVideo(position ?? 0)
     }
 
@@ -102,7 +116,7 @@ public struct OrbirayApp: App {
         index = next
         failure = nil
         activeFullscreenRequest = nil
-        pending = PendingPlayback(error: playlist[next].error, load: playlist[next].load)
+        pending = PendingPlayback(title: playlist[next].title, error: playlist[next].error, load: playlist[next].load)
     }
 
     private func finishPlayback() {
@@ -110,6 +124,7 @@ public struct OrbirayApp: App {
         failure = nil
         activeFullscreenRequest = nil
         playlist = []
+        playlistAutoPlayNext = false
     }
 
     private func openFile(_ url: URL) {
@@ -155,7 +170,11 @@ public struct OrbirayApp: App {
                                 .environmentObject(playbackSize)
                                 .environment(\.playbackActions, PlaybackActions(
                                     retry: { selectVideo(index) }, open: openFile,
-                                    move: moveVideo))
+                                    move: moveVideo,
+                                    hasPrevious: playlist.indices.contains(index - 1),
+                                    hasNext: playlist.indices.contains(index + 1),
+                                    autoPlayNext: playlistAutoPlayNext && playlist.indices.contains(index + 1),
+                                    nextTitle: playlist.indices.contains(index + 1) ? (playlist[index + 1].title.isEmpty ? uiText("下一集", "Next Episode") : playlist[index + 1].title) : nil))
                                 .id(request.id)
                         }
                     }
@@ -222,7 +241,7 @@ public struct OrbirayApp: App {
         #else
         WindowGroup {
             TabView(selection: $selectedSection) {
-                NavigationStack { posterWallView }
+                NavigationStack(path: $homePath) { posterWallView }
                     .tabItem { Label(uiText("主屏幕"), systemImage: "play") }.tag(Optional(SidebarDestination.home))
                 NavigationStack { filesView }
                     .tabItem { Label(uiText("文件"), systemImage: "folder") }.tag(Optional(SidebarDestination.files))
@@ -238,17 +257,23 @@ public struct OrbirayApp: App {
             }
             .onChange(of: language) { _, _ in Task { await appState.refreshGallery(); await appState.refreshMetadataCacheSummary() } }
             .preferredColorScheme(.dark)
-            .tint(.orange)
-            .onChange(of: appState.galleryTitles.map(\.sourceKey)) { _, keys in
-                if let item = selectedGallery, !keys.contains(item.sourceKey) { selectedGallery = nil }
-                if let item = searchSelection, !keys.contains(item.sourceKey) { searchSelection = nil }
+            .tint(theme.accent)
+            .onChange(of: appState.galleryTitles.map(\.sourceKey)) { previous, keys in
+                if let item = selectedGallery, !keys.contains(item.title.sourceKey) { selectedGallery = nil }
+                if let item = searchSelection, !keys.contains(item.title.sourceKey) { searchSelection = nil }
+                #if !os(macOS)
+                let removedSource = previous.contains { !keys.contains($0) }
+                if removedSource && !homePath.isEmpty {
+                    homePath = NavigationPath()
+                }
+                #endif
             }
             .fullScreenCover(item: $mobileLaunch) { launch in
-                MobilePlayerHost(title: launch.title, files: launch.files, initial: launch.selected, prepare: launch.prepare, state: appState, close: { mobileLaunch = nil },
+                MobilePlayerHost(title: launch.title, sourceKey: launch.sourceKey, files: launch.files, initial: launch.selected, autoPlayNext: launch.autoPlayNext, prepare: launch.prepare, state: appState, close: { mobileLaunch = nil },
                                  player: playbackView)
             }
             .onOpenURL { url in
-                mobileLaunch = MobileLaunch(title: "", files: [], selected: 0) { _ in PlaybackLaunchRequest(url: url) }
+                mobileLaunch = MobileLaunch(title: "", sourceKey: nil, files: [], selected: 0, autoPlayNext: false) { _ in PlaybackLaunchRequest(url: url) }
             }
         }
         #endif
@@ -258,16 +283,33 @@ public struct OrbirayApp: App {
         PlayerWindowView(
             launchRequest: req,
             preferNativeDolbyMode: appState.preferNativeDolbyMode,
-            onSaveProgress: { itemId, pos, dur, audio, sub in
+            onPlaybackStarted: { _, pos, dur, sourceKey, relativePath in
+                Task {
+                    await appState.reportMediaServerPlaybackStarted(
+                        sourceKey: sourceKey,
+                        relativePath: relativePath,
+                        positionSec: pos,
+                        durationSec: dur
+                    )
+                }
+            },
+            onSaveProgress: { itemId, pos, dur, audio, sub, sourceKey, relativePath, isPaused, isStopped in
                 Task {
                     await appState.savePlaybackProgress(
                         itemId: itemId,
                         positionSec: pos,
                         durationSec: dur,
                         selectedAudioTrack: audio,
-                        selectedSubTrack: sub
+                        selectedSubTrack: sub,
+                        sourceKey: sourceKey,
+                        relativePath: relativePath,
+                        isPaused: isPaused,
+                        isStopped: isStopped
                     )
                 }
+            },
+            onSavePreference: { itemId, pref in
+                appState.savePlaybackPreference(pref, for: itemId)
             },
             resolveHeaders: { sessionId in
                 appState.playbackHeaders(for: sessionId)
@@ -277,6 +319,12 @@ public struct OrbirayApp: App {
             },
             onReleaseSession: { sessionId in
                 await appState.releasePlaybackSession(id: sessionId)
+            },
+            onSearchOnlineSubtitles: { query, season, episode, languages in
+                await appState.searchOnlineSubtitles(query: query, season: season, episode: episode, languages: languages)
+            },
+            onDownloadOnlineSubtitle: { result, mediaKey in
+                try await appState.downloadOnlineSubtitle(result, mediaKey: mediaKey)
             },
             onDismiss: {
                 #if os(macOS)
@@ -316,7 +364,9 @@ public struct OrbirayApp: App {
     }
 
     private var filesView: some View {
-        filesContent.environment(\.scanningArtwork, !appState.scanningNetworkSourceIDs.isEmpty)
+        filesContent
+            .environment(\.scanningArtwork, !appState.scanningNetworkSourceIDs.isEmpty)
+            .environment(\.directoryCacheVersion, appState.directoryCacheVersion)
     }
 
     @ViewBuilder private var filesContent: some View {
@@ -332,16 +382,32 @@ public struct OrbirayApp: App {
     }
 
     private var searchView: some View {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let results = appState.galleryTitles.filter { title in
-            query.isEmpty || title.title.localizedStandardContains(query) || title.originalTitle?.localizedStandardContains(query) == true ||
-            title.genres.contains { $0.localizedStandardContains(query) } ||
-            title.seasons.values.joined().contains { $0.name.localizedStandardContains(query) }
-        }
+        let results = GalleryDisplayItem.search(in: appState.galleryTitles, query: searchText, sort: searchSort)
         return NavigationStack {
-            LibraryResults(items: results, open: { searchSelection = $0 })
+            LibraryResults(
+                items: results,
+                watching: appState.cardWatching,
+                unwatchedCounts: appState.seasonUnwatchedCounts,
+                bookmarkedIDs: appState.bookmarkedTitleIDs,
+                favoritedIDs: appState.favoritedTitleIDs,
+                isObscured: searchSelection != nil,
+                open: { searchSelection = $0 }
+            )
                 .navigationTitle(uiText("搜索"))
                 .searchable(text: $searchText, prompt: uiText("片名、文件名或类型"))
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            Picker(uiText("排序"), selection: $searchSort) {
+                                Text(uiText("默认")).tag(0)
+                                Text(uiText("年份（新到旧）")).tag(1)
+                                Text(uiText("年份（旧到新）")).tag(2)
+                            }
+                        } label: {
+                            Label(uiText("排序"), systemImage: "arrow.up.arrow.down")
+                        }
+                    }
+                }
                 .navigationDestination(item: $searchSelection) { galleryDetail($0, search: true) }
         }
     }
@@ -350,18 +416,55 @@ public struct OrbirayApp: App {
         Group {
         #if os(iOS)
         PhoneHome(items: appState.galleryTitles, watching: appState.watching,
+                  watchingSeasons: appState.watchingSeasons, seasonWatching: appState.cardWatching,
+                  unwatchedCounts: appState.unwatchedCounts, seasonUnwatchedCounts: appState.seasonUnwatchedCounts,
+                  bookmarkedIDs: appState.bookmarkedTitleIDs, favoritedIDs: appState.favoritedTitleIDs,
+                  isObscured: !homePath.isEmpty,
                   scanning: !appState.scanningNetworkSourceIDs.isEmpty, error: appState.libraryErrorMessage,
-                  open: { selectedGallery = $0 }, play: { title in
-            guard let entry = appState.preferredFile(title) else { return }
-            startGallery(title, file: entry)
+                  open: { homePath.append($0) }, play: { selection in
+            guard let entry = appState.preferredFile(selection.title, inSeason: selection.season) else { return }
+            startGallery(selection.title, file: entry)
         }, files: { selectedSection = .files }, refresh: { appState.rescanAll() })
         #else
         PosterWallView(
             isLoading: !appState.scanningNetworkSourceIDs.isEmpty,
+            isObscured: {
+                #if os(macOS)
+                selectedGallery != nil
+                #else
+                !homePath.isEmpty
+                #endif
+            }(),
             watching: appState.watching,
+            watchingSeasons: appState.watchingSeasons,
+            seasonWatching: appState.cardWatching,
+            unwatchedCounts: appState.unwatchedCounts,
+            seasonUnwatchedCounts: appState.seasonUnwatchedCounts,
+            bookmarkedIDs: appState.bookmarkedTitleIDs,
+            favoritedIDs: appState.favoritedTitleIDs,
             errorMessage: appState.libraryErrorMessage,
             gallery: appState.galleryTitles,
-            onSelectGallery: { selectedGallery = $0 },
+            onSelectGallery: {
+                #if os(macOS)
+                selectedGallery = $0
+                #else
+                homePath.append($0)
+                #endif
+            },
+            onPlayGallery: { selection in
+                let title = selection.title
+                guard let entry = appState.preferredFile(title, inSeason: selection.season) else { return }
+                #if os(macOS)
+                playList(title.seasonNumbers.flatMap { title.seasons[$0] ?? [] }, selected: entry,
+                         label: { $0.name },
+                         autoPlayNext: title.isSeries,
+                         error: { appState.remoteBrowserErrorMessage }) {
+                    await appState.prepareGalleryPlayback($0, sourceKey: title.sourceKey)
+                }
+                #else
+                startGallery(title, file: entry)
+                #endif
+            },
             onBrowseSources: { selectedSection = .files },
             onOpenLocalFile: {
                 #if os(macOS)
@@ -372,26 +475,75 @@ public struct OrbirayApp: App {
         )
         #endif
         }
-        .task { await appState.refreshGallery() }
+        .task {
+            guard !didInitializeHome else { return }
+            didInitializeHome = true
+            await appState.refreshGallery()
+            appState.startPeriodicLibraryScan()
+        }
         #if !os(macOS)
-        .navigationDestination(item: $selectedGallery) { galleryDetail($0) }
+        .navigationDestination(for: GallerySelection.self) { galleryDetail($0) }
         #endif
     }
 
-    private func galleryDetail(_ item: GalleryTitle, search: Bool = false) -> some View {
-        GalleryDetail(item: item, onBack: { if search { searchSelection = nil } else { selectedGallery = nil } }, play: { entry in
-            #if os(macOS)
-            playList(item.seasonNumbers.flatMap { item.seasons[$0] ?? [] }, selected: entry,
-                     error: { appState.remoteBrowserErrorMessage }) {
-                await appState.prepareGalleryPlayback($0, sourceKey: item.sourceKey)
-            }
-            #else
-            startGallery(item, file: entry)
-            #endif
-            return true
-        }, load: { await appState.galleryMetadata($0) }, still: {
-            await appState.loadEpisodeStillData(for: $0, season: $1, episode: $2, stillURLString: $3)
-        })
+    private func galleryDetail(_ selection: GallerySelection, search: Bool = false) -> some View {
+        let item = selection.title
+        let recommended = appState.preferredSelection(item, inSeason: selection.season)
+        let resolvedSeason = selection.season ?? recommended?.season ?? item.seasonNumbers.first
+        return GalleryDetail(
+            item: item,
+            onBack: {
+                if search {
+                    searchSelection = nil
+                } else {
+                    #if os(macOS)
+                    selectedGallery = nil
+                    #else
+                    if !homePath.isEmpty { homePath.removeLast() }
+                    #endif
+                }
+            },
+            initialSeason: resolvedSeason,
+            initialEntry: recommended?.entry,
+            play: { entry in
+                #if os(macOS)
+                playList(item.seasonNumbers.flatMap { item.seasons[$0] ?? [] }, selected: entry,
+                         label: { $0.name },
+                         autoPlayNext: item.isSeries,
+                         error: { appState.remoteBrowserErrorMessage }) {
+                    await appState.prepareGalleryPlayback($0, sourceKey: item.sourceKey)
+                }
+                #else
+                startGallery(item, file: entry)
+                #endif
+                return true
+            },
+            load: { await appState.galleryMetadata($0, sourceKey: item.sourceKey) },
+            still: {
+                await appState.loadEpisodeStillData(for: $0, season: $1, episode: $2, stillURLString: $3, showIdentity: $4)
+            },
+            isEntryWatched: { entry in
+                appState.isEpisodeWatched(sourceKey: item.sourceKey, entry: entry)
+            },
+            onToggleWatched: { entry, watched in
+                appState.setEpisodeWatched(watched, sourceKey: item.sourceKey, entry: entry)
+            },
+            isBookmarked: appState.isTitleBookmarked(item.id),
+            onToggleBookmarked: { value in
+                appState.setTitleBookmarked(value, titleId: item.id)
+            },
+            isFavorited: appState.isTitleFavorited(item.id),
+            onToggleFavorited: { value in
+                appState.setTitleFavorited(value, titleId: item.id)
+            },
+            offlineStatus: OfflineDownloadEngine.isPermanentDownloadSupported ? { entry in
+                appState.offlineBadgeState(sourceKey: item.sourceKey, entry: entry)
+            } : nil,
+            onToggleOfflineDownload: OfflineDownloadEngine.isPermanentDownloadSupported ? { entry in
+                appState.toggleOfflineDownload(sourceKey: item.sourceKey, entry: entry, title: item.title)
+            } : nil
+        )
+        .id(selection.id)
     }
 
     private var mediaSourcesView: some View {
@@ -449,23 +601,29 @@ public struct OrbirayApp: App {
                 appState.scheduleScan(sourceId)
             },
             onOpenRemoteDirectory: { entry in
-                Task { await appState.openRemoteSubdirectory(entry) }
+                appState.beginOpenRemoteSubdirectory(entry)
             },
             onPlayRemoteEntry: { entry in
+                let videos = appState.remoteBrowserEntries.filter(\.isPlayableVideo)
+                let sameSeries = videos.filter { $0.id == entry.id || NextEpisodeResolver.isSameSeriesEpisode(entry, $0) }
+                let allowAutoNext = sameSeries.count > 1
+                let queueList = allowAutoNext ? sameSeries : videos
                 #if os(macOS)
-                playList(appState.remoteBrowserEntries.filter(\.isPlayableVideo), selected: entry,
+                playList(queueList, selected: entry,
+                         label: { $0.name },
+                         autoPlayNext: allowAutoNext,
                          error: { appState.remoteBrowserErrorMessage }) {
                     await appState.prepareRemotePlaybackRequest(for: $0)
                 }
                 #else
-                startPlayback(entry, files: appState.remoteBrowserEntries.filter(\.isPlayableVideo)) { await appState.prepareRemotePlaybackRequest(for: $0) }
+                startPlayback(entry, files: queueList, sourceKey: appState.activeNetworkSource.map(GalleryTitle.key), autoPlayNext: allowAutoNext) { await appState.prepareRemotePlaybackRequest(for: $0) }
                 #endif
             },
             onNavigateRemoteUp: {
-                Task { await appState.navigateRemoteUp() }
+                appState.beginNavigateRemoteUp()
             },
             onSelectRemoteBreadcrumb: { idx in
-                Task { await appState.navigateRemoteBreadcrumb(index: idx) }
+                appState.beginNavigateRemoteBreadcrumb(index: idx)
             },
             onRefreshRemoteDirectory: {
                 Task { await appState.refreshRemoteDirectory() }
@@ -482,8 +640,8 @@ public struct OrbirayApp: App {
             onLoadCardInfo: { entry in
                 await appState.loadRemoteFolderCardInfo(for: entry)
             },
-            onLoadEpisodeStill: { entry, season, episode, stillURL in
-                await appState.loadEpisodeStillData(for: entry, season: season, episode: episode, stillURLString: stillURL)
+            onLoadEpisodeStill: { entry, season, episode, stillURL, showIdentity in
+                await appState.loadEpisodeStillData(for: entry, season: season, episode: episode, stillURLString: stillURL, showIdentity: showIdentity)
             },
             onSearchMetadataCandidates: { keyword, filter in
                 await appState.searchMetadataCandidates(keyword: keyword, mediaTypeFilter: filter)
@@ -493,7 +651,43 @@ public struct OrbirayApp: App {
             },
             onInvalidateMetadata: { entry in
                 await appState.invalidateMetadataCache(for: entry, remote: true)
-            }
+            },
+            isRemoteEntryWatched: { entry in
+                guard let source = appState.activeNetworkSource else { return false }
+                return appState.isEpisodeWatched(sourceKey: GalleryTitle.key(source), entry: entry)
+            },
+            onToggleRemoteWatched: { entry, watched in
+                guard let source = appState.activeNetworkSource else { return }
+                appState.setEpisodeWatched(watched, sourceKey: GalleryTitle.key(source), entry: entry)
+            },
+            isRemoteEntryBookmarked: { entry in
+                guard let source = appState.activeNetworkSource else { return false }
+                let titleId = appState.galleryTitleID(sourceKey: GalleryTitle.key(source), entry: entry)
+                return appState.isTitleBookmarked(titleId)
+            },
+            onToggleRemoteBookmarked: { entry, value in
+                guard let source = appState.activeNetworkSource else { return }
+                let titleId = appState.galleryTitleID(sourceKey: GalleryTitle.key(source), entry: entry)
+                appState.setTitleBookmarked(value, titleId: titleId)
+            },
+            isRemoteEntryFavorited: { entry in
+                guard let source = appState.activeNetworkSource else { return false }
+                let titleId = appState.galleryTitleID(sourceKey: GalleryTitle.key(source), entry: entry)
+                return appState.isTitleFavorited(titleId)
+            },
+            onToggleRemoteFavorited: { entry, value in
+                guard let source = appState.activeNetworkSource else { return }
+                let titleId = appState.galleryTitleID(sourceKey: GalleryTitle.key(source), entry: entry)
+                appState.setTitleFavorited(value, titleId: titleId)
+            },
+            remoteOfflineStatus: OfflineDownloadEngine.isPermanentDownloadSupported ? { entry in
+                guard let source = appState.activeNetworkSource else { return nil }
+                return appState.offlineBadgeState(sourceKey: GalleryTitle.key(source), entry: entry)
+            } : nil,
+            onToggleRemoteOfflineDownload: OfflineDownloadEngine.isPermanentDownloadSupported ? { entry in
+                guard let source = appState.activeNetworkSource else { return }
+                appState.toggleOfflineDownload(sourceKey: GalleryTitle.key(source), entry: entry, title: entry.name)
+            } : nil
         )
         .task {
             await appState.reloadNetworkSources()
@@ -525,12 +719,16 @@ public struct OrbirayApp: App {
             onPlayFile: { entry in
                 guard let source = appState.browsingFolder else { return }
                 let key = GalleryTitle.key(source)
+                let videos = appState.browserEntries.filter(\.isPlayableVideo)
+                let sameSeries = videos.filter { $0.id == entry.id || NextEpisodeResolver.isSameSeriesEpisode(entry, $0) }
+                let allowAutoNext = sameSeries.count > 1
+                let queueList = allowAutoNext ? sameSeries : videos
                 #if os(macOS)
-                playList(appState.browserEntries.filter(\.isPlayableVideo), selected: entry) {
+                playList(queueList, selected: entry, label: { $0.name }, autoPlayNext: allowAutoNext) {
                     await appState.prepareGalleryPlayback($0, sourceKey: key)
                 }
                 #else
-                startPlayback(entry, files: appState.browserEntries.filter(\.isPlayableVideo)) { await appState.prepareGalleryPlayback($0, sourceKey: key) }
+                startPlayback(entry, files: queueList, sourceKey: key, autoPlayNext: allowAutoNext) { await appState.prepareGalleryPlayback($0, sourceKey: key) }
                 #endif
             },
             onLoadEntryMetadata: { entry, siblings in
@@ -542,8 +740,8 @@ public struct OrbirayApp: App {
             onLoadCardInfo: { entry in
                 await appState.loadLocalFolderCardInfo(for: entry)
             },
-            onLoadEpisodeStill: { entry, season, episode, stillURL in
-                await appState.loadEpisodeStillData(for: entry, season: season, episode: episode, stillURLString: stillURL)
+            onLoadEpisodeStill: { entry, season, episode, stillURL, showIdentity in
+                await appState.loadEpisodeStillData(for: entry, season: season, episode: episode, stillURLString: stillURL, showIdentity: showIdentity)
             },
             onSearchMetadataCandidates: { keyword, filter in
                 await appState.searchMetadataCandidates(keyword: keyword, mediaTypeFilter: filter)
@@ -553,6 +751,34 @@ public struct OrbirayApp: App {
             },
             onInvalidateMetadata: { entry in
                 await appState.invalidateMetadataCache(for: entry, remote: false)
+            },
+            isEntryWatched: { entry in
+                guard let source = appState.browsingFolder else { return false }
+                return appState.isEpisodeWatched(sourceKey: GalleryTitle.key(source), entry: entry)
+            },
+            onToggleWatched: { entry, watched in
+                guard let source = appState.browsingFolder else { return }
+                appState.setEpisodeWatched(watched, sourceKey: GalleryTitle.key(source), entry: entry)
+            },
+            isEntryBookmarked: { entry in
+                guard let source = appState.browsingFolder else { return false }
+                let titleId = appState.galleryTitleID(sourceKey: GalleryTitle.key(source), entry: entry)
+                return appState.isTitleBookmarked(titleId)
+            },
+            onToggleBookmarked: { entry, value in
+                guard let source = appState.browsingFolder else { return }
+                let titleId = appState.galleryTitleID(sourceKey: GalleryTitle.key(source), entry: entry)
+                appState.setTitleBookmarked(value, titleId: titleId)
+            },
+            isEntryFavorited: { entry in
+                guard let source = appState.browsingFolder else { return false }
+                let titleId = appState.galleryTitleID(sourceKey: GalleryTitle.key(source), entry: entry)
+                return appState.isTitleFavorited(titleId)
+            },
+            onToggleFavorited: { entry, value in
+                guard let source = appState.browsingFolder else { return }
+                let titleId = appState.galleryTitleID(sourceKey: GalleryTitle.key(source), entry: entry)
+                appState.setTitleFavorited(value, titleId: titleId)
             }
         )
         .task { await appState.reloadBrowser() }
@@ -572,9 +798,54 @@ public struct OrbirayApp: App {
             },
             onClearMetadataCache: {
                 Task { await appState.clearMetadataCache() }
+            },
+            metadataBackfillStatus: appState.metadataBackfillStatus,
+            onRetryTMDBAuthorization: {
+                appState.retryTMDBKeychainAuthorizationAndBackfill()
+            },
+            hasSavedOpenSubtitlesKey: appState.hasSavedOpenSubtitlesKey,
+            onSaveOpenSubtitlesKey: { key in
+                appState.saveOpenSubtitlesAPIKey(key)
+            },
+            onClearOpenSubtitlesKey: {
+                appState.clearOpenSubtitlesAPIKey()
+            },
+            offlineDownloads: appState.offlineDownloads,
+            offlineStorageSummary: appState.offlineStorageSummary,
+            onPauseOfflineDownload: { id in
+                appState.pauseOfflineDownload(id: id)
+            },
+            onResumeOfflineDownload: { item in
+                appState.resumeOfflineDownload(item)
+            },
+            onDeleteOfflineDownload: { id in
+                appState.deleteOfflineDownload(id: id)
+            },
+            onPlayOfflineDownload: { item in
+                #if os(macOS)
+                playList([item], selected: item, label: { $0.title }) {
+                    await appState.prepareOfflinePlayback($0)
+                }
+                #elseif os(iOS)
+                let entry = VFSEntry(name: item.filename, relativePath: item.relativePath, isDirectory: false, size: item.totalBytes)
+                startPlayback(entry, files: [entry], title: item.title, sourceKey: item.sourceKey) { _ in
+                    await appState.prepareOfflinePlayback(item)
+                }
+                #endif
+            },
+            iCloudSyncEnabled: $appState.iCloudSyncEnabled,
+            iCloudAvailability: appState.iCloudAvailability,
+            mediaServerSyncEnabled: $appState.mediaServerSyncEnabled,
+            syncStatusMessage: appState.syncStatusMessage,
+            onSyncNow: {
+                appState.syncNow()
             }
         )
-        .onAppear { appState.refreshSavedTMDBKeyStatus() }
+        .onAppear {
+            appState.refreshSavedTMDBKeyStatus()
+            appState.refreshSavedOpenSubtitlesKeyStatus()
+            Task { await appState.refreshOfflineDownloads() }
+        }
     }
 
     #if os(macOS)
@@ -778,6 +1049,7 @@ private struct PlaybackHost<Content: View>: NSViewRepresentable {
 
 private struct PendingPlayback: Identifiable {
     let id = UUID()
+    var title: String = ""
     let error: @MainActor () -> String?
     let load: @MainActor () async -> PlaybackLaunchRequest?
 }
@@ -831,8 +1103,10 @@ private struct SlidingPlayback<Content: View>: View {
 #if !os(macOS)
 private struct MobilePlayerHost<Player: View>: View {
     let title: String
+    let sourceKey: String?
     let files: [VFSEntry]
     let initial: Int
+    let autoPlayNext: Bool
     let prepare: @MainActor (VFSEntry?) async -> PlaybackLaunchRequest?
     @State private var selection: Int?
     @State private var episodes: [VideoEpisodeMetadata] = []
@@ -849,7 +1123,7 @@ private struct MobilePlayerHost<Player: View>: View {
             let season = multiple || selected != 1 ? uiText("第 \(selected) 季 · ", "Season \(selected) · ") : ""
             return season + uiText("第 \(number.episode) 集", "Episode \(number.episode)") + (name.isEmpty ? "" : " - " + name)
         }
-        return PlayerQueue(title: title, labels: labels, selected: index) { next in
+        return PlayerQueue(title: title, labels: labels, selected: index, autoPlayNext: autoPlayNext) { next in
             guard files.indices.contains(next), next != index else { return }
             selection = next
             request = nil
@@ -871,7 +1145,7 @@ private struct MobilePlayerHost<Player: View>: View {
                     .environment(\.playerQueue, queue)
                     .task(id: index) {
                         guard files.indices.contains(index), VideoFilenameMetadataParser.extractSeasonEpisode(from: files[index]) != nil else { return }
-                        let info = await state.galleryMetadata(files[index])
+                        let info = await state.galleryMetadata(files[index], sourceKey: sourceKey)
                         if !Task.isCancelled, let local = VideoFilenameMetadataParser.extractSeasonEpisode(from: files[index]) {
                             matchedSeasons[local.season] = info?.matchedSeason
                             episodes = info?.episodes ?? []
