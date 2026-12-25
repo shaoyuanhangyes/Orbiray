@@ -1,53 +1,253 @@
 import CorePlayer
+import ImageIO
 import NetworkClient
 import SwiftUI
 
 #if os(macOS)
 import AppKit
+private typealias PosterPlatformImage = NSImage
 #else
 import UIKit
+private typealias PosterPlatformImage = UIImage
 #endif
 
-/// 安全渲染本机海报文件（仅读取本地已绑定源内解析出的文件 URL，不发外部请求）。
+private struct SendablePosterPlatformImage: @unchecked Sendable {
+    let image: PosterPlatformImage
+}
+
+/// 线程安全本地海报缩略图内存缓存（NSCache），彻底消除主屏幕、文件海报墙与滚动时的主线程同步磁盘解码卡顿。
+public final class LocalPosterImageCache: @unchecked Sendable {
+    public static let shared = LocalPosterImageCache()
+    private let cache: NSCache<NSString, PosterPlatformImage> = {
+        let c = NSCache<NSString, PosterPlatformImage>()
+        c.countLimit = 400
+        c.totalCostLimit = 96 * 1024 * 1024
+        return c
+    }()
+
+    fileprivate func image(forKey key: String) -> PosterPlatformImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    fileprivate func setImage(_ image: PosterPlatformImage, forKey key: String) {
+        cache.setObject(image, forKey: key as NSString)
+    }
+
+    func cachedSwiftUIImage(forKey key: String) -> Image? {
+        image(forKey: key).map(Self.swiftUIImage)
+    }
+
+    static func dataCacheKey(prefix: String, data: Data, maxPixelSize: Int) -> String {
+        var h: UInt64 = 14695981039346656037
+        let n = data.count
+        h = (h ^ UInt64(n)) &* 1099511628211
+        let headCount = min(16, n)
+        for i in 0..<headCount {
+            h = (h ^ UInt64(data[i])) &* 1099511628211
+        }
+        if n > 16 {
+            let tailStart = max(headCount, n - 16)
+            for i in tailStart..<n {
+                h = (h ^ UInt64(data[i])) &* 1099511628211
+            }
+        }
+        return "\(prefix)#\(n)#\(h)#\(maxPixelSize)"
+    }
+
+    public func invalidateAll() {
+        cache.removeAllObjects()
+    }
+
+    fileprivate static func swiftUIImage(_ image: PosterPlatformImage) -> Image {
+        #if os(macOS)
+        return Image(nsImage: image)
+        #else
+        return Image(uiImage: image)
+        #endif
+    }
+
+    fileprivate static func decodeThumbnail(at url: URL, maxPixelSize: Int) -> PosterPlatformImage? {
+        guard url.isFileURL else { return nil }
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(120, maxPixelSize)
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                #if os(macOS)
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                #else
+                return UIImage(cgImage: cgImage)
+                #endif
+            }
+        }
+        #if os(macOS)
+        return NSImage(contentsOf: url)
+        #else
+        return UIImage(contentsOfFile: url.path)
+        #endif
+    }
+
+    fileprivate static func decodeThumbnail(data: Data, maxPixelSize: Int) -> PosterPlatformImage? {
+        guard !data.isEmpty else { return nil }
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(120, maxPixelSize)
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                #if os(macOS)
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                #else
+                return UIImage(cgImage: cgImage)
+                #endif
+            }
+        }
+        #if os(macOS)
+        return NSImage(data: data)
+        #else
+        return UIImage(data: data)
+        #endif
+    }
+}
+
+/// 异步降采样解码内存 `Data` 海报图片（供「文件」海报网格复用，彻底避免主线程同步 `UIImage(data:)` / `NSImage(data:)` 掉帧）。
+struct AsyncDataPosterImage: View {
+    let data: Data?
+    let cacheKey: String
+    let maxPixelSize: Int
+    let placeholderSymbol: String
+
+    @State private var decodedImage: Image?
+    @State private var decodedKey: String = ""
+
+    var body: some View {
+        let immediate: Image? = {
+            guard !cacheKey.isEmpty else { return nil }
+            if let hit = LocalPosterImageCache.shared.cachedSwiftUIImage(forKey: cacheKey) {
+                return hit
+            }
+            return decodedKey == cacheKey ? decodedImage : nil
+        }()
+        Color(white: 0.135)
+            .aspectRatio(2/3, contentMode: .fit)
+            .overlay {
+                if let rendered = immediate {
+                    rendered.resizable().scaledToFill()
+                } else {
+                    Image(systemName: placeholderSymbol)
+                        .font(.system(size: 40, weight: .medium))
+                        .foregroundStyle(Color.orbirayAccent)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.16)))
+            .task(id: cacheKey) {
+                guard !cacheKey.isEmpty, let data, !data.isEmpty else {
+                    decodedImage = nil
+                    decodedKey = ""
+                    return
+                }
+                if let hit = LocalPosterImageCache.shared.cachedSwiftUIImage(forKey: cacheKey) {
+                    decodedImage = hit
+                    decodedKey = cacheKey
+                    return
+                }
+                let px = maxPixelSize
+                let key = cacheKey
+                let result = await Task.detached(priority: .userInitiated) {
+                    LocalPosterImageCache.decodeThumbnail(data: data, maxPixelSize: px)
+                        .map(SendablePosterPlatformImage.init)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let result {
+                    LocalPosterImageCache.shared.setImage(result.image, forKey: key)
+                    decodedImage = LocalPosterImageCache.swiftUIImage(result.image)
+                    decodedKey = key
+                } else {
+                    decodedImage = nil
+                    decodedKey = key
+                }
+            }
+    }
+}
+
+/// 安全渲染本机海报文件（优先命中内存缩略图缓存首帧即显，未命中时后台降采样异步解码，绝不阻塞主线程）。
 public struct LocalPosterImage: View {
     public let fileURL: URL?
+    public let maxPixelSize: Int
+    @State private var loadedImage: Image?
+    @State private var loadedKey: String = ""
 
-    public init(fileURL: URL?) {
+    public init(fileURL: URL?, maxPixelSize: Int = 420) {
         self.fileURL = fileURL
+        self.maxPixelSize = maxPixelSize
+    }
+
+    private var cacheKey: String {
+        guard let fileURL, fileURL.isFileURL else { return "" }
+        return "\(fileURL.path)#\(maxPixelSize)"
     }
 
     public var body: some View {
+        let key = cacheKey
+        let immediate: Image? = {
+            guard !key.isEmpty else { return nil }
+            if let hit = LocalPosterImageCache.shared.image(forKey: key) {
+                return LocalPosterImageCache.swiftUIImage(hit)
+            }
+            return loadedKey == key ? loadedImage : nil
+        }()
         Group {
-            if let fileURL, let rendered = loadImage(from: fileURL) {
+            if let rendered = immediate {
                 rendered
                     .resizable()
                     .scaledToFill()
             } else {
                 LinearGradient(
-                    colors: [.accentColor.opacity(0.28), .secondary.opacity(0.18)],
+                    colors: [.accentColor.opacity(0.20), .secondary.opacity(0.14)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
                 .overlay {
                     Image(systemName: "play.rectangle.fill")
                         .font(.largeTitle)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondary.opacity(0.6))
                 }
             }
         }
-    }
-
-    private func loadImage(from url: URL) -> Image? {
-        guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
-            return nil
+        .task(id: key) {
+            guard !key.isEmpty, let url = fileURL else {
+                loadedImage = nil
+                loadedKey = ""
+                return
+            }
+            if let hit = LocalPosterImageCache.shared.image(forKey: key) {
+                loadedImage = LocalPosterImageCache.swiftUIImage(hit)
+                loadedKey = key
+                return
+            }
+            let maxPx = maxPixelSize
+            let decoded = await Task.detached(priority: .userInitiated) {
+                LocalPosterImageCache.decodeThumbnail(at: url, maxPixelSize: maxPx)
+                    .map(SendablePosterPlatformImage.init)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let decoded {
+                LocalPosterImageCache.shared.setImage(decoded.image, forKey: key)
+                loadedImage = LocalPosterImageCache.swiftUIImage(decoded.image)
+                loadedKey = key
+            } else {
+                loadedImage = nil
+                loadedKey = key
+            }
         }
-        #if os(macOS)
-        guard let nsImage = NSImage(contentsOf: url) else { return nil }
-        return Image(nsImage: nsImage)
-        #else
-        guard let uiImage = UIImage(contentsOfFile: url.path) else { return nil }
-        return Image(uiImage: uiImage)
-        #endif
     }
 }
 
@@ -227,26 +427,31 @@ struct OptionalVerticalScrollPreserver: ViewModifier {
 }
 
 @available(iOS 18, macOS 15, tvOS 18, *)
+private final class VerticalScrollBox {
+    var savedY: CGFloat = 0
+    var currentY: CGFloat = 0
+    var restoring = false
+    var isAppeared = true
+}
+
+@available(iOS 18, macOS 15, tvOS 18, *)
 private struct MeasuredVerticalScrollPreserver: ViewModifier {
     let isObscured: Bool
     @State private var position = ScrollPosition(edge: .top)
-    @State private var savedY: CGFloat = 0
-    @State private var currentY: CGFloat = 0
-    @State private var restoring = false
-    @State private var isAppeared = true
+    @State private var box = VerticalScrollBox()
 
     private func restoreIfNeeded() {
-        guard savedY > 1 else { return }
-        let target = savedY
-        restoring = true
-        if abs(currentY - target) > 2 {
+        guard box.savedY > 1 else { return }
+        let target = box.savedY
+        box.restoring = true
+        if abs(box.currentY - target) > 2 {
             position.scrollTo(y: target)
         }
         Task { @MainActor in
-            if abs(currentY - target) > 2 {
+            if abs(box.currentY - target) > 2 {
                 position.scrollTo(y: target)
             }
-            restoring = false
+            box.restoring = false
         }
     }
 
@@ -256,9 +461,10 @@ private struct MeasuredVerticalScrollPreserver: ViewModifier {
             .onScrollGeometryChange(for: CGFloat.self) { geo in
                 max(0, geo.contentOffset.y + geo.contentInsets.top)
             } action: { _, newY in
-                currentY = newY
-                if isAppeared && !isObscured && !restoring {
-                    savedY = newY
+                // 仅写入非 @State 引用盒子，避免 120Hz 垂直滚动时每帧触发整页 SwiftUI body 重建。
+                box.currentY = newY
+                if box.isAppeared && !isObscured && !box.restoring {
+                    box.savedY = newY
                 }
             }
             .onChange(of: isObscured) { wasObscured, nowObscured in
@@ -267,11 +473,11 @@ private struct MeasuredVerticalScrollPreserver: ViewModifier {
                 }
             }
             .onDisappear {
-                isAppeared = false
+                box.isAppeared = false
             }
             .onAppear {
-                let returning = !isAppeared
-                isAppeared = true
+                let returning = !box.isAppeared
+                box.isAppeared = true
                 if returning || !isObscured {
                     restoreIfNeeded()
                 }
@@ -281,6 +487,7 @@ private struct MeasuredVerticalScrollPreserver: ViewModifier {
 
 public struct PosterWallView: View {
     public let isLoading: Bool
+    let isBootstrapping: Bool
     let isObscured: Bool
     let watching: [String: Double]
     let watchingSeasons: [String: Int]
@@ -290,6 +497,8 @@ public struct PosterWallView: View {
     let bookmarkedIDs: Set<String>
     let favoritedIDs: Set<String>
     public let errorMessage: String?
+    public let authPromptMessage: String?
+    public let onAuthorizeMetadataKey: (() -> Void)?
     public let onOpenLocalFile: () -> Void
     public let onRefresh: (() -> Void)?
 
@@ -302,6 +511,7 @@ public struct PosterWallView: View {
 
     public init(
         isLoading: Bool = false,
+        isBootstrapping: Bool = false,
         isObscured: Bool = false,
         watching: [String: Double] = [:],
         watchingSeasons: [String: Int] = [:],
@@ -311,6 +521,8 @@ public struct PosterWallView: View {
         bookmarkedIDs: Set<String> = [],
         favoritedIDs: Set<String> = [],
         errorMessage: String? = nil,
+        authPromptMessage: String? = nil,
+        onAuthorizeMetadataKey: (() -> Void)? = nil,
         gallery: [GalleryTitle] = [],
         onSelectGallery: @escaping (GallerySelection) -> Void = { _ in },
         onPlayGallery: ((GallerySelection) -> Void)? = nil,
@@ -323,6 +535,7 @@ public struct PosterWallView: View {
         self.onPlayGallery = onPlayGallery
         self.onBrowseSources = onBrowseSources
         self.isLoading = isLoading
+        self.isBootstrapping = isBootstrapping
         self.isObscured = isObscured
         self.watching = watching
         self.watchingSeasons = watchingSeasons
@@ -332,6 +545,8 @@ public struct PosterWallView: View {
         self.bookmarkedIDs = bookmarkedIDs
         self.favoritedIDs = favoritedIDs
         self.errorMessage = errorMessage
+        self.authPromptMessage = authPromptMessage
+        self.onAuthorizeMetadataKey = onAuthorizeMetadataKey
         self.onOpenLocalFile = onOpenLocalFile
         self.onRefresh = onRefresh
     }
@@ -392,10 +607,29 @@ public struct PosterWallView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
+                if let authPromptMessage, let onAuthorizeMetadataKey {
+                    HStack(spacing: 12) {
+                        Image(systemName: "key.fill")
+                            .foregroundStyle(Color.orbirayAccent)
+                        Text(authPromptMessage)
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.9))
+                        Spacer()
+                        Button(uiText("授权并补齐元数据", "Authorize & Sync"), action: onAuthorizeMetadataKey)
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color.orbirayAccent)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
                 if let errorMessage { Text(errorMessage).foregroundStyle(.orange) }
                 if all.isEmpty {
-                    if isLoading { ProgressView(uiText("正在扫描媒体源…")) }
-                    else {
+                    if isBootstrapping {
+                        Color.clear.frame(maxWidth: .infinity, minHeight: 200)
+                    } else if isLoading {
+                        ProgressView(uiText("正在扫描媒体源…"))
+                    } else {
                         VStack(spacing: 16) {
                             Image(systemName: hasUnscrapedOnly ? "photo.on.rectangle.angled" : "film.stack").font(.largeTitle)
                             Text(hasUnscrapedOnly
@@ -467,11 +701,13 @@ public struct PosterWallView: View {
     }
 
     private func daily(_ cards: [Card]) -> [Card] {
-        let day = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
-        func rank(_ card: Card) -> UInt64 {
-            card.id.utf8.reduce(UInt64(day)) { ($0 ^ UInt64($1)) &* 1099511628211 }
+        let day = UInt64(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+        // 预计算每张卡片的 FNV-1a 排序键，避免在 O(N log N) 比较回调中重复哈希 UTF-8。
+        let keyed: [(rank: UInt64, card: Card)] = cards.map { card in
+            let rank = card.id.utf8.reduce(day) { ($0 ^ UInt64($1)) &* 1099511628211 }
+            return (rank, card)
         }
-        return cards.sorted { rank($0) < rank($1) }
+        return keyed.sorted { $0.rank < $1.rank }.map(\.card)
     }
 
     @ViewBuilder private func shelf(_ title: String, _ cards: [Card], wide: Bool = false) -> some View {
@@ -513,7 +749,7 @@ public struct PosterWallView: View {
         let button = ShelfButton(action: action) {
             VStack(alignment: .leading, spacing: 5) {
                 Color.gray.opacity(0.16).aspectRatio(wide ? 16/9 : 2/3, contentMode: .fit)
-                    .overlay { LocalPosterImage(fileURL: wide ? card.wide ?? card.poster : card.poster) }
+                    .overlay { LocalPosterImage(fileURL: wide ? card.wide ?? card.poster : card.poster, maxPixelSize: wide ? 760 : 420) }
                     .overlay(alignment: .topLeading) {
                         HStack(spacing: 4) {
                             if card.favorited {
@@ -570,7 +806,16 @@ public struct PosterWallView: View {
     }
 
     @ViewBuilder private func categories(_ cards: [Card]) -> some View {
-        let names = Array(Set(cards.flatMap(\.genres))).sorted()
+        let firstByGenre: [String: Card] = {
+            var map: [String: Card] = [:]
+            for card in cards {
+                for g in card.genres where map[g] == nil {
+                    map[g] = card
+                }
+            }
+            return map
+        }()
+        let names = firstByGenre.keys.sorted()
         let colors: [Color] = [.purple, .orange, .teal, .indigo, .pink, .blue]
         if !names.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
@@ -578,10 +823,10 @@ public struct PosterWallView: View {
                     Text(uiText("影视类型")).font(.title3.bold())
                 } content: {
                     ForEach(Array(names.enumerated()), id: \.element) { index, name in
-                        let sample = cards.first { $0.genres.contains(name) }
+                        let sample = firstByGenre[name]
                         ShelfButton(action: { genre = genre == name ? nil : name }) {
                             Color.black.frame(width: 220, height: 112)
-                                .overlay { LocalPosterImage(fileURL: sample?.wide ?? sample?.poster) }
+                                .overlay { LocalPosterImage(fileURL: sample?.wide ?? sample?.poster, maxPixelSize: 560) }
                                 .overlay(colors[index % colors.count].opacity(0.58))
                                 .overlay { Text(name).font(.title2.bold()).shadow(radius: 4) }
                                 .clipShape(RoundedRectangle(cornerRadius: 10))

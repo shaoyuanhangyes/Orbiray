@@ -1,5 +1,6 @@
 import CorePlayer
 import Foundation
+import ImageIO
 import SwiftUI
 import VFSKit
 
@@ -80,6 +81,7 @@ public struct VideoEntryDetailMetadata: Equatable, Sendable {
     public let logoData: Data?
     public internal(set) var posterData: Data?
     public let matchedSeason: Int?
+    public let mediaType: String?
     public internal(set) var episodes: [VideoEpisodeMetadata]
 
     public init(
@@ -94,7 +96,8 @@ public struct VideoEntryDetailMetadata: Equatable, Sendable {
         backdropData: Data? = nil,
         logoData: Data? = nil,
         posterData: Data? = nil,
-        episodes: [VideoEpisodeMetadata] = [], matchedSeason: Int? = nil
+        episodes: [VideoEpisodeMetadata] = [], matchedSeason: Int? = nil,
+        mediaType: String? = nil
     ) {
         self.originalTitle = originalTitle
         self.displayTitle = displayTitle
@@ -109,11 +112,12 @@ public struct VideoEntryDetailMetadata: Equatable, Sendable {
         self.logoData = logoData
         self.posterData = posterData
         self.matchedSeason = matchedSeason
+        self.mediaType = mediaType
         self.episodes = episodes
     }
 }
 
-/// 文件名轻量解析器：从视频文件名提取可读标题、年份、分辨率、HDR、编码与音轨标签，并解析 `.nfo` XML。
+/// 文件名轻量解析器：从视频文件名提取可读标题、年份、分辨率、HDR、编码、音轨与多版本/剪辑版标签，并解析 `.nfo` XML。
 public enum VideoFilenameMetadataParser {
     public struct Parsed: Equatable, Sendable {
         public let cleanTitle: String
@@ -123,12 +127,81 @@ public enum VideoFilenameMetadataParser {
         public let codec: String?
         public let audioTag: String?
         public let format: String?
+        public let sourceTag: String?
+        public let editionTag: String?
+        public let editionCanonicalKey: String?
+        public let partNumber: Int?
+        public let partTag: String?
+
+        public init(
+            cleanTitle: String,
+            year: String?,
+            resolution: String?,
+            hdrTag: String?,
+            codec: String?,
+            audioTag: String?,
+            format: String?,
+            sourceTag: String? = nil,
+            editionTag: String? = nil,
+            editionCanonicalKey: String? = nil,
+            partNumber: Int? = nil,
+            partTag: String? = nil
+        ) {
+            self.cleanTitle = cleanTitle
+            self.year = year
+            self.resolution = resolution
+            self.hdrTag = hdrTag
+            self.codec = codec
+            self.audioTag = audioTag
+            self.format = format
+            self.sourceTag = sourceTag
+            self.editionTag = editionTag
+            self.editionCanonicalKey = editionCanonicalKey
+            self.partNumber = partNumber
+            self.partTag = partTag
+        }
+    }
+
+    public struct MediaVersionDescriptor: Identifiable, Equatable, Sendable {
+        public var id: String { entry.relativePath }
+        public let entry: VFSEntry
+        public let shortBadge: String
+        public let menuTitle: String
+        public let menuSubtitle: String
+        public let editionCanonicalKey: String?
+        public let partNumber: Int?
+        public let qualityScore: Int
     }
 
     private static let yearRegex = try? NSRegularExpression(pattern: #"(?:^|[\s.\-_(\[])((?:19|20)\d{2})(?:$|[\s.\-_)\]])"#)
+    private static let explicitEditionRegex = try? NSRegularExpression(pattern: #"(?i)\{edition-([^\}]+)\}"#)
+    private static let explicitDiscPartRegex = try? NSRegularExpression(pattern: #"(?i)(?:^|[\s.\-_(\[])(cd|disc|disk|dvd)[ ._-]?(\d{1,2})(?:$|[\s.\-_)\]])"#)
+    private static let trailingPartRegex = try? NSRegularExpression(pattern: #"(?i)(?:(?:19|20)\d{2}|2160p|1080[pi]|720p|4k|uhd|bluray|bdrip|remux|web[ .-]?dl)[\s.\-_)\]]+(?:part|pt)[ ._-]?(\d{1,2})(?:$|[\s.\-_)\]])"#)
+    private static let editionPatterns: [(regex: NSRegularExpression, key: String, zh: String, en: String)] = {
+        let specs: [(String, String, String, String)] = [
+            (#"(?i)(?:director'?s[ ._-]*cut|导演剪辑版|导剪版)"#, "directors_cut", "导演剪辑版", "Director's Cut"),
+            (#"(?i)(?:extended[ ._-]*(?:cut|edition)|(?:\bextended\b)|加长版)"#, "extended", "加长版", "Extended Cut"),
+            (#"(?i)(?:theatrical[ ._-]*(?:cut|edition)|(?:\btheatrical\b)|院线版|公映版)"#, "theatrical", "院线版", "Theatrical Cut"),
+            (#"(?i)(?:final[ ._-]*cut|终极剪辑版)"#, "final_cut", "终极剪辑版", "Final Cut"),
+            (#"(?i)(?:ultimate[ ._-]*(?:edition|cut)|终极版)"#, "ultimate", "终极版", "Ultimate Edition"),
+            (#"(?i)(?:special[ ._-]*edition|特别剪辑版)"#, "special", "特别版", "Special Edition"),
+            (#"(?i)(?:\bunrated\b|\buncut\b|未删减版|未分级版)"#, "unrated", "未删减版", "Unrated"),
+            (#"(?i)(?:imax[ ._-]*enhanced|\bimax\b)"#, "imax", "IMAX", "IMAX"),
+            (#"(?i)(?:\bopen[ ._-]*matte\b)"#, "open_matte", "Open Matte", "Open Matte"),
+            (#"(?i)(?:\bremastered\b|重制版|修复版)"#, "remastered", "重制版", "Remastered"),
+            (#"(?i)(?:black[ ._-]*(?:&|and)[ ._-]*white|\bb&w\b|黑白版)"#, "bw", "黑白版", "Black & White"),
+            (#"(?i)(?:^|[\s.\-_(\[])(3d|hsbs|hou)(?:$|[\s.\-_)\]])"#, "3d", "3D", "3D")
+        ]
+        return specs.compactMap { pattern, key, zh, en in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, key, zh, en)
+        }
+    }()
+    private static let visualOnlyEditionKeys: Set<String> = ["imax", "open_matte", "remastered", "bw", "3d"]
     private static let storyEpisodeRegex = try? NSRegularExpression(pattern: #"^(.+?)[\s._\-—]+([0-9]{2,3})[\s._\-—]+第\s*[一二三四五六七八九十百零两0-9]+\s*部[\s._\-—]*(.+)$"#)
     private static let doubleBracketEpisodeRegex = try? NSRegularExpression(pattern: #"\[(\d{1,4})(?:-\d{1,4})?\((\d{1,4})(?:-\d{1,4})?\)\]"#)
     private static let singleBracketEpisodeRegex = try? NSRegularExpression(pattern: #"\[(\d{1,4})(?:-\d{1,4})?\]"#)
+    private static let theatricalMovieMarkerRegex = try? NSRegularExpression(pattern: #"(?i)(?:剧场版|劇場版|电影版|電影版|\[(?:电影|電影|movie|film)\]|\bthe[ ._-]+movie\b)"#)
     private static let sePatternRegexes: [(NSRegularExpression, Bool)] = [
         (#"(?i)(?:\b|(?<=\p{Han})|_)S(\d{1,2})\s*[.\-_ ]?EP?(\d{1,3})(?!\d)"#, true),
         (#"(?i)\b(\d{1,2})x(\d{1,3})\b"#, true),
@@ -149,6 +222,7 @@ public enum VideoFilenameMetadataParser {
         let lower = stem.lowercased()
 
         let resolution: String? = {
+            if lower.contains("4320p") || lower.contains("8k") { return "8K" }
             if lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") { return "4K" }
             if lower.contains("1080p") || lower.contains("1080i") { return "1080p" }
             if lower.contains("720p") { return "720p" }
@@ -156,12 +230,65 @@ public enum VideoFilenameMetadataParser {
         }()
 
         let hdrTag: String? = {
-            if lower.contains("dovi") || lower.contains("dolby.vision") || lower.contains(".dv.") || lower.contains(" dv ") {
+            if lower.contains("dovi") || lower.contains("dolby.vision") || lower.contains("dolby vision")
+                || lower.contains(".dv.") || lower.contains(" dv ") || lower.contains("[dv]") || lower.contains("_dv_") || lower.contains("-dv-") {
                 return "DV"
             }
             if lower.contains("hdr10+") { return "HDR10+" }
             if lower.contains("hdr") { return "HDR" }
             return nil
+        }()
+
+        let sourceTag: String? = {
+            if lower.contains("remux") { return "REMUX" }
+            if lower.contains("bluray") || lower.contains("blu-ray") || lower.contains("blu.ray") { return "BluRay" }
+            if lower.contains("bdrip") { return "BDRip" }
+            if lower.contains("web-dl") || lower.contains("web.dl") || lower.contains("webdl") { return "WEB-DL" }
+            if lower.contains("webrip") { return "WEBRip" }
+            if lower.contains("dvdrip") { return "DVDRip" }
+            return nil
+        }()
+
+        let editionResult: (tag: String?, key: String?) = {
+            let ns = stem as NSString
+            let fullRange = NSRange(location: 0, length: ns.length)
+            if let regex = explicitEditionRegex,
+               let match = regex.firstMatch(in: stem, range: fullRange),
+               match.numberOfRanges >= 2 {
+                let raw = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty {
+                    let canonical = editionPatterns.first {
+                        $0.regex.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)) != nil
+                    }?.key ?? ("custom:" + raw.lowercased())
+                    return (raw, canonical)
+                }
+            }
+            for item in editionPatterns {
+                if item.regex.firstMatch(in: stem, range: fullRange) != nil {
+                    return (uiText(item.zh, item.en), item.key)
+                }
+            }
+            return (nil, nil)
+        }()
+
+        let partResult: (number: Int?, tag: String?) = {
+            let ns = stem as NSString
+            let fullRange = NSRange(location: 0, length: ns.length)
+            if let regex = explicitDiscPartRegex,
+               let match = regex.firstMatch(in: stem, range: fullRange),
+               match.numberOfRanges >= 3,
+               let num = Int(ns.substring(with: match.range(at: 2))), num > 0 {
+                let kind = ns.substring(with: match.range(at: 1)).uppercased()
+                let label = (kind == "CD" || kind == "DVD") ? "\(kind)\(num)" : "Disc \(num)"
+                return (num, label)
+            }
+            if let regex = trailingPartRegex,
+               let match = regex.firstMatch(in: stem, range: fullRange),
+               match.numberOfRanges >= 2,
+               let num = Int(ns.substring(with: match.range(at: 1))), num > 0 {
+                return (num, "Part \(num)")
+            }
+            return (nil, nil)
         }()
 
         let codec: String? = {
@@ -209,8 +336,131 @@ public enum VideoFilenameMetadataParser {
             hdrTag: hdrTag,
             codec: codec,
             audioTag: audioTag,
-            format: ext.isEmpty ? nil : ext
+            format: ext.isEmpty ? nil : ext,
+            sourceTag: sourceTag,
+            editionTag: editionResult.tag,
+            editionCanonicalKey: editionResult.key,
+            partNumber: partResult.number,
+            partTag: partResult.tag
         )
+    }
+
+    public static func qualityScore(for parsed: Parsed) -> Int {
+        var score = 0
+        switch parsed.resolution {
+        case "8K": score += 500
+        case "4K": score += 400
+        case "1080p": score += 300
+        case "720p": score += 200
+        default: score += 100
+        }
+        switch parsed.hdrTag {
+        case "DV": score += 40
+        case "HDR10+": score += 30
+        case "HDR": score += 20
+        default: break
+        }
+        switch parsed.sourceTag {
+        case "REMUX": score += 30
+        case "BluRay": score += 15
+        case "BDRip": score += 12
+        case "WEB-DL": score += 10
+        case "WEBRip": score += 5
+        default: break
+        }
+        if parsed.editionCanonicalKey == "imax" { score += 5 }
+        return score
+    }
+
+    /// 同一影片/同一集的多版本排序：多段分盘按 Part/CD 升序，否则按画质（4K DV REMUX > 1080p）与文件大小降序排列。
+    public static func sortVersions(_ entries: [VFSEntry]) -> [VFSEntry] {
+        var seen = Set<String>()
+        let unique = entries.filter { seen.insert($0.relativePath).inserted }
+        guard unique.count > 1 else { return unique }
+        let parsedList = unique.map { entry -> (entry: VFSEntry, parsed: Parsed, score: Int) in
+            let p = parse(filename: entry.name)
+            return (entry, p, qualityScore(for: p))
+        }
+        let partNums = parsedList.compactMap(\.parsed.partNumber)
+        if partNums.count == parsedList.count && Set(partNums).count == parsedList.count {
+            return parsedList.sorted {
+                ($0.parsed.partNumber ?? Int.max) < ($1.parsed.partNumber ?? Int.max)
+            }.map(\.entry)
+        }
+        return parsedList.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.entry.size != rhs.entry.size { return lhs.entry.size > rhs.entry.size }
+            return lhs.entry.name.localizedStandardCompare(rhs.entry.name) == .orderedAscending
+        }.map(\.entry)
+    }
+
+    /// 判断同一部片/同一集的两个版本是否可以共享观看进度与已看状态：
+    /// 不同清晰度（4K vs 1080p / IMAX）共享进度；不同剪辑版（导演剪辑版 vs 院线版 / 自定义 `{edition-}`）或不同分段（Part1 vs Part2）独立记录进度。
+    public static func canShareProgress(between lhs: VFSEntry, and rhs: VFSEntry) -> Bool {
+        if lhs.relativePath == rhs.relativePath { return true }
+        let lp = parse(filename: lhs.name)
+        let rp = parse(filename: rhs.name)
+        if lp.partNumber != rp.partNumber { return false }
+        let lCut = lp.editionCanonicalKey.flatMap { visualOnlyEditionKeys.contains($0) ? nil : $0 }
+        let rCut = rp.editionCanonicalKey.flatMap { visualOnlyEditionKeys.contains($0) ? nil : $0 }
+        return lCut == rCut
+    }
+
+    /// 为同一影片或同一集的多个版本生成清晰的短徽标与下拉菜单展示文案（重复规格自动附带父目录/文件名以区分）。
+    public static func versionDescriptors(for entries: [VFSEntry]) -> [MediaVersionDescriptor] {
+        let raw = entries.map { entry -> (entry: VFSEntry, parsed: Parsed, short: String, title: String, sub: String, score: Int) in
+            let p = parse(filename: entry.name)
+            let score = qualityScore(for: p)
+            let videoSpec = [p.resolution, p.hdrTag, p.sourceTag].compactMap { $0 }.joined(separator: " ")
+            let shortParts = [p.editionTag, p.partTag, videoSpec.isEmpty ? nil : videoSpec].compactMap { $0 }
+            let shortBadge: String = {
+                if !shortParts.isEmpty { return shortParts.joined(separator: " · ") }
+                if let codec = p.codec { return codec }
+                if let fmt = p.format { return fmt }
+                return uiText("默认版本", "Default")
+            }()
+            let menuTitle = shortBadge
+
+            var subParts: [String] = []
+            if entry.size > 0 {
+                subParts.append(ByteCountFormatter.string(
+                    fromByteCount: Int64(min(entry.size, UInt64(Int64.max))),
+                    countStyle: .file
+                ))
+            }
+            if let codec = p.codec { subParts.append(codec) }
+            if let audio = p.audioTag { subParts.append(audio) }
+            if let fmt = p.format { subParts.append(fmt) }
+            let sub = subParts.isEmpty ? entry.name : subParts.joined(separator: " · ")
+            return (entry, p, shortBadge, menuTitle, sub, score)
+        }
+
+        // 若多个版本生成的标题与副标题完全相同，附带父目录名或文件名以保证菜单每一项清晰可辨。
+        var duplicateCounts: [String: Int] = [:]
+        for item in raw {
+            duplicateCounts["\(item.title)\0\(item.sub)", default: 0] += 1
+        }
+        return raw.map { item in
+            let sig = "\(item.title)\0\(item.sub)"
+            let disambiguatedSub: String
+            if (duplicateCounts[sig] ?? 0) > 1 {
+                let parent = (item.entry.relativePath as NSString).deletingLastPathComponent
+                let folder = (parent as NSString).lastPathComponent
+                let hint = (!folder.isEmpty && folder != ".") ? "\(folder)/\(item.entry.name)" : item.entry.name
+                disambiguatedSub = item.sub == item.entry.name ? hint : "\(item.sub) · \(hint)"
+            } else {
+                disambiguatedSub = item.sub
+            }
+            return MediaVersionDescriptor(
+                entry: item.entry,
+                shortBadge: item.short,
+                menuTitle: item.title,
+                menuSubtitle: disambiguatedSub,
+                editionCanonicalKey: item.parsed.editionCanonicalKey,
+                partNumber: item.parsed.partNumber,
+                qualityScore: item.score
+            )
+        }
     }
 
     public static func parseNFO(xml: String, fallbackTitle: String) -> VideoEntryDetailMetadata {
@@ -473,11 +723,22 @@ public enum VideoFilenameMetadataParser {
         return title + String(format: ".S%02dE%02d.mkv", se.season, se.episode)
     }
 
+    private static func containsTheatricalMovieMarker(_ text: String) -> Bool {
+        guard let regex = theatricalMovieMarkerRegex, !text.isEmpty else { return false }
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
     public static func extractSeasonEpisode(from entry: VFSEntry) -> (season: Int, episode: Int)? {
         let season = folderSeason(for: entry)
-        if let parsed = extractSeasonEpisode(from: entry.name) {
+        let pathIsTheatrical = season == nil && (
+            containsTheatricalMovieMarker(entry.name)
+            || containsTheatricalMovieMarker(entry.relativePath)
+        )
+        if let parsed = extractSeasonEpisode(from: entry.name, allowLooseBracketNumbers: !pathIsTheatrical) {
             return (season ?? parsed.season, parsed.episode)
         }
+        guard !pathIsTheatrical else { return nil }
         let stem = (entry.name as NSString).deletingPathExtension
         guard let range = stem.range(of: #"^\d{1,4}(?=$|[ ._-]|[集话])"#, options: .regularExpression),
               let n = Int(stem[range]), n > 0 else { return nil }
@@ -490,27 +751,35 @@ public enum VideoFilenameMetadataParser {
     }
 
     public static func extractSeasonEpisode(from filename: String) -> (season: Int, episode: Int)? {
+        let explicitSeason = TMDBMetadataCacheService.explicitSeason(in: filename)
+        let isTheatricalMovie = explicitSeason == nil && containsTheatricalMovieMarker(filename)
+        return extractSeasonEpisode(from: filename, allowLooseBracketNumbers: !isTheatricalMovie)
+    }
+
+    private static func extractSeasonEpisode(from filename: String, allowLooseBracketNumbers: Bool) -> (season: Int, episode: Int)? {
         if let arc = storyEpisode(filename) { return (1, arc.number) }
         let stem = URL(fileURLWithPath: TMDBMetadataCacheService.normalizedSeasonName(filename)).deletingPathExtension().lastPathComponent
         let ns = stem as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
 
-        // 动漫常见双编号方括号格式，如 [Naruto_Shippuuden][541(321)] 或合集 [277-278(57-58)] -> 取括号内当前系列起始集数
-        if let regex = doubleBracketEpisodeRegex,
-           let match = regex.firstMatch(in: stem, range: fullRange),
-           match.numberOfRanges >= 3 {
-            let e = Int(ns.substring(with: match.range(at: 2))) ?? 0
-            if e > 0 { return (TMDBMetadataCacheService.explicitSeason(in: filename) ?? 1, e) }
-        }
-        // 动漫常见单编号或连集方括号格式，如 [Naruto Shippuuden][001] 或 [01-02]；
-        // 排除年份 1900...2099，并允许前导零（如 [0480]、[0720]）作为真实集号。
-        if let regex = singleBracketEpisodeRegex {
-            for match in regex.matches(in: stem, range: fullRange) where match.numberOfRanges >= 2 {
-                let raw = ns.substring(with: match.range(at: 1))
-                guard let e = Int(raw), e > 0 else { continue }
-                if (1900...2099).contains(e) { continue }
-                if [480, 540, 720, 1080, 2160, 4320].contains(e) && !raw.hasPrefix("0") { continue }
-                return (TMDBMetadataCacheService.explicitSeason(in: filename) ?? 1, e)
+        if allowLooseBracketNumbers {
+            // 动漫常见双编号方括号格式，如 [Naruto_Shippuuden][541(321)] 或合集 [277-278(57-58)] -> 取括号内当前系列起始集数
+            if let regex = doubleBracketEpisodeRegex,
+               let match = regex.firstMatch(in: stem, range: fullRange),
+               match.numberOfRanges >= 3 {
+                let e = Int(ns.substring(with: match.range(at: 2))) ?? 0
+                if e > 0 { return (TMDBMetadataCacheService.explicitSeason(in: filename) ?? 1, e) }
+            }
+            // 动漫常见单编号或连集方括号格式，如 [Naruto Shippuuden][001] 或 [01-02]；
+            // 排除年份 1900...2099，并允许前导零（如 [0480]、[0720]）作为真实集号。
+            if let regex = singleBracketEpisodeRegex {
+                for match in regex.matches(in: stem, range: fullRange) where match.numberOfRanges >= 2 {
+                    let raw = ns.substring(with: match.range(at: 1))
+                    guard let e = Int(raw), e > 0 else { continue }
+                    if (1900...2099).contains(e) { continue }
+                    if [480, 540, 720, 1080, 2160, 4320].contains(e) && !raw.hasPrefix("0") { continue }
+                    return (TMDBMetadataCacheService.explicitSeason(in: filename) ?? 1, e)
+                }
             }
         }
 
@@ -590,11 +859,20 @@ public struct VideoEntryDetailView: View {
     public let onToggleFavorited: ((Bool) -> Void)?
     public let offlineStatus: ((VFSEntry) -> OfflineBadgeState?)?
     public let onToggleOfflineDownload: ((VFSEntry) -> Void)?
+    /// 当 `true` 时表示 `siblingEntries` 全部隶属于当前同一部影片/同一季（例如来自主屏幕或搜索的片库聚合），电影模式直接作为多版本呈现。
+    public let isSameTitleCollection: Bool
+    /// 来自调用方（例如片库 `GalleryTitle`）的明确媒体类型（`"movie"` / `"tv"`），避免已确认为电影的条目被文件名数字误判为电视剧。
+    public let forcedMediaType: String?
 
-    /// 预计算的已排序同目录视频列表与季集索引（init 时单趟 O(N) 构建，彻底避免 body 每次重绘 O(N log N) 正则排序）。
+    /// 预计算的已排序同目录视频列表、季集索引与多版本分组（init 时单趟构建，彻底避免 body 每次重绘 O(N log N) 正则排序）。
     private let siblingVideos: [VFSEntry]
     private let parsedSeasonEpisodeByPath: [String: (season: Int, episode: Int)]
     private let episodeVideoCount: Int
+    private let episodeSlotRepresentatives: [VFSEntry]
+    private let episodeVersionsByKey: [EpisodeLookupKey: [VFSEntry]]
+    private let movieVersionsByGroupKey: [String: [VFSEntry]]
+    private let movieGroupKeyByPath: [String: String]
+    private let movieRepresentativeSiblings: [VFSEntry]
 
     private struct EpisodeLookupKey: Hashable {
         let season: Int
@@ -637,7 +915,9 @@ public struct VideoEntryDetailView: View {
         initialFavorited: Bool = false,
         onToggleFavorited: ((Bool) -> Void)? = nil,
         offlineStatus: ((VFSEntry) -> OfflineBadgeState?)? = nil,
-        onToggleOfflineDownload: ((VFSEntry) -> Void)? = nil
+        onToggleOfflineDownload: ((VFSEntry) -> Void)? = nil,
+        isSameTitleCollection: Bool = false,
+        forcedMediaType: String? = nil
     ) {
         self.initialEntry = entry
         self.siblingEntries = siblingEntries
@@ -659,41 +939,100 @@ public struct VideoEntryDetailView: View {
         self.onToggleFavorited = onToggleFavorited
         self.offlineStatus = offlineStatus
         self.onToggleOfflineDownload = onToggleOfflineDownload
-        // Schwartzian 变换：单趟解析全部视频的季集号并缓存，避免每次重绘做 N log N 正则编译。
+        self.isSameTitleCollection = isSameTitleCollection
+        self.forcedMediaType = forcedMediaType
+        // Schwartzian 变换：单趟解析全部视频的季集号并构建多版本分组，避免每次重绘做 N log N 正则编译。
         let videos = siblingEntries.filter { !$0.isDirectory && $0.isPlayableVideo }
         var seMap: [String: (season: Int, episode: Int)] = Dictionary(minimumCapacity: videos.count + 1)
         var keyed: [(entry: VFSEntry, se: (season: Int, episode: Int)?)] = []
         keyed.reserveCapacity(videos.count)
         var epCount = 0
-        for video in videos {
-            let se = VideoFilenameMetadataParser.extractSeasonEpisode(from: video)
-            if let se {
-                seMap[video.relativePath] = se
-                epCount += 1
+        if forcedMediaType != "movie" {
+            for video in videos {
+                let se = VideoFilenameMetadataParser.extractSeasonEpisode(from: video)
+                if let se {
+                    seMap[video.relativePath] = se
+                    epCount += 1
+                }
+                keyed.append((video, se))
             }
-            keyed.append((video, se))
+            if seMap[entry.relativePath] == nil, let se = VideoFilenameMetadataParser.extractSeasonEpisode(from: entry) {
+                seMap[entry.relativePath] = se
+            }
         }
-        if seMap[entry.relativePath] == nil, let se = VideoFilenameMetadataParser.extractSeasonEpisode(from: entry) {
-            seMap[entry.relativePath] = se
-        }
-        if epCount > 0 {
-            keyed.sort { lhs, rhs in
-                switch (lhs.se, rhs.se) {
-                case let (l?, r?):
-                    if l.season != r.season { return l.season < r.season }
-                    if l.episode != r.episode { return l.episode < r.episode }
-                    return lhs.entry.name.localizedStandardCompare(rhs.entry.name) == .orderedAscending
-                case (_?, nil):
-                    return true
-                case (nil, _?):
-                    return false
-                default:
-                    return lhs.entry.name.localizedStandardCompare(rhs.entry.name) == .orderedAscending
+        if epCount > 0 && forcedMediaType != "movie" {
+            // 按 (season, episode) 折叠同集多版本：每集内部按画质/大小降序排列，槽位间按季集升序。
+            var slotMap: [EpisodeLookupKey: [VFSEntry]] = [:]
+            var unparsed: [VFSEntry] = []
+            for item in keyed {
+                if let se = item.se {
+                    slotMap[EpisodeLookupKey(season: se.season, episode: se.episode), default: []].append(item.entry)
+                } else {
+                    unparsed.append(item.entry)
                 }
             }
-            self.siblingVideos = keyed.map(\.entry)
+            let sortedKeys = slotMap.keys.sorted { lhs, rhs in
+                lhs.season != rhs.season ? lhs.season < rhs.season : lhs.episode < rhs.episode
+            }
+            var sortedVersionsMap: [EpisodeLookupKey: [VFSEntry]] = Dictionary(minimumCapacity: sortedKeys.count)
+            var representatives: [VFSEntry] = []
+            representatives.reserveCapacity(sortedKeys.count + unparsed.count)
+            var flattened: [VFSEntry] = []
+            flattened.reserveCapacity(videos.count)
+            for key in sortedKeys {
+                let sortedSlot = VideoFilenameMetadataParser.sortVersions(slotMap[key] ?? [])
+                sortedVersionsMap[key] = sortedSlot
+                if let primary = sortedSlot.first {
+                    representatives.append(primary)
+                }
+                flattened.append(contentsOf: sortedSlot)
+            }
+            let sortedUnparsed = unparsed.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            representatives.append(contentsOf: sortedUnparsed)
+            flattened.append(contentsOf: sortedUnparsed)
+
+            self.siblingVideos = flattened
+            self.episodeSlotRepresentatives = representatives
+            self.episodeVersionsByKey = sortedVersionsMap
+            self.movieVersionsByGroupKey = [:]
+            self.movieGroupKeyByPath = [:]
+            self.movieRepresentativeSiblings = []
         } else {
-            self.siblingVideos = videos
+            self.episodeSlotRepresentatives = []
+            self.episodeVersionsByKey = [:]
+            if isSameTitleCollection {
+                let sortedAll = VideoFilenameMetadataParser.sortVersions(videos.isEmpty ? [entry] : videos)
+                self.siblingVideos = sortedAll
+                self.movieVersionsByGroupKey = ["__same__": sortedAll]
+                var map: [String: String] = Dictionary(minimumCapacity: sortedAll.count)
+                for item in sortedAll { map[item.relativePath] = "__same__" }
+                self.movieGroupKeyByPath = map
+                self.movieRepresentativeSiblings = []
+            } else {
+                self.siblingVideos = videos
+                var groups: [String: [VFSEntry]] = [:]
+                var groupOrder: [String] = []
+                var pathToKey: [String: String] = Dictionary(minimumCapacity: videos.count)
+                for video in videos {
+                    let q = TMDBMetadataCacheService.extractSearchQuery(from: video.name)
+                    let normalized = q.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let gKey = normalized.isEmpty ? ("file:" + video.relativePath) : "\(normalized)|\(q.year ?? "")"
+                    if groups[gKey] == nil { groupOrder.append(gKey) }
+                    groups[gKey, default: []].append(video)
+                    pathToKey[video.relativePath] = gKey
+                }
+                var sortedGroups: [String: [VFSEntry]] = Dictionary(minimumCapacity: groups.count)
+                var reps: [VFSEntry] = []
+                reps.reserveCapacity(groupOrder.count)
+                for gKey in groupOrder {
+                    let sorted = VideoFilenameMetadataParser.sortVersions(groups[gKey] ?? [])
+                    sortedGroups[gKey] = sorted
+                    if let first = sorted.first { reps.append(first) }
+                }
+                self.movieVersionsByGroupKey = sortedGroups
+                self.movieGroupKeyByPath = pathToKey
+                self.movieRepresentativeSiblings = reps
+            }
         }
         self.parsedSeasonEpisodeByPath = seMap
         self.episodeVideoCount = epCount
@@ -714,10 +1053,66 @@ public struct VideoEntryDetailView: View {
         let current = resolvedWatchedState(for: entry)
         let next = !current
         localWatchedOverrides[entry.relativePath] = next
-        if entry.relativePath == activeEntry.relativePath {
+        for variant in versions(for: entry) where VideoFilenameMetadataParser.canShareProgress(between: entry, and: variant) {
+            localWatchedOverrides[variant.relativePath] = next
+        }
+        if entry.relativePath == activeEntry.relativePath
+            || (versions(for: activeEntry).contains(where: { $0.relativePath == entry.relativePath })
+                && VideoFilenameMetadataParser.canShareProgress(between: entry, and: activeEntry)) {
             isMarkedWatched = next
         }
         onToggleWatched?(entry, next)
+    }
+
+    private func versions(for entry: VFSEntry) -> [VFSEntry] {
+        if isTVSeasonMode, let se = parsedSeasonEpisodeByPath[entry.relativePath],
+           let list = episodeVersionsByKey[EpisodeLookupKey(season: se.season, episode: se.episode)],
+           !list.isEmpty {
+            return list
+        }
+        if !isTVSeasonMode {
+            if isSameTitleCollection, let list = movieVersionsByGroupKey["__same__"], !list.isEmpty {
+                return list
+            }
+            if let gKey = movieGroupKeyByPath[entry.relativePath],
+               let list = movieVersionsByGroupKey[gKey], !list.isEmpty {
+                return list
+            }
+        }
+        return [entry]
+    }
+
+    private var activeVersions: [VFSEntry] {
+        versions(for: activeEntry)
+    }
+
+    private var activeVersionDescriptors: [VideoFilenameMetadataParser.MediaVersionDescriptor] {
+        let list = activeVersions
+        guard list.count > 1 else { return [] }
+        return VideoFilenameMetadataParser.versionDescriptors(for: list)
+    }
+
+    private var activeVersionDescriptor: VideoFilenameMetadataParser.MediaVersionDescriptor? {
+        activeVersionDescriptors.first(where: { $0.entry.relativePath == activeEntry.relativePath })
+            ?? activeVersionDescriptors.first
+    }
+
+    @ViewBuilder
+    private func versionMenuItems(_ descriptors: [VideoFilenameMetadataParser.MediaVersionDescriptor]) -> some View {
+        ForEach(descriptors) { desc in
+            Button {
+                activeEntry = desc.entry
+            } label: {
+                if desc.entry.relativePath == activeEntry.relativePath {
+                    Label(desc.menuTitle, systemImage: "checkmark")
+                } else {
+                    Text(desc.menuTitle)
+                }
+                if !desc.menuSubtitle.isEmpty {
+                    Text(desc.menuSubtitle)
+                }
+            }
+        }
     }
 
     private func toggleBookmarked() {
@@ -784,13 +1179,19 @@ public struct VideoEntryDetailView: View {
         metadata?.displayTitle ?? TMDBMetadataCacheService.extractSearchQuery(from: activeEntry.name).title
     }
 
+    private var isKnownMovie: Bool {
+        (metadata?.mediaType ?? forcedMediaType) == "movie"
+    }
+
     private var activeSeasonEpisode: (season: Int, episode: Int)? {
+        guard !isKnownMovie else { return nil }
         guard let se = parsedSeasonEpisodeByPath[activeEntry.relativePath]
             ?? VideoFilenameMetadataParser.extractSeasonEpisode(from: activeEntry) else { return nil }
         return (metadata?.matchedSeason ?? se.season, se.episode)
     }
 
     private var isTVSeasonMode: Bool {
+        guard !isKnownMovie else { return false }
         guard activeSeasonEpisode != nil else { return false }
         return episodeVideoCount >= 1 && (siblingVideos.count > 1 || !(metadata?.episodes.isEmpty ?? true))
     }
@@ -856,48 +1257,61 @@ public struct VideoEntryDetailView: View {
 
     #if os(iOS)
     @State private var expanded = false
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
-    private func phoneIcon(_ symbol: String) -> some View {
-        Image(systemName: symbol).font(.system(size: 19, weight: .semibold))
-            .frame(width: 46, height: 46).background(.ultraThinMaterial, in: Circle())
+    private func phoneIcon(_ symbol: String, diameter: CGFloat = 46) -> some View {
+        Image(systemName: symbol).font(.system(size: diameter >= 46 ? 19 : 17, weight: .semibold))
+            .frame(width: diameter, height: diameter).background(.ultraThinMaterial, in: Circle())
     }
 
-    private var phoneActions: some View {
-        HStack(spacing: 14) {
+    private func phoneActionsRow(diameter: CGFloat = 46, spacing: CGFloat = 14) -> some View {
+        HStack(spacing: spacing) {
             if onToggleWatched != nil {
                 Button { toggleWatched(for: activeEntry) } label: {
-                    phoneIcon(isMarkedWatched ? "eye.fill" : "eye")
+                    phoneIcon(isMarkedWatched ? "eye.fill" : "eye", diameter: diameter)
                         .foregroundStyle(isMarkedWatched ? Color.orbirayAccent : .white)
                 }.accessibilityLabel(isMarkedWatched ? uiText("标记为未观看") : uiText("标记为已观看"))
             }
             if let onToggleOfflineDownload, let state = offlineStatus?(activeEntry) {
                 let meta = offlineActionMeta(for: state)
                 Button { onToggleOfflineDownload(activeEntry) } label: {
-                    phoneIcon(meta.icon)
+                    phoneIcon(meta.icon, diameter: diameter)
                         .foregroundStyle(meta.active ? Color.orbirayAccent : .white)
                 }.accessibilityLabel(meta.help)
             }
             if onToggleBookmarked != nil {
                 Button { toggleBookmarked() } label: {
-                    phoneIcon(isBookmarked ? "bookmark.fill" : "bookmark")
+                    phoneIcon(isBookmarked ? "bookmark.fill" : "bookmark", diameter: diameter)
                         .foregroundStyle(isBookmarked ? Color.orbirayAccent : .white)
                 }.accessibilityLabel(uiText("待看"))
             }
-            Button { showMediaInfo = true } label: { phoneIcon("film") }.accessibilityLabel(uiText("媒体信息"))
+            Button { showMediaInfo = true } label: { phoneIcon("film", diameter: diameter) }.accessibilityLabel(uiText("媒体信息"))
             if onToggleFavorited != nil {
                 Button { toggleFavorited() } label: {
-                    phoneIcon(isFavorited ? "star.fill" : "star")
+                    phoneIcon(isFavorited ? "star.fill" : "star", diameter: diameter)
                         .foregroundStyle(isFavorited ? Color.orbirayAccent : .white)
                 }.accessibilityLabel(uiText("收藏"))
             }
         }
     }
 
+    private var phoneActions: some View {
+        phoneActionsRow()
+    }
+
     private var phoneHeader: some View {
-        HStack {
+        let descriptors = activeVersionDescriptors
+        return HStack {
             Button(action: onBack) { phoneIcon("chevron.left") }.accessibilityLabel(uiText("返回"))
             Spacer()
             Menu {
+                if !descriptors.isEmpty {
+                    Menu(uiText("选择版本（\(descriptors.count)）", "Select Version (\(descriptors.count))")) {
+                        versionMenuItems(descriptors)
+                    }
+                    Divider()
+                }
                 Button(uiText("媒体信息")) { showMediaInfo = true }
                 if onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
                     Button(uiText("修改元数据")) { editingMetadataEntry = activeEntry }
@@ -919,8 +1333,11 @@ public struct VideoEntryDetailView: View {
     }
 
     private var phoneInfo: some View {
-        let date = VideoFilenameMetadataParser.formatAirDate(activeEpisodeMetadata?.airDate) ?? metadata?.year ?? parsed.year
-        let specs = [activeEpisodeMetadata?.runtimeText ?? metadata?.runtimeText, date, metadata?.contentRating, parsed.resolution, parsed.hdrTag].compactMap { $0 }
+        let parsedEntry = parsed
+        let descriptors = activeVersionDescriptors
+        let currentVersion = descriptors.first(where: { $0.entry.relativePath == activeEntry.relativePath }) ?? descriptors.first
+        let date = VideoFilenameMetadataParser.formatAirDate(activeEpisodeMetadata?.airDate) ?? metadata?.year ?? parsedEntry.year
+        let specs = [activeEpisodeMetadata?.runtimeText ?? metadata?.runtimeText, date, metadata?.contentRating, parsedEntry.resolution, parsedEntry.hdrTag].compactMap { $0 }
         let overview = activeEpisodeMetadata?.overview ?? metadata?.overview ?? ""
         return VStack(spacing: 12) {
             if let heading = activeEpisodeHeading { Text(heading).font(.headline) }
@@ -929,6 +1346,29 @@ public struct VideoEntryDetailView: View {
             Button { onPlay(activeEntry) } label: {
                 Label(uiText("播放"), systemImage: "play.fill").font(.headline)
                     .frame(maxWidth: 320, minHeight: 48).background(.white.opacity(0.88), in: Capsule()).foregroundStyle(.black)
+            }
+            if let currentVersion {
+                Menu {
+                    versionMenuItems(descriptors)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(currentVersion.shortBadge)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Text("(\(descriptors.count))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.68))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+                    .foregroundStyle(.white.opacity(0.94))
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: 320, minHeight: 38)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+                }
             }
             phoneActions
             if !overview.isEmpty {
@@ -943,30 +1383,178 @@ public struct VideoEntryDetailView: View {
         }.multilineTextAlignment(.center).padding(.horizontal, 18)
     }
 
+    /// 折叠屏内屏展开态 / iPhone Duo / iPhone 横屏 / iPad 宽屏分栏影院 Hero：
+    /// 内容自带顶部返回按钮安全净空并由背景自适应撑满，彻底杜绝普通 iPhone 横屏（高度仅 ~400pt）时片名与顶部返回按钮重叠。
+    private func expandedPhoneHero(width: CGFloat, minHeight: CGFloat, topClearance: CGFloat, horizontalPadding: CGFloat) -> some View {
+        let parsedEntry = parsed
+        let descriptors = activeVersionDescriptors
+        let currentVersion = descriptors.first(where: { $0.entry.relativePath == activeEntry.relativePath }) ?? descriptors.first
+        let date = VideoFilenameMetadataParser.formatAirDate(activeEpisodeMetadata?.airDate) ?? metadata?.year ?? parsedEntry.year
+        let specs = [activeEpisodeMetadata?.runtimeText ?? metadata?.runtimeText, date, metadata?.contentRating, parsedEntry.resolution, parsedEntry.hdrTag].compactMap { $0 }
+        let overview = activeEpisodeMetadata?.overview ?? metadata?.overview ?? ""
+        let leftColumnWidth = min(286, max(254, width * 0.35))
+        return HStack(alignment: .bottom, spacing: 26) {
+            VStack(alignment: .leading, spacing: 12) {
+                MediaTitleLabel(title: displayTitle, hero: true)
+                    .foregroundStyle(.white)
+                    .shadow(radius: 6)
+
+                Button { onPlay(activeEntry) } label: {
+                    Label(uiText("播放"), systemImage: "play.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(.white.opacity(0.92), in: Capsule())
+                        .foregroundStyle(.black)
+                }
+
+                if let currentVersion {
+                    Menu {
+                        versionMenuItems(descriptors)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(currentVersion.shortBadge)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("(\(descriptors.count))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.68))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.72))
+                        }
+                        .foregroundStyle(.white.opacity(0.94))
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                    }
+                }
+
+                phoneActionsRow(diameter: 42, spacing: 10)
+            }
+            .frame(width: leftColumnWidth, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 10) {
+                if let heading = activeEpisodeHeading {
+                    Text(heading)
+                        .font(.title3.bold())
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 12) {
+                    if let rating = metadata?.rating {
+                        Label(rating, systemImage: "star.fill")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color.orbirayAccent)
+                    }
+                    if !specs.isEmpty {
+                        Text(specs.joined(separator: "  ·  "))
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(1)
+                    }
+                }
+                if let genres = metadata?.genres, !genres.isEmpty {
+                    Text(genres.joined(separator: uiText("、", ", ")))
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                }
+                if !overview.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(overview)
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineSpacing(3)
+                            .lineLimit(expanded ? nil : 4)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if overview.count > 110 {
+                            Button(expanded ? uiText("收起") : uiText("更多")) { expanded.toggle() }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.orbirayAccent)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: 520, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.top, topClearance)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.bottom, 22)
+        .frame(width: width, alignment: .bottomLeading)
+        .frame(minHeight: minHeight, alignment: .bottomLeading)
+        .background {
+            Color.black
+                .overlay {
+                    if let picture = decodedBackdropImage ?? decodedPhoneHeroImage {
+                        picture.resizable().scaledToFill()
+                    } else { heroBackdrop }
+                }
+                .clipped()
+                .overlay(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black.opacity(0.28), location: 0.0),
+                            .init(color: .clear, location: 0.38),
+                            .init(color: .black.opacity(0.78), location: 0.78),
+                            .init(color: .black, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+        }
+        .clipped()
+    }
+
     private var phoneDetail: some View {
         GeometryReader { geo in
             let width = geo.size.width
-            let height = min(width * 1.02, max(240, geo.size.height * 0.56))
+            let metrics = AdaptiveLayoutMetrics.resolve(
+                width: width,
+                height: geo.size.height,
+                horizontalSizeClassIsRegular: horizontalSizeClass == .regular,
+                verticalSizeClassIsCompact: verticalSizeClass == .compact
+            )
             ScrollView {
-                VStack(spacing: 18) {
-                    Color.black.frame(width: width, height: height)
-                        .overlay {
-                            if let picture = decodedPhoneHeroImage {
-                                picture.resizable().scaledToFill()
-                            } else { heroBackdrop }
-                        }.clipped()
-                        .overlay(LinearGradient(colors: [.black.opacity(0.26), .clear, .clear, .black], startPoint: .top, endPoint: .bottom))
-                        .overlay(alignment: .bottom) {
-                            MediaTitleLabel(title: displayTitle, hero: true, centered: true)
-                                .padding(.horizontal, 20)
-                        }
-                    phoneInfo
+                VStack(spacing: metrics.isExpandedOrLarger ? 22 : 18) {
+                    if metrics.usesSplitDetailHero {
+                        let heroMinHeight = min(440, max(290, geo.size.height * 0.50))
+                        let headerClearance = max(72, geo.safeAreaInsets.top + 66)
+                        expandedPhoneHero(
+                            width: width,
+                            minHeight: heroMinHeight,
+                            topClearance: headerClearance,
+                            horizontalPadding: max(metrics.horizontalMargin, max(geo.safeAreaInsets.leading, geo.safeAreaInsets.trailing) + 16)
+                        )
+                    } else {
+                        let height = min(width * 1.02, max(240, geo.size.height * 0.56))
+                        Color.black.frame(width: width, height: height)
+                            .overlay {
+                                if let picture = decodedPhoneHeroImage {
+                                    picture.resizable().scaledToFill()
+                                } else { heroBackdrop }
+                            }.clipped()
+                            .overlay(LinearGradient(colors: [.black.opacity(0.26), .clear, .clear, .black], startPoint: .top, endPoint: .bottom))
+                            .overlay(alignment: .bottom) {
+                                MediaTitleLabel(title: displayTitle, hero: true, centered: true)
+                                    .padding(.horizontal, 20)
+                            }
+                        phoneInfo
+                    }
                     if isTVSeasonMode { tvSeasonEpisodesStrip }
                     castSection
                     if !isTVSeasonMode { movieSiblingPostersStrip }
                 }.frame(width: width).padding(.bottom, 32)
             }.ignoresSafeArea(edges: .top)
-            .overlay(alignment: .top) { phoneHeader }
+            .overlay(alignment: .top) {
+                phoneHeader
+                    .padding(.top, max(geo.safeAreaInsets.top > 0 ? 4 : 10, 4))
+                    .padding(.horizontal, metrics.isExpandedOrLarger ? 8 : 0)
+            }
             .onChange(of: activeEntry.relativePath) { _, _ in expanded = false }
         }
         .background(Color.black.ignoresSafeArea())
@@ -997,9 +1585,9 @@ public struct VideoEntryDetailView: View {
         } message: {
             Text(mediaInfoSummaryText)
         }
-        .task(id: "\(isTVSeasonMode ? "season" : activeEntry.relativePath)#\(metadataReloadToken)") {
+        .task(id: "\((isTVSeasonMode || isSameTitleCollection) ? "same" : activeEntry.relativePath)#\(metadataReloadToken)") {
             guard let loader = onLoadMetadata else { return }
-            if isTVSeasonMode, metadata != nil, loadedMetadataToken == metadataReloadToken {
+            if (isTVSeasonMode || isSameTitleCollection), metadata != nil, loadedMetadataToken == metadataReloadToken {
                 return
             }
             let targetEntry = activeEntry
@@ -1037,7 +1625,10 @@ public struct VideoEntryDetailView: View {
     }
 
     private var desktopDetail: some View {
-        VStack(spacing: 0) {
+        let parsedEntry = parsed
+        let descriptors = activeVersionDescriptors
+        let currentVersion = descriptors.first(where: { $0.entry.relativePath == activeEntry.relativePath }) ?? descriptors.first
+        return VStack(spacing: 0) {
             // 1. 顶部导航栏：左 `< 影片名`，右 书签 + 更多
             HStack(spacing: 12) {
                 Button(action: onBack) {
@@ -1045,7 +1636,7 @@ public struct VideoEntryDetailView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.75))
-                        Text(metadata?.originalTitle ?? displayTitle)
+                        Text(displayTitle)
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.94))
                             .lineLimit(1)
@@ -1070,6 +1661,11 @@ public struct VideoEntryDetailView: View {
 
                     Menu {
                         Button(uiText("立即播放")) { onPlay(activeEntry) }
+                        if !descriptors.isEmpty {
+                            Menu(uiText("选择版本（\(descriptors.count)）", "Select Version (\(descriptors.count))")) {
+                                versionMenuItems(descriptors)
+                            }
+                        }
                         if onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
                             Button(uiText("修改元数据 / 重新匹配…")) {
                                 editingMetadataEntry = activeEntry
@@ -1152,6 +1748,34 @@ public struct VideoEntryDetailView: View {
                                 }
                                 .buttonStyle(.plain)
 
+                                if let currentVersion {
+                                    Menu {
+                                        versionMenuItems(descriptors)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "square.stack.3d.up")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                            Text(currentVersion.shortBadge)
+                                                .font(.system(size: 12, weight: .medium))
+                                                .lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            Text("\(descriptors.count)")
+                                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.white.opacity(0.14), in: Capsule())
+                                            Image(systemName: "chevron.up.chevron.down")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(.white.opacity(0.68))
+                                        }
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .padding(.horizontal, 10)
+                                        .frame(width: 224, height: 32)
+                                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                }
+
                                 // 快捷动作图标按钮（仅展示真实可用动作，不保留空闭包）
                                 HStack(spacing: 7) {
                                     if onToggleWatched != nil {
@@ -1229,7 +1853,7 @@ public struct VideoEntryDetailView: View {
                                             .foregroundStyle(.white.opacity(0.75))
                                     }
                                     if let dateText = VideoFilenameMetadataParser.formatAirDate(activeEpisodeMetadata?.airDate)
-                                        ?? metadata?.year ?? parsed.year {
+                                        ?? metadata?.year ?? parsedEntry.year {
                                         Text(dateText)
                                             .font(.system(size: 12))
                                             .foregroundStyle(.white.opacity(0.75))
@@ -1237,12 +1861,12 @@ public struct VideoEntryDetailView: View {
                                     if let mpaa = metadata?.contentRating {
                                         outlinedSpecTag(mpaa)
                                     }
-                                    if let res = parsed.resolution {
+                                    if let res = parsedEntry.resolution {
                                         Text(res)
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(.white.opacity(0.82))
                                     }
-                                    if let hdr = parsed.hdrTag {
+                                    if let hdr = parsedEntry.hdrTag {
                                         Text(hdr)
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(.white.opacity(0.82))
@@ -1252,7 +1876,7 @@ public struct VideoEntryDetailView: View {
                                             .font(.system(size: 12))
                                             .foregroundStyle(.white.opacity(0.72))
                                             .lineLimit(1)
-                                    } else if let fmt = parsed.format {
+                                    } else if let fmt = parsedEntry.format {
                                         Text(fmt)
                                             .font(.system(size: 12))
                                             .foregroundStyle(.white.opacity(0.72))
@@ -1355,7 +1979,7 @@ public struct VideoEntryDetailView: View {
                     .padding(.horizontal, 24)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 14) {
+                    LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(cast) { person in
                             VStack(alignment: .leading, spacing: 6) {
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1411,10 +2035,10 @@ public struct VideoEntryDetailView: View {
         let backdropData = loaded?.backdropData
         let phoneData = loaded?.backdropData ?? loaded?.posterData
         let (decodedBackdrop, decodedPhone) = await Task.detached(priority: .userInitiated) {
-            let b = backdropData.flatMap(DetailImageDecoder.decodePlatformImage).map(SendablePlatformImage.init)
+            let b = backdropData.flatMap { DetailImageDecoder.decodePlatformImage($0, maxPixelSize: 1280) }.map(SendablePlatformImage.init)
             let p: SendablePlatformImage?
             if let phoneData {
-                p = (phoneData == backdropData) ? b : DetailImageDecoder.decodePlatformImage(phoneData).map(SendablePlatformImage.init)
+                p = (phoneData == backdropData) ? b : DetailImageDecoder.decodePlatformImage(phoneData, maxPixelSize: 1080).map(SendablePlatformImage.init)
             } else {
                 p = nil
             }
@@ -1427,25 +2051,35 @@ public struct VideoEntryDetailView: View {
 
     @ViewBuilder
     private var tvSeasonEpisodesStrip: some View {
-        let episodes = siblingVideos
+        let episodes = episodeSlotRepresentatives
         if !episodes.isEmpty {
+            let selectedSlotPath: String = {
+                if let activeSE = parsedSeasonEpisodeByPath[activeEntry.relativePath],
+                   let primary = episodeVersionsByKey[EpisodeLookupKey(season: activeSE.season, episode: activeSE.episode)]?.first {
+                    return primary.relativePath
+                }
+                return activeEntry.relativePath
+            }()
             EpisodeCarousel(season: activeSeasonEpisode?.season ?? 1, episodes: episodes,
-                            selected: activeEntry.relativePath) { item in
-                let isSelected = (item.relativePath == activeEntry.relativePath)
+                            selected: selectedSlotPath) { item in
                 let se = parsedSeasonEpisodeByPath[item.relativePath]
+                let slotVersions = se.flatMap { episodeVersionsByKey[EpisodeLookupKey(season: $0.season, episode: $0.episode)] } ?? [item]
+                let isSelected = slotVersions.contains(where: { $0.relativePath == activeEntry.relativePath })
+                let targetEntry = isSelected ? activeEntry : item
                 let epNum = se?.episode ?? 0
                 let epMeta = episodeMetadata(for: item)
-                let epTitle = episodeDisplayTitle(for: item, epMeta: epMeta, se: se)
+                let epTitle = episodeDisplayTitle(for: targetEntry, epMeta: epMeta, se: se)
                 let cardLabel = epNum > 0 ? "\(epNum). \(epTitle)" : epTitle
                 let epSeason = epMeta?.season ?? se?.season ?? 1
                 let epIdentity = epMeta?.showIdentity ?? ""
                 let stillKey = "\(epIdentity)#s\(epSeason)e\(epNum)#\(item.relativePath)#\(epMeta?.stillURLString ?? "")#\(metadataReloadToken)#\(stillGeneration)"
 
                 EpisodeStillCardView(
-                    item: item,
+                    item: targetEntry,
                     cardLabel: cardLabel,
                     isSelected: isSelected,
-                    isWatched: resolvedWatchedState(for: item),
+                    isWatched: resolvedWatchedState(for: targetEntry),
+                    versionCount: slotVersions.count,
                     stillKey: stillKey,
                     season: epSeason,
                     episode: epNum,
@@ -1453,19 +2087,27 @@ public struct VideoEntryDetailView: View {
                     showIdentity: epMeta?.showIdentity,
                     hasSeasonEpisode: se != nil,
                     onLoadStill: onLoadEpisodeStill,
-                    onSelect: { activeEntry = item },
-                    onPlay: {
-                        activeEntry = item
-                        onPlay(item)
+                    onSelect: {
+                        if !isSelected {
+                            activeEntry = item
+                        }
                     },
-                    onToggleWatched: onToggleWatched != nil ? { toggleWatched(for: item) } : nil,
-                    onEditMetadata: (onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil) ? { editingMetadataEntry = item } : nil,
+                    onPlay: {
+                        if !isSelected {
+                            activeEntry = item
+                            onPlay(item)
+                        } else {
+                            onPlay(activeEntry)
+                        }
+                    },
+                    onToggleWatched: onToggleWatched != nil ? { toggleWatched(for: targetEntry) } : nil,
+                    onEditMetadata: (onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil) ? { editingMetadataEntry = targetEntry } : nil,
                     onInvalidateMetadata: onInvalidateMetadata.map { invalidate in
                         {
                             Task {
-                                await invalidate(item)
+                                await invalidate(targetEntry)
                                 DetailStillImageCache.shared.removeAll()
-                                siblingPosters.removeValue(forKey: item.relativePath)
+                                siblingPosters.removeValue(forKey: targetEntry.relativePath)
                                 stillGeneration &+= 1
                                 metadataReloadToken &+= 1
                             }
@@ -1478,7 +2120,10 @@ public struct VideoEntryDetailView: View {
 
     @ViewBuilder
     private var movieSiblingPostersStrip: some View {
-        if !siblingVideos.isEmpty {
+        let items = (!movieRepresentativeSiblings.isEmpty || isSameTitleCollection)
+            ? movieRepresentativeSiblings
+            : siblingVideos
+        if items.count > 1 {
             VStack(alignment: .leading, spacing: 12) {
                 Text(folderTitle)
                     .font(.system(size: 15, weight: .semibold))
@@ -1487,108 +2132,39 @@ public struct VideoEntryDetailView: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
-                        ForEach(siblingVideos) { item in
-                            let isSelected = (item.relativePath == activeEntry.relativePath)
-                            let itemParsed = VideoFilenameMetadataParser.parse(filename: item.name)
-                            VStack(alignment: .leading, spacing: 6) {
-                                ZStack(alignment: .topTrailing) {
-                                    Group {
-                                        if let posterData = (isSelected
-                                                             ? (metadata?.posterData ?? siblingPosters[item.relativePath] ?? metadata?.backdropData)
-                                                             : siblingPosters[item.relativePath]),
-                                           let img = decodeImage(from: posterData) {
-                                            img
-                                                .resizable()
-                                                .scaledToFill()
-                                        } else {
-                                            LinearGradient(
-                                                colors: [Color(white: 0.20), Color(white: 0.13)],
-                                                startPoint: .topLeading,
-                                                endPoint: .bottomTrailing
-                                            )
-                                            .overlay {
-                                                VStack(spacing: 6) {
-                                                    Image(systemName: "film")
-                                                        .font(.title2)
-                                                        .foregroundStyle(.white.opacity(0.35))
-                                                    if let res = itemParsed.resolution {
-                                                        Text(res)
-                                                            .font(.caption2.monospaced().weight(.semibold))
-                                                            .foregroundStyle(.white.opacity(0.55))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    .frame(width: 108, height: 162)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(isSelected ? Color.orbirayAccent : Color.white.opacity(0.1), lineWidth: isSelected ? 2 : 0.6)
-                                    )
-
-                                    if !(isSelected && isMarkedWatched) {
-                                        Path { path in
-                                            path.move(to: CGPoint(x: 0, y: 0))
-                                            path.addLine(to: CGPoint(x: 16, y: 0))
-                                            path.addLine(to: CGPoint(x: 16, y: 16))
-                                            path.closeSubpath()
-                                        }
-                                        .fill(Color.orbirayAccent)
-                                        .frame(width: 16, height: 16)
-                                        .clipShape(RoundedRectangle(cornerRadius: 2))
-                                        .padding(2)
-                                    }
-                                }
-
-                                Text(isSelected ? displayTitle : TMDBMetadataCacheService.extractSearchQuery(from: item.name).title)
-                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
-                                    .foregroundStyle(.white.opacity(isSelected ? 0.96 : 0.82))
-                                    .lineLimit(2)
-
-                                if let yr = (isSelected ? (metadata?.year ?? itemParsed.year) : itemParsed.year) {
-                                    Text(yr)
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.white.opacity(0.48))
-                                }
-                            }
-                            .frame(width: 108, alignment: .topLeading)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                activeEntry = item
-                            }
-                            .contextMenu {
-                                if onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
-                                    Button {
-                                        editingMetadataEntry = item
-                                    } label: {
-                                        Label(uiText("修改元数据 / 重新匹配…"), systemImage: "magnifyingglass")
-                                    }
-                                }
-                                if let onInvalidateMetadata {
-                                    Button {
-                                        Task {
-                                            await onInvalidateMetadata(item)
+                        ForEach(items) { item in
+                            let groupVersions = versions(for: item)
+                            let isSelected = groupVersions.contains(where: { $0.relativePath == activeEntry.relativePath })
+                            let displayItem = isSelected ? activeEntry : item
+                            let preloadedData = isSelected
+                                ? (metadata?.posterData ?? siblingPosters[item.relativePath] ?? metadata?.backdropData)
+                                : siblingPosters[item.relativePath]
+                            SiblingPosterCardView(
+                                item: item,
+                                displayItem: displayItem,
+                                isSelected: isSelected,
+                                isMarkedWatched: isSelected && isMarkedWatched,
+                                selectedTitle: isSelected ? displayTitle : nil,
+                                selectedYear: isSelected ? metadata?.year : nil,
+                                preloadedPosterData: preloadedData,
+                                reloadKey: "\(item.relativePath)#\(stillGeneration)#\(preloadedData?.count ?? 0)",
+                                onLoadPoster: onLoadSiblingPoster,
+                                onSelect: { activeEntry = item },
+                                onEditMetadata: (onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil) ? { editingMetadataEntry = item } : nil,
+                                onInvalidateMetadata: onInvalidateMetadata.map { invalidate -> () -> Void in
+                                    {
+                                        Task<Void, Never> {
+                                            await invalidate(item)
+                                            DetailStillImageCache.shared.removeAll()
                                             siblingPosters.removeValue(forKey: item.relativePath)
+                                            stillGeneration &+= 1
                                             if item.relativePath == activeEntry.relativePath {
                                                 metadataReloadToken &+= 1
-                                            } else if let loader = onLoadSiblingPoster,
-                                                      let data = await loader(item) {
-                                                siblingPosters[item.relativePath] = data
                                             }
                                         }
-                                    } label: {
-                                        Label(uiText("清除缓存并重新刮削"), systemImage: "arrow.clockwise")
                                     }
                                 }
-                            }
-                            .task(id: item.relativePath) {
-                                guard siblingPosters[item.relativePath] == nil,
-                                      let loader = onLoadSiblingPoster else { return }
-                                if let data = await loader(item) {
-                                    siblingPosters[item.relativePath] = data
-                                }
-                            }
+                            )
                         }
                     }
                     .padding(.horizontal, 24)
@@ -1658,10 +2234,6 @@ public struct VideoEntryDetailView: View {
         case .writer: return "doc.text"
         }
     }
-
-    private func decodeImage(from data: Data) -> Image? {
-        DetailImageDecoder.decodePlatformImage(data).map(DetailImageDecoder.swiftUIImage)
-    }
 }
 
 #if os(macOS)
@@ -1675,7 +2247,26 @@ private struct SendablePlatformImage: @unchecked Sendable {
 }
 
 private enum DetailImageDecoder {
-    static func decodePlatformImage(_ data: Data) -> DetailPlatformImage? {
+    /// 使用 ImageIO 在后台线程直接降采样并立即解压像素（`kCGImageSourceShouldCacheImmediately`），
+    /// 彻底避免 CoreAnimation 在首帧渲染时阻塞主线程解压全尺寸大图。
+    static func decodePlatformImage(_ data: Data, maxPixelSize: Int = 640) -> DetailPlatformImage? {
+        guard !data.isEmpty else { return nil }
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(120, maxPixelSize)
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                #if os(macOS)
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                #else
+                return UIImage(cgImage: cgImage)
+                #endif
+            }
+        }
         #if os(macOS)
         return NSImage(data: data)
         #else
@@ -1689,6 +2280,141 @@ private enum DetailImageDecoder {
         #else
         return Image(uiImage: image)
         #endif
+    }
+}
+
+/// 独立持有单张同目录电影海报 `@State` 的卡片：后台降采样异步解码并复用缓存，彻底消除主线程同步解码与整页重绘。
+private struct SiblingPosterCardView: View {
+    let item: VFSEntry
+    let displayItem: VFSEntry
+    let isSelected: Bool
+    let isMarkedWatched: Bool
+    let selectedTitle: String?
+    let selectedYear: String?
+    let preloadedPosterData: Data?
+    let reloadKey: String
+    let onLoadPoster: ((VFSEntry) async -> Data?)?
+    let onSelect: () -> Void
+    let onEditMetadata: (() -> Void)?
+    let onInvalidateMetadata: (() -> Void)?
+
+    @State private var posterImage: Image?
+    @State private var posterLoadedKey: String = ""
+
+    private var cacheKey: String {
+        "sibling#\(reloadKey)"
+    }
+
+    var body: some View {
+        let itemParsed = VideoFilenameMetadataParser.parse(filename: displayItem.name)
+        let rendered: Image? = {
+            if let hit = DetailStillImageCache.shared.image(forKey: cacheKey) {
+                return DetailImageDecoder.swiftUIImage(hit)
+            }
+            return posterLoadedKey == cacheKey ? posterImage : nil
+        }()
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let rendered {
+                        rendered
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        LinearGradient(
+                            colors: [Color(white: 0.20), Color(white: 0.13)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        .overlay {
+                            VStack(spacing: 6) {
+                                Image(systemName: "film")
+                                    .font(.title2)
+                                    .foregroundStyle(.white.opacity(0.35))
+                                if let res = itemParsed.resolution {
+                                    Text(res)
+                                        .font(.caption2.monospaced().weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(width: 108, height: 162)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(isSelected ? Color.orbirayAccent : Color.white.opacity(0.1), lineWidth: isSelected ? 2 : 0.6)
+                )
+
+                if !isMarkedWatched {
+                    Path { path in
+                        path.move(to: CGPoint(x: 0, y: 0))
+                        path.addLine(to: CGPoint(x: 16, y: 0))
+                        path.addLine(to: CGPoint(x: 16, y: 16))
+                        path.closeSubpath()
+                    }
+                    .fill(Color.orbirayAccent)
+                    .frame(width: 16, height: 16)
+                    .clipShape(RoundedRectangle(cornerRadius: 2))
+                    .padding(2)
+                }
+            }
+
+            Text(selectedTitle ?? TMDBMetadataCacheService.extractSearchQuery(from: item.name).title)
+                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(.white.opacity(isSelected ? 0.96 : 0.82))
+                .lineLimit(2)
+
+            if let yr = selectedYear ?? itemParsed.year {
+                Text(yr)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+        }
+        .frame(width: 108, alignment: .topLeading)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            if let onEditMetadata {
+                Button(action: onEditMetadata) {
+                    Label(uiText("修改元数据 / 重新匹配…"), systemImage: "magnifyingglass")
+                }
+            }
+            if let onInvalidateMetadata {
+                Button(action: onInvalidateMetadata) {
+                    Label(uiText("清除缓存并重新刮削"), systemImage: "arrow.clockwise")
+                }
+            }
+        }
+        .task(id: cacheKey) {
+            let key = cacheKey
+            if let cached = DetailStillImageCache.shared.image(forKey: key) {
+                posterImage = DetailImageDecoder.swiftUIImage(cached)
+                posterLoadedKey = key
+                return
+            }
+            let rawData: Data?
+            if let preloadedPosterData, !preloadedPosterData.isEmpty {
+                rawData = preloadedPosterData
+            } else if let loader = onLoadPoster {
+                rawData = await loader(item)
+            } else {
+                rawData = nil
+            }
+            guard !Task.isCancelled, let rawData, !rawData.isEmpty else {
+                posterImage = nil
+                posterLoadedKey = key
+                return
+            }
+            let decoded = await Task.detached(priority: .utility) {
+                DetailImageDecoder.decodePlatformImage(rawData, maxPixelSize: 360).map(SendablePlatformImage.init)
+            }.value
+            guard !Task.isCancelled, let decoded else { return }
+            DetailStillImageCache.shared.setImage(decoded.image, forKey: key)
+            posterImage = DetailImageDecoder.swiftUIImage(decoded.image)
+            posterLoadedKey = key
+        }
     }
 }
 
@@ -1720,6 +2446,7 @@ private struct EpisodeStillCardView: View {
     let cardLabel: String
     let isSelected: Bool
     let isWatched: Bool
+    let versionCount: Int
     let stillKey: String
     let season: Int
     let episode: Int
@@ -1758,6 +2485,21 @@ private struct EpisodeStillCardView: View {
                 }
                 .frame(width: EpisodePaging.card, height: 104)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(alignment: .bottomLeading) {
+                    if versionCount > 1 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(uiText("\(versionCount) 版本", "\(versionCount) ver"))
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.95))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(.black.opacity(0.66), in: Capsule())
+                        .padding(6)
+                    }
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(isSelected ? Color.orbirayAccent : Color.white.opacity(0.1), lineWidth: isSelected ? 2 : 0.6)
@@ -1819,7 +2561,7 @@ private struct EpisodeStillCardView: View {
             guard let data = await loader(item, season, episode, stillURLString, showIdentity),
                   !Task.isCancelled else { return }
             let decoded = await Task.detached(priority: .utility) {
-                DetailImageDecoder.decodePlatformImage(data).map(SendablePlatformImage.init)
+                DetailImageDecoder.decodePlatformImage(data, maxPixelSize: 420).map(SendablePlatformImage.init)
             }.value
             guard !Task.isCancelled, let decoded else { return }
             DetailStillImageCache.shared.setImage(decoded.image, forKey: stillKey)

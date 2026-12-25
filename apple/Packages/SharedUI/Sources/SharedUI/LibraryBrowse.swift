@@ -109,14 +109,27 @@ public struct LibraryResults: View {
         self.open = open
     }
 
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
     public var body: some View {
         #if os(tvOS)
         let width: CGFloat = 240
+        let gridSpacing: CGFloat = 18
+        let gridPadding: CGFloat = 24
+        #elseif os(iOS)
+        let isExpanded = horizontalSizeClass == .regular
+        let width: CGFloat = isExpanded ? 136 : 102
+        let gridSpacing: CGFloat = isExpanded ? 18 : 14
+        let gridPadding: CGFloat = isExpanded ? 24 : 16
         #else
-        let width: CGFloat = 105
+        let width: CGFloat = 115
+        let gridSpacing: CGFloat = 16
+        let gridPadding: CGFloat = 20
         #endif
         ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: 14)], spacing: 22) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: gridSpacing)], spacing: 22) {
                 ForEach(items) { item in
                     let count: Int = {
                         guard item.isSeries else { return 0 }
@@ -133,7 +146,7 @@ public struct LibraryResults: View {
                         open: open
                     )
                 }
-            }.padding()
+            }.padding(gridPadding)
             if items.isEmpty { Text(uiText("没有匹配的影片")).foregroundStyle(.secondary).padding() }
         }
         .modifier(OptionalVerticalScrollPreserver(isObscured: isObscured))
@@ -168,6 +181,7 @@ public struct PhoneHome: View {
     let bookmarkedIDs: Set<String>
     let favoritedIDs: Set<String>
     let isObscured: Bool
+    let isBootstrapping: Bool
     let scanning: Bool
     let error: String?
     let open: (GallerySelection) -> Void
@@ -175,12 +189,16 @@ public struct PhoneHome: View {
     let files: () -> Void
     let refresh: () -> Void
     @AppStorage("home.sort") private var sort = 0
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var containerWidth: CGFloat = 0
+    @State private var containerHeight: CGFloat = 0
 
     public init(items: [GalleryTitle], watching: [String: Double],
                 watchingSeasons: [String: Int] = [:], seasonWatching: [String: Double] = [:],
                 unwatchedCounts: [String: Int] = [:], seasonUnwatchedCounts: [String: Int] = [:],
                 bookmarkedIDs: Set<String> = [], favoritedIDs: Set<String> = [],
-                isObscured: Bool = false,
+                isObscured: Bool = false, isBootstrapping: Bool = false,
                 scanning: Bool, error: String?,
                 open: @escaping (GallerySelection) -> Void, play: @escaping (GallerySelection) -> Void,
                 files: @escaping () -> Void, refresh: @escaping () -> Void) {
@@ -193,6 +211,7 @@ public struct PhoneHome: View {
         self.bookmarkedIDs = bookmarkedIDs
         self.favoritedIDs = favoritedIDs
         self.isObscured = isObscured
+        self.isBootstrapping = isBootstrapping
         self.scanning = scanning
         self.error = error
         self.open = open
@@ -208,10 +227,7 @@ public struct PhoneHome: View {
         return 0
     }
 
-    private var orderedDisplayItems: [GalleryDisplayItem] {
-        let visibleTitles = items.filter {
-            $0.poster != nil || watching[$0.id] != nil || bookmarkedIDs.contains($0.id) || favoritedIDs.contains($0.id)
-        }
+    private func orderedDisplayItems(from visibleTitles: [GalleryTitle]) -> [GalleryDisplayItem] {
         let expanded = GalleryDisplayItem.expand(visibleTitles)
         switch sort {
         case 1:
@@ -232,6 +248,13 @@ public struct PhoneHome: View {
         default:
             return expanded
         }
+    }
+
+    private var orderedDisplayItems: [GalleryDisplayItem] {
+        let visibleTitles = items.filter {
+            $0.poster != nil || watching[$0.id] != nil || bookmarkedIDs.contains($0.id) || favoritedIDs.contains($0.id)
+        }
+        return orderedDisplayItems(from: visibleTitles)
     }
 
     private func resultsView(_ list: [GalleryDisplayItem]) -> LibraryResults {
@@ -267,16 +290,16 @@ public struct PhoneHome: View {
         }
     }
 
-    private func section(_ title: String, route: PhoneHomeCollectionRoute) -> some View {
+    private func section(_ title: String, route: PhoneHomeCollectionRoute, metrics: AdaptiveLayoutMetrics) -> some View {
         HStack {
             Text(title).font(.title3.bold())
             Spacer()
             NavigationLink(uiText("查看全部"), value: route)
                 .font(.subheadline).foregroundStyle(Color.orbirayAccent)
-        }.padding(.horizontal, 20)
+        }.padding(.horizontal, metrics.horizontalMargin)
     }
 
-    private func hero(_ item: GalleryDisplayItem, showProgress: Double?) -> some View {
+    private func hero(_ item: GalleryDisplayItem, showProgress: Double?, metrics: AdaptiveLayoutMetrics) -> some View {
         let count = unwatchedCount(for: item)
         let titleID = item.title.id
         let playSelection = showProgress != nil ? GallerySelection(title: item.title, season: nil) : item.selection
@@ -284,7 +307,7 @@ public struct PhoneHome: View {
             Color.clear.aspectRatio(16/9, contentMode: .fit)
                 .overlay {
                     Button { open(item.selection) } label: {
-                        LocalPosterImage(fileURL: item.backdrop ?? item.poster)
+                        LocalPosterImage(fileURL: item.backdrop ?? item.poster, maxPixelSize: metrics.isExpandedOrLarger ? 900 : 760)
                     }.buttonStyle(.plain)
                 }
                 .overlay {
@@ -338,38 +361,48 @@ public struct PhoneHome: View {
                     Text(item.caption).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
             }.buttonStyle(.plain)
-        }.containerRelativeFrame(.horizontal) { length, _ in min(480, length * 0.75) }
+        }
+        .frame(width: metrics.heroCardWidth)
     }
 
-    private func collection(_ name: String, _ icon: String, _ colors: [Color], route: PhoneHomeCollectionRoute) -> some View {
+    private func collection(_ name: String, _ icon: String, _ colors: [Color], route: PhoneHomeCollectionRoute, metrics: AdaptiveLayoutMetrics) -> some View {
         NavigationLink(value: route) {
             VStack(alignment: .leading, spacing: 6) {
                 LinearGradient(colors: colors, startPoint: .bottomLeading, endPoint: .topTrailing)
-                    .frame(width: 142, height: 76)
-                    .overlay(Image(systemName: icon).font(.system(size: 36, weight: .semibold)).foregroundStyle(.white.opacity(0.9)))
+                    .frame(width: metrics.collectionCardSize.width, height: metrics.collectionCardSize.height)
+                    .overlay(Image(systemName: icon).font(.system(size: metrics.isExpandedOrLarger ? 40 : 36, weight: .semibold)).foregroundStyle(.white.opacity(0.9)))
                     .clipShape(RoundedRectangle(cornerRadius: 17))
                 Text(name).font(.subheadline.weight(.medium))
             }
         }.buttonStyle(.plain)
     }
 
-    private func row<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    private func row<Content: View>(metrics: AdaptiveLayoutMetrics, @ViewBuilder _ content: () -> Content) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: 15) { content() }.scrollTargetLayout()
-        }.contentMargins(.horizontal, 20, for: .scrollContent).scrollTargetBehavior(.viewAligned)
+            LazyHStack(alignment: .top, spacing: metrics.itemSpacing) { content() }.scrollTargetLayout()
+        }.contentMargins(.horizontal, metrics.horizontalMargin, for: .scrollContent).scrollTargetBehavior(.viewAligned)
     }
 
-    private func genres(_ movies: [GalleryDisplayItem]) -> some View {
-        let names = Set(movies.flatMap { $0.title.genres }).sorted()
+    private func genres(_ movies: [GalleryDisplayItem], metrics: AdaptiveLayoutMetrics) -> some View {
+        let firstByGenre: [String: GalleryDisplayItem] = {
+            var map: [String: GalleryDisplayItem] = [:]
+            for movie in movies {
+                for g in movie.title.genres where map[g] == nil {
+                    map[g] = movie
+                }
+            }
+            return map
+        }()
+        let names = firstByGenre.keys.sorted()
         return Group {
             if !names.isEmpty {
-                section(uiText("电影类型"), route: .movies(title: uiText("电影类型")))
-                row {
+                section(uiText("电影类型"), route: .movies(title: uiText("电影类型")), metrics: metrics)
+                row(metrics: metrics) {
                     ForEach(Array(names.enumerated()), id: \.element) { i, name in
-                        let matches = movies.filter { $0.title.genres.contains(name) }
+                        let sample = firstByGenre[name]
                         NavigationLink(value: PhoneHomeCollectionRoute.genre(name: name)) {
-                            Color.black.frame(width: 302, height: 136)
-                                .overlay { LocalPosterImage(fileURL: matches.first?.backdrop ?? matches.first?.poster) }
+                            Color.black.frame(width: metrics.genreCardSize.width, height: metrics.genreCardSize.height)
+                                .overlay { LocalPosterImage(fileURL: sample?.backdrop ?? sample?.poster, maxPixelSize: 640) }
                                 .overlay(LinearGradient(colors: i.isMultiple(of: 2) ? [.indigo,.pink,.orange] : [.blue,.teal,.purple], startPoint: .leading, endPoint: .trailing).opacity(0.66))
                                 .overlay(Text(name).font(.title.bold()))
                                 .clipShape(RoundedRectangle(cornerRadius: 18))
@@ -384,7 +417,7 @@ public struct PhoneHome: View {
         let visibleTitles = items.filter {
             $0.poster != nil || watching[$0.id] != nil || bookmarkedIDs.contains($0.id) || favoritedIDs.contains($0.id)
         }
-        let list = orderedDisplayItems
+        let list = orderedDisplayItems(from: visibleTitles)
         let hasUnscrapedOnly = !items.isEmpty && list.isEmpty
         let movies = list.filter { !$0.isSeries }
         let shows = list.filter(\.isSeries)
@@ -399,14 +432,25 @@ public struct PhoneHome: View {
             return (GalleryDisplayItem(title: show, season: firstSeason), nil)
         }
         let featured = heroWatching + heroOther
+        let effectiveWidth = containerWidth > 0 ? containerWidth : (horizontalSizeClass == .regular ? 740 : 393)
+        let metrics = AdaptiveLayoutMetrics.resolve(
+            width: effectiveWidth,
+            height: containerHeight > 0 ? containerHeight : nil,
+            horizontalSizeClassIsRegular: horizontalSizeClass == .regular,
+            verticalSizeClassIsCompact: verticalSizeClass == .compact
+        )
         ScrollView {
-            VStack(alignment: .leading, spacing: 15) {
+            VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
                 if let error {
-                    Button { files() } label: { Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2) }.padding(.horizontal, 20)
+                    Button { files() } label: { Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2) }
+                        .padding(.horizontal, metrics.horizontalMargin)
                 }
                 if list.isEmpty {
-                    if scanning { ProgressView(uiText("正在扫描文件来源…")).frame(maxWidth: .infinity).padding(.top, 100) }
-                    else {
+                    if isBootstrapping {
+                        Color.clear.frame(maxWidth: .infinity, minHeight: 200)
+                    } else if scanning {
+                        ProgressView(uiText("正在扫描文件来源…")).frame(maxWidth: .infinity).padding(.top, 100)
+                    } else {
                         ContentUnavailableView {
                             Label(hasUnscrapedOnly ? uiText("暂无已刮削海报") : uiText("添加文件来源"),
                                   systemImage: hasUnscrapedOnly ? "photo.on.rectangle.angled" : "folder.badge.plus")
@@ -421,37 +465,49 @@ public struct PhoneHome: View {
                 } else {
                     let watchlist = list.filter { bookmarkedIDs.contains($0.title.id) }
                     let favorites = list.filter { favoritedIDs.contains($0.title.id) }
-                    row { ForEach(featured.prefix(16), id: \.0.id) { pair in hero(pair.0, showProgress: pair.1) } }
-                    section(uiText("收藏夹"), route: .all(title: uiText("收藏夹")))
-                    row {
-                        collection(uiText("媒体库"), "play.rectangle.on.rectangle", [.red,.orange], route: .all(title: uiText("媒体库")))
+                    row(metrics: metrics) {
+                        ForEach(featured.prefix(16), id: \.0.id) { pair in
+                            hero(pair.0, showProgress: pair.1, metrics: metrics)
+                        }
+                    }
+                    section(uiText("收藏夹"), route: .all(title: uiText("收藏夹")), metrics: metrics)
+                    row(metrics: metrics) {
+                        collection(uiText("媒体库"), "play.rectangle.on.rectangle", [.red,.orange], route: .all(title: uiText("媒体库")), metrics: metrics)
                         if !watchlist.isEmpty {
-                            collection(uiText("待看清单", "Watchlist"), "bookmark.fill", [.orange,.yellow], route: .watchlist(title: uiText("待看清单", "Watchlist")))
+                            collection(uiText("待看清单", "Watchlist"), "bookmark.fill", [.orange,.yellow], route: .watchlist(title: uiText("待看清单", "Watchlist")), metrics: metrics)
                         }
                         if !favorites.isEmpty {
-                            collection(uiText("我的收藏", "Favorites"), "star.fill", [.yellow,.pink], route: .favorites(title: uiText("我的收藏", "Favorites")))
+                            collection(uiText("我的收藏", "Favorites"), "star.fill", [.yellow,.pink], route: .favorites(title: uiText("我的收藏", "Favorites")), metrics: metrics)
                         }
-                        collection(uiText("电影"), "movieclapper", [.blue,.cyan], route: .movies(title: uiText("电影")))
-                        collection(uiText("电视剧"), "tv", [.pink,.purple], route: .shows(title: uiText("电视剧")))
+                        collection(uiText("电影"), "movieclapper", [.blue,.cyan], route: .movies(title: uiText("电影")), metrics: metrics)
+                        collection(uiText("电视剧"), "tv", [.pink,.purple], route: .shows(title: uiText("电视剧")), metrics: metrics)
                     }
                     if !watchlist.isEmpty {
-                        section(uiText("待看清单", "Watchlist"), route: .watchlist(title: uiText("待看清单", "Watchlist")))
-                        row { ForEach(watchlist.prefix(16)) { posterTile($0).frame(width: 96) } }
+                        section(uiText("待看清单", "Watchlist"), route: .watchlist(title: uiText("待看清单", "Watchlist")), metrics: metrics)
+                        row(metrics: metrics) { ForEach(watchlist.prefix(metrics.shelfItemLimit)) { posterTile($0).frame(width: metrics.posterTileWidth) } }
                     }
                     if !favorites.isEmpty {
-                        section(uiText("我的收藏", "Favorites"), route: .favorites(title: uiText("我的收藏", "Favorites")))
-                        row { ForEach(favorites.prefix(16)) { posterTile($0).frame(width: 96) } }
+                        section(uiText("我的收藏", "Favorites"), route: .favorites(title: uiText("我的收藏", "Favorites")), metrics: metrics)
+                        row(metrics: metrics) { ForEach(favorites.prefix(metrics.shelfItemLimit)) { posterTile($0).frame(width: metrics.posterTileWidth) } }
                     }
                     let recentTitle = sort == 0 ? uiText("最近添加") : uiText("媒体库")
-                    section(recentTitle, route: .all(title: recentTitle))
-                    row { ForEach(list.prefix(24)) { posterTile($0).frame(width: 92) } }
-                    genres(movies)
+                    section(recentTitle, route: .all(title: recentTitle), metrics: metrics)
+                    row(metrics: metrics) { ForEach(list.prefix(metrics.shelfItemLimit)) { posterTile($0).frame(width: metrics.posterTileWidth) } }
+                    genres(movies, metrics: metrics)
                     if !shows.isEmpty {
-                        section(uiText("电视剧"), route: .shows(title: uiText("电视剧")))
-                        row { ForEach(shows.prefix(24)) { posterTile($0).frame(width: 104) } }
+                        section(uiText("电视剧"), route: .shows(title: uiText("电视剧")), metrics: metrics)
+                        row(metrics: metrics) { ForEach(shows.prefix(metrics.shelfItemLimit)) { posterTile($0).frame(width: metrics.showsTileWidth) } }
                     }
                 }
             }.padding(.bottom, 28)
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+            if newSize.width > 0 && abs(containerWidth - newSize.width) > 1 {
+                containerWidth = newSize.width
+            }
+            if newSize.height > 0 && abs(containerHeight - newSize.height) > 1 {
+                containerHeight = newSize.height
+            }
         }
         .modifier(OptionalVerticalScrollPreserver(isObscured: isObscured))
         .navigationDestination(for: PhoneHomeCollectionRoute.self) { route in

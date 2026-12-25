@@ -1722,19 +1722,28 @@ struct PlaybackOrientation: UIViewControllerRepresentable {
     final class Anchor: UIViewController {
         weak var playbackScene: UIWindowScene?
         var previous: UIInterfaceOrientationMask = .portrait
+        var didForceLandscape = false
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             guard UIDevice.current.userInterfaceIdiom == .phone,
                   let scene = view.window?.windowScene, playbackScene == nil else { return }
+            let bounds = view.window?.bounds.size ?? scene.coordinateSpace.bounds.size
+            // 折叠屏内屏展开态（短边 >= 560pt 或 Regular 尺寸类）天然接近平板宽屏，不强行旋转扭转方向。
+            let isExpandedFoldable = min(bounds.width, bounds.height) >= 560 || traitCollection.horizontalSizeClass == .regular
+            guard !isExpandedFoldable else { return }
             playbackScene = scene
             if scene.interfaceOrientation.isLandscape { previous = .landscape }
+            didForceLandscape = true
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape))
         }
 
         override func viewDidDisappear(_ animated: Bool) {
             super.viewDidDisappear(animated)
-            playbackScene?.requestGeometryUpdate(.iOS(interfaceOrientations: previous))
+            if didForceLandscape {
+                playbackScene?.requestGeometryUpdate(.iOS(interfaceOrientations: previous))
+            }
+            didForceLandscape = false
             playbackScene = nil
         }
     }

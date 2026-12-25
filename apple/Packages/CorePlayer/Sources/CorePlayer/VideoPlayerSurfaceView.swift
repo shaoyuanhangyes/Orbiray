@@ -160,6 +160,8 @@ import UIKit
 public final class MetalHostUIView: UIView {
     public let metalLayer: CAMetalLayer = PlaybackMetalLayer()
     private var aspect: CGFloat = 0
+    private var canvasScreenSize: CGSize = .zero
+    private var canvasScale: CGFloat = 0
 
     func setVideoAspect(_ value: CGFloat) {
         guard value > 0, value.isFinite, aspect != value else { return }
@@ -173,17 +175,28 @@ public final class MetalHostUIView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        // Keep the MoltenVK swapchain stable while UIKit rotates the viewport.
+        // 同屏 90° 旋转保持 MoltenVK swapchain 稳定；折叠屏外屏↔内屏切换物理分辨率变化时自动重建画布与像素密度。
+        let size = screen.bounds.size
+        let normalizedCanvas = CGSize(width: max(size.width, size.height), height: min(size.width, size.height))
+        let screenChanged = abs(canvasScreenSize.width - normalizedCanvas.width) > 1
+            || abs(canvasScreenSize.height - normalizedCanvas.height) > 1
+            || abs(canvasScale - screen.scale) > 0.01
         if metalLayer.superlayer == nil {
             clipsToBounds = true
             layer.addSublayer(metalLayer)
-            let size = screen.bounds.size
-            let canvas = CGSize(width: max(size.width, size.height), height: min(size.width, size.height))
-            metalLayer.bounds = CGRect(origin: .zero, size: canvas)
+        }
+        if screenChanged || metalLayer.bounds.isEmpty {
+            canvasScreenSize = normalizedCanvas
+            canvasScale = screen.scale
+            metalLayer.bounds = CGRect(origin: .zero, size: normalizedCanvas)
             metalLayer.contentsScale = screen.scale
-            metalLayer.drawableSize = CGSize(width: canvas.width * screen.scale, height: canvas.height * screen.scale)
+            metalLayer.drawableSize = CGSize(
+                width: (normalizedCanvas.width * screen.scale).rounded(),
+                height: (normalizedCanvas.height * screen.scale).rounded()
+            )
         }
         let canvas = metalLayer.bounds.size
+        guard canvas.width > 0, canvas.height > 0 else { return }
         let ratio = aspect > 0 ? aspect : canvas.width / canvas.height
         let scale = min(bounds.width / ratio, bounds.height) / min(canvas.width / ratio, canvas.height)
         metalLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)

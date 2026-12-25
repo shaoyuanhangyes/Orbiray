@@ -68,14 +68,27 @@ public struct OrbirayApp: App {
     }
 
     private func startGallery(_ title: GalleryTitle, file: VFSEntry) {
-        let files = title.seasonNumbers.flatMap { title.seasons[$0] ?? [] }
-        startPlayback(file, files: files, title: title.title, sourceKey: title.sourceKey, autoPlayNext: title.isSeries) {
+        let files = galleryPlaybackQueue(for: title, startingWith: file)
+        startPlayback(file, files: files, title: title.title, sourceKey: title.sourceKey, autoPlayNext: title.isSeries || files.count > 1) {
             await appState.prepareGalleryPlayback($0, sourceKey: title.sourceKey)
         }
     }
     #else
     @State private var activeFullscreenRequest: PlaybackLaunchRequest?
     #endif
+
+    private func galleryPlaybackQueue(for title: GalleryTitle, startingWith entry: VFSEntry) -> [VFSEntry] {
+        if title.isSeries {
+            return title.seasonNumbers.flatMap { title.representativeEpisodes(inSeason: $0, preferring: entry) }
+        }
+        // 电影多段分盘（Part 1 / Part 2）保留顺序连播；普通多画质/多剪辑版仅播放选定版本。
+        let versions = title.versions(for: entry)
+        let partNums = versions.compactMap { VideoFilenameMetadataParser.parse(filename: $0.name).partNumber }
+        if versions.count > 1 && partNums.count == versions.count && Set(partNums).count == versions.count {
+            return versions
+        }
+        return [entry]
+    }
 
     #if os(macOS)
     @FocusedValue(\.externalOpen) private var externalOpen
@@ -211,6 +224,7 @@ public struct OrbirayApp: App {
             .environment(\.locale, Locale(identifier: language))
             .id(language)
             .task(id: [metadataLanguage, artworkLanguage]) {
+                guard appState.hasCompletedInitialSourceLoad else { return }
                 await appState.refreshMediaLanguages()
             }
             .onChange(of: language) { _, _ in Task { await appState.refreshGallery(); await appState.refreshMetadataCacheSummary() } }
@@ -250,15 +264,19 @@ public struct OrbirayApp: App {
                 searchView
                     .tabItem { Label(uiText("搜索"), systemImage: "magnifyingglass") }.tag(Optional(SidebarDestination.search))
             }
+            #if os(iOS)
+            .modifier(AdaptiveSidebarTabStyle())
+            #endif
             .environment(\.locale, Locale(identifier: language))
             .id(language)
             .task(id: [metadataLanguage, artworkLanguage]) {
+                guard appState.hasCompletedInitialSourceLoad else { return }
                 await appState.refreshMediaLanguages()
             }
             .onChange(of: language) { _, _ in Task { await appState.refreshGallery(); await appState.refreshMetadataCacheSummary() } }
             .preferredColorScheme(.dark)
             .tint(theme.accent)
-            .onChange(of: appState.galleryTitles.map(\.sourceKey)) { previous, keys in
+            .onChange(of: appState.activeGallerySourceKeys) { previous, keys in
                 if let item = selectedGallery, !keys.contains(item.title.sourceKey) { selectedGallery = nil }
                 if let item = searchSelection, !keys.contains(item.title.sourceKey) { searchSelection = nil }
                 #if !os(macOS)
@@ -382,34 +400,17 @@ public struct OrbirayApp: App {
     }
 
     private var searchView: some View {
-        let results = GalleryDisplayItem.search(in: appState.galleryTitles, query: searchText, sort: searchSort)
-        return NavigationStack {
-            LibraryResults(
-                items: results,
-                watching: appState.cardWatching,
-                unwatchedCounts: appState.seasonUnwatchedCounts,
-                bookmarkedIDs: appState.bookmarkedTitleIDs,
-                favoritedIDs: appState.favoritedTitleIDs,
-                isObscured: searchSelection != nil,
-                open: { searchSelection = $0 }
-            )
-                .navigationTitle(uiText("搜索"))
-                .searchable(text: $searchText, prompt: uiText("片名、文件名或类型"))
-                .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        Menu {
-                            Picker(uiText("排序"), selection: $searchSort) {
-                                Text(uiText("默认")).tag(0)
-                                Text(uiText("年份（新到旧）")).tag(1)
-                                Text(uiText("年份（旧到新）")).tag(2)
-                            }
-                        } label: {
-                            Label(uiText("排序"), systemImage: "arrow.up.arrow.down")
-                        }
-                    }
-                }
-                .navigationDestination(item: $searchSelection) { galleryDetail($0, search: true) }
-        }
+        SearchTabContainerView(
+            titles: appState.galleryTitles,
+            searchText: $searchText,
+            searchSort: $searchSort,
+            selection: $searchSelection,
+            watching: appState.cardWatching,
+            unwatchedCounts: appState.seasonUnwatchedCounts,
+            bookmarkedIDs: appState.bookmarkedTitleIDs,
+            favoritedIDs: appState.favoritedTitleIDs,
+            detailBuilder: { galleryDetail($0, search: true) }
+        )
     }
 
     private var posterWallView: some View {
@@ -420,6 +421,7 @@ public struct OrbirayApp: App {
                   unwatchedCounts: appState.unwatchedCounts, seasonUnwatchedCounts: appState.seasonUnwatchedCounts,
                   bookmarkedIDs: appState.bookmarkedTitleIDs, favoritedIDs: appState.favoritedTitleIDs,
                   isObscured: !homePath.isEmpty,
+                  isBootstrapping: appState.isBootstrappingLibrary,
                   scanning: !appState.scanningNetworkSourceIDs.isEmpty, error: appState.libraryErrorMessage,
                   open: { homePath.append($0) }, play: { selection in
             guard let entry = appState.preferredFile(selection.title, inSeason: selection.season) else { return }
@@ -428,6 +430,7 @@ public struct OrbirayApp: App {
         #else
         PosterWallView(
             isLoading: !appState.scanningNetworkSourceIDs.isEmpty,
+            isBootstrapping: appState.isBootstrappingLibrary,
             isObscured: {
                 #if os(macOS)
                 selectedGallery != nil
@@ -443,6 +446,12 @@ public struct OrbirayApp: App {
             bookmarkedIDs: appState.bookmarkedTitleIDs,
             favoritedIDs: appState.favoritedTitleIDs,
             errorMessage: appState.libraryErrorMessage,
+            authPromptMessage: appState.needsTMDBKeychainAuthorization
+                ? uiText("macOS 钥匙串需要授权访问已保存的 TMDB 密钥，授权后将自动把英文片名和简介补齐为所选语言。", "Allow Keychain access to your saved TMDB key to sync localized metadata and posters.")
+                : nil,
+            onAuthorizeMetadataKey: appState.needsTMDBKeychainAuthorization
+                ? { appState.retryTMDBKeychainAuthorizationAndBackfill() }
+                : nil,
             gallery: appState.galleryTitles,
             onSelectGallery: {
                 #if os(macOS)
@@ -455,9 +464,10 @@ public struct OrbirayApp: App {
                 let title = selection.title
                 guard let entry = appState.preferredFile(title, inSeason: selection.season) else { return }
                 #if os(macOS)
-                playList(title.seasonNumbers.flatMap { title.seasons[$0] ?? [] }, selected: entry,
+                let queue = galleryPlaybackQueue(for: title, startingWith: entry)
+                playList(queue, selected: entry,
                          label: { $0.name },
-                         autoPlayNext: title.isSeries,
+                         autoPlayNext: title.isSeries || queue.count > 1,
                          error: { appState.remoteBrowserErrorMessage }) {
                     await appState.prepareGalleryPlayback($0, sourceKey: title.sourceKey)
                 }
@@ -478,7 +488,9 @@ public struct OrbirayApp: App {
         .task {
             guard !didInitializeHome else { return }
             didInitializeHome = true
-            await appState.refreshGallery()
+            if appState.hasCompletedInitialSourceLoad && appState.galleryTitles.isEmpty {
+                await appState.refreshGallery()
+            }
             appState.startPeriodicLibraryScan()
         }
         #if !os(macOS)
@@ -507,9 +519,10 @@ public struct OrbirayApp: App {
             initialEntry: recommended?.entry,
             play: { entry in
                 #if os(macOS)
-                playList(item.seasonNumbers.flatMap { item.seasons[$0] ?? [] }, selected: entry,
+                let queue = galleryPlaybackQueue(for: item, startingWith: entry)
+                playList(queue, selected: entry,
                          label: { $0.name },
-                         autoPlayNext: item.isSeries,
+                         autoPlayNext: item.isSeries || queue.count > 1,
                          error: { appState.remoteBrowserErrorMessage }) {
                     await appState.prepareGalleryPlayback($0, sourceKey: item.sourceKey)
                 }
@@ -690,6 +703,7 @@ public struct OrbirayApp: App {
             } : nil
         )
         .task {
+            guard !appState.hasCompletedInitialSourceLoad else { return }
             await appState.reloadNetworkSources()
             await appState.refreshSources()
         }
@@ -881,6 +895,84 @@ public struct OrbirayApp: App {
         Task { await appState.rebindLocalFolder(sourceId: sourceId, folderURL: folderURL) }
     }
     #endif
+}
+
+#if os(iOS)
+/// 折叠屏外屏（Compact）显示底部原生 TabBar，内屏展开（Regular / iPhone Duo / iPad）自动切换自适应顶部栏 / 侧边栏。
+private struct AdaptiveSidebarTabStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.tabViewStyle(.sidebarAdaptable)
+        } else {
+            content
+        }
+    }
+}
+#endif
+
+/// 隔离搜索页状态与检索缓存：仅在搜索词、排序或片库变化时计算结果，避免在「主屏幕」「文件」「设置」页触发任何无效搜索重算。
+private struct SearchTabContainerView<Detail: View>: View {
+    let titles: [GalleryTitle]
+    @Binding var searchText: String
+    @Binding var searchSort: Int
+    @Binding var selection: GallerySelection?
+    let watching: [String: Double]
+    let unwatchedCounts: [String: Int]
+    let bookmarkedIDs: Set<String>
+    let favoritedIDs: Set<String>
+    let detailBuilder: (GallerySelection) -> Detail
+
+    @State private var cachedResults: [GalleryDisplayItem] = []
+    @State private var hasComputedInitial = false
+
+    private func recomputeResults() {
+        cachedResults = GalleryDisplayItem.search(in: titles, query: searchText, sort: searchSort)
+        hasComputedInitial = true
+    }
+
+    var body: some View {
+        NavigationStack {
+            LibraryResults(
+                items: cachedResults,
+                watching: watching,
+                unwatchedCounts: unwatchedCounts,
+                bookmarkedIDs: bookmarkedIDs,
+                favoritedIDs: favoritedIDs,
+                isObscured: selection != nil,
+                open: { selection = $0 }
+            )
+            .navigationTitle(uiText("搜索"))
+            .searchable(text: $searchText, prompt: uiText("片名、文件名或类型"))
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Picker(uiText("排序"), selection: $searchSort) {
+                            Text(uiText("默认")).tag(0)
+                            Text(uiText("年份（新到旧）")).tag(1)
+                            Text(uiText("年份（旧到新）")).tag(2)
+                        }
+                    } label: {
+                        Label(uiText("排序"), systemImage: "arrow.up.arrow.down")
+                    }
+                }
+            }
+            .navigationDestination(item: $selection) { detailBuilder($0) }
+        }
+        .onAppear {
+            if !hasComputedInitial {
+                recomputeResults()
+            }
+        }
+        .onChange(of: titles) { _, _ in
+            if hasComputedInitial { recomputeResults() }
+        }
+        .onChange(of: searchText) { _, _ in
+            if hasComputedInitial { recomputeResults() }
+        }
+        .onChange(of: searchSort) { _, _ in
+            if hasComputedInitial { recomputeResults() }
+        }
+    }
 }
 
 #if os(macOS)

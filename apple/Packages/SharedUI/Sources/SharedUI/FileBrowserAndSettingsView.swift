@@ -28,8 +28,12 @@ public struct FileBrowserView: View {
     public let onToggleFavorited: ((VFSEntry, Bool) -> Void)?
 
     @State private var selectedEntry: VFSEntry?
+    @State private var selectedMergedVersions: [VFSEntry]?
     @State private var isAutoEnteredDetail: Bool = false
     @AppStorage("files.listMode") private var listMode = false
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @Environment(\.scanningArtwork) private var scanningArtwork
     @State private var entryCardInfos: [String: FolderPosterCardInfo] = [:]
     @State private var editingMetadataEntry: VFSEntry?
@@ -88,9 +92,11 @@ public struct FileBrowserView: View {
         } detail: {
             if let entry = selectedEntry {
                 let folderName = currentPath.split(separator: "/").last.map(String.init) ?? title
+                let merged = selectedMergedVersions
+                let isMergedMovie = (merged?.count ?? 0) > 1
                 VideoEntryDetailView(
                     entry: entry,
-                    siblingEntries: entries,
+                    siblingEntries: isMergedMovie ? (merged ?? entries) : entries,
                     sourceLabel: uiText("本机"),
                     folderTitle: folderName,
                     onBack: {
@@ -99,6 +105,7 @@ public struct FileBrowserView: View {
                             onNavigateUp()
                         }
                         selectedEntry = nil
+                        selectedMergedVersions = nil
                         isAutoEnteredDetail = false
                     },
                     onPlay: { chosen in
@@ -115,7 +122,9 @@ public struct FileBrowserView: View {
                     initialBookmarked: isEntryBookmarked?(entry) ?? false,
                     onToggleBookmarked: onToggleBookmarked.map { handler in { value in handler(entry, value) } },
                     initialFavorited: isEntryFavorited?(entry) ?? false,
-                    onToggleFavorited: onToggleFavorited.map { handler in { value in handler(entry, value) } }
+                    onToggleFavorited: onToggleFavorited.map { handler in { value in handler(entry, value) } },
+                    isSameTitleCollection: isMergedMovie,
+                    forcedMediaType: isMergedMovie ? "movie" : nil
                 )
             }
         }
@@ -145,6 +154,7 @@ public struct FileBrowserView: View {
         }
         .onChange(of: currentPath) { _, _ in
             selectedEntry = nil
+            selectedMergedVersions = nil
             isAutoEnteredDetail = false
         }
         .onChange(of: entries) { _, newEntries in
@@ -201,22 +211,37 @@ public struct FileBrowserView: View {
                     description: Text(uiText("选择本地文件夹或配置媒体源后即可浏览海报与播放。"))
                 )
             } else if !listMode {
+                let gridItems = FolderPosterGridHelper.groupedPosterGridItems(entries: displayEntries, cardInfos: entryCardInfos)
+                let isExpanded: Bool = {
+                    #if os(iOS)
+                    return horizontalSizeClass == .regular
+                    #else
+                    return false
+                    #endif
+                }()
                 ScrollView {
                     LazyVGrid(
-                        columns: [FileStyle.column],
+                        columns: [FileStyle.column(isExpanded: isExpanded)],
                         alignment: .leading,
-                        spacing: 20
+                        spacing: isExpanded ? 24 : 20
                     ) {
-                        ForEach(displayEntries) { entry in
+                        ForEach(gridItems) { item in
+                            let entry = item.primaryEntry
                             FolderPosterCard(
                                 entry: entry,
-                                cardInfo: entryCardInfos[entry.relativePath]
+                                cardInfo: item.cardInfo,
+                                versionCount: item.mergedVideos.count
                             )
                             .fileAction {
-                                if entry.isDirectory {
+                                if item.isMergedMultiVersion, let primaryVideo = item.mergedVideos.first {
+                                    isAutoEnteredDetail = false
+                                    selectedMergedVersions = item.mergedVideos
+                                    selectedEntry = primaryVideo
+                                } else if entry.isDirectory {
                                     openFolder(entry)
                                 } else if entry.isPlayableVideo {
                                     isAutoEnteredDetail = false
+                                    selectedMergedVersions = nil
                                     selectedEntry = entry
                                 }
                             }
@@ -232,13 +257,15 @@ public struct FileBrowserView: View {
                                 if !isCollection, let onInvalidateMetadata {
                                     Button {
                                         Task {
-                                            await onInvalidateMetadata(entry)
-                                            entryCardInfos.removeValue(forKey: entry.relativePath)
-                                            if let infoLoader = onLoadCardInfo {
-                                                entryCardInfos[entry.relativePath] = await infoLoader(entry)
-                                            } else if let loader = onLoadSiblingPoster,
-                                                      let data = await loader(entry) {
-                                                entryCardInfos[entry.relativePath] = FolderPosterCardInfo(posterData: data)
+                                            for target in item.memberEntries {
+                                                await onInvalidateMetadata(target)
+                                                entryCardInfos.removeValue(forKey: target.relativePath)
+                                                if let infoLoader = onLoadCardInfo {
+                                                    entryCardInfos[target.relativePath] = await infoLoader(target)
+                                                } else if let loader = onLoadSiblingPoster,
+                                                          let data = await loader(target) {
+                                                    entryCardInfos[target.relativePath] = FolderPosterCardInfo(posterData: data)
+                                                }
                                             }
                                         }
                                     } label: {
@@ -261,9 +288,9 @@ public struct FileBrowserView: View {
                         }
                     }
                     .scrollTargetLayout()
-                    .padding(16)
+                    .padding(isExpanded ? 24 : 16)
                 }
-                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: displayEntries))
+                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: gridItems.map(\.primaryEntry)))
             } else {
                 List(entries) { entry in
                     Button {

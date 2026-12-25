@@ -282,8 +282,12 @@ public struct RemoteSourceBrowserView: View {
     public let onToggleOfflineDownload: ((VFSEntry) -> Void)?
 
     @State private var selectedEntry: VFSEntry?
+    @State private var selectedMergedVersions: [VFSEntry]?
     @State private var isAutoEnteredDetail: Bool = false
     @AppStorage("files.listMode") private var listMode = false
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @Environment(\.scanningArtwork) private var scanningArtwork
     @Environment(\.directoryCacheVersion) private var directoryCacheVersion
     @State private var entryCardInfos: [String: FolderPosterCardInfo] = [:]
@@ -348,8 +352,9 @@ public struct RemoteSourceBrowserView: View {
         self.onToggleOfflineDownload = onToggleOfflineDownload
     }
 
-    @ViewBuilder private func metadataActions(_ entry: VFSEntry) -> some View {
+    @ViewBuilder private func metadataActions(_ entry: VFSEntry, relatedEntries: [VFSEntry] = []) -> some View {
         let isCollection = entryCardInfos[entry.relativePath]?.isCollectionFolder == true
+        let invalidateTargets = relatedEntries.isEmpty ? [entry] : relatedEntries
         if entry.isDirectory || entry.isPlayableVideo, onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
             Button {
                 editingMetadataEntry = entry
@@ -360,13 +365,15 @@ public struct RemoteSourceBrowserView: View {
         if !isCollection, entry.isDirectory || entry.isPlayableVideo, let onInvalidateMetadata {
             Button {
                 Task {
-                    await onInvalidateMetadata(entry)
-                    entryCardInfos.removeValue(forKey: entry.relativePath)
-                    if let infoLoader = onLoadCardInfo {
-                        entryCardInfos[entry.relativePath] = await infoLoader(entry)
-                    } else if let loader = onLoadSiblingPoster,
-                              let data = await loader(entry) {
-                        entryCardInfos[entry.relativePath] = FolderPosterCardInfo(posterData: data)
+                    for target in invalidateTargets {
+                        await onInvalidateMetadata(target)
+                        entryCardInfos.removeValue(forKey: target.relativePath)
+                        if let infoLoader = onLoadCardInfo {
+                            entryCardInfos[target.relativePath] = await infoLoader(target)
+                        } else if let loader = onLoadSiblingPoster,
+                                  let data = await loader(target) {
+                            entryCardInfos[target.relativePath] = FolderPosterCardInfo(posterData: data)
+                        }
                     }
                 }
             } label: {
@@ -380,9 +387,11 @@ public struct RemoteSourceBrowserView: View {
             directoryListView
         } detail: {
             if let entry = selectedEntry {
+                let merged = selectedMergedVersions
+                let isMergedMovie = (merged?.count ?? 0) > 1
                 VideoEntryDetailView(
                     entry: entry,
-                    siblingEntries: entries,
+                    siblingEntries: isMergedMovie ? (merged ?? entries) : entries,
                     sourceLabel: source.name,
                     folderTitle: breadcrumbs.last?.title ?? source.name,
                     onBack: {
@@ -391,6 +400,7 @@ public struct RemoteSourceBrowserView: View {
                             onNavigateUp()
                         }
                         selectedEntry = nil
+                        selectedMergedVersions = nil
                         isAutoEnteredDetail = false
                     },
                     onPlay: { chosen in
@@ -420,7 +430,9 @@ public struct RemoteSourceBrowserView: View {
                     initialFavorited: isEntryFavorited?(entry) ?? false,
                     onToggleFavorited: onToggleFavorited.map { handler in { value in handler(entry, value) } },
                     offlineStatus: offlineStatus,
-                    onToggleOfflineDownload: onToggleOfflineDownload
+                    onToggleOfflineDownload: onToggleOfflineDownload,
+                    isSameTitleCollection: isMergedMovie,
+                    forcedMediaType: isMergedMovie ? "movie" : nil
                 )
             }
         }
@@ -451,6 +463,7 @@ public struct RemoteSourceBrowserView: View {
         }
         .onChange(of: breadcrumbs.map(\.path)) { _, _ in
             selectedEntry = nil
+            selectedMergedVersions = nil
             isAutoEnteredDetail = false
         }
         .onChange(of: entries) { _, newEntries in
@@ -488,6 +501,10 @@ public struct RemoteSourceBrowserView: View {
         entries.filter { $0.isDirectory || $0.isPlayableVideo }
     }
 
+    private var posterGridItems: [FolderPosterGridItem] {
+        FolderPosterGridHelper.groupedPosterGridItems(entries: displayEntries, cardInfos: entryCardInfos)
+    }
+
     private var directoryListView: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let errorMessage {
@@ -523,26 +540,41 @@ public struct RemoteSourceBrowserView: View {
                     description: Text(uiText("未发现子目录或可播放媒体条目。"))
                 )
             } else if !listMode {
+                let gridItems = posterGridItems
+                let isExpanded: Bool = {
+                    #if os(iOS)
+                    return horizontalSizeClass == .regular
+                    #else
+                    return false
+                    #endif
+                }()
                 ScrollView {
                     LazyVGrid(
-                        columns: [FileStyle.column],
+                        columns: [FileStyle.column(isExpanded: isExpanded)],
                         alignment: .leading,
-                        spacing: 20
+                        spacing: isExpanded ? 24 : 20
                     ) {
-                        ForEach(displayEntries) { entry in
+                        ForEach(gridItems) { item in
+                            let entry = item.primaryEntry
                             FolderPosterCard(
                                 entry: entry,
-                                cardInfo: entryCardInfos[entry.relativePath]
+                                cardInfo: item.cardInfo,
+                                versionCount: item.mergedVideos.count
                             )
                             .fileAction {
-                                if entry.isDirectory {
+                                if item.isMergedMultiVersion, let primaryVideo = item.mergedVideos.first {
+                                    isAutoEnteredDetail = false
+                                    selectedMergedVersions = item.mergedVideos
+                                    selectedEntry = primaryVideo
+                                } else if entry.isDirectory {
                                     openFolder(entry)
                                 } else if entry.isPlayableVideo {
                                     isAutoEnteredDetail = false
+                                    selectedMergedVersions = nil
                                     selectedEntry = entry
                                 }
                             }
-                            .contextMenu { metadataActions(entry) }
+                            .contextMenu { metadataActions(entry, relatedEntries: item.memberEntries) }
                             .task(id: "\(entry.relativePath)#\(scanningArtwork ? "scan" : "ready")#\(directoryCacheVersion)#\(refreshToken)#\(selectedEntry == nil ? "grid" : "detail")") {
                                 guard selectedEntry == nil, entryCardInfos[entry.relativePath]?.posterData == nil else { return }
                                 if let infoLoader = onLoadCardInfo {
@@ -559,9 +591,9 @@ public struct RemoteSourceBrowserView: View {
                         }
                     }
                     .scrollTargetLayout()
-                    .padding(16)
+                    .padding(isExpanded ? 24 : 16)
                 }
-                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: displayEntries))
+                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: gridItems.map(\.primaryEntry)))
             } else {
                 List(entries) { entry in
                     HStack(spacing: 12) {
@@ -622,8 +654,95 @@ public struct RemoteSourceBrowserView: View {
     }
 }
 
+/// 「文件」海报网格展示项：当多个视频文件或单片目录刮削到同一部电影（相同 `mediaIdentity`）时，自动合并为 1 张海报并保留全部可选版本。
+public struct FolderPosterGridItem: Identifiable, Sendable {
+    public var id: String { primaryEntry.id }
+    public let primaryEntry: VFSEntry
+    public let mergedVideos: [VFSEntry]
+    public let memberEntries: [VFSEntry]
+    public let cardInfo: FolderPosterCardInfo?
+
+    public var isMergedMultiVersion: Bool { mergedVideos.count > 1 }
+}
+
 /// 文件夹海报网格共用工具：识别单片/单季目录并渲染 Infuse 2:3 竖版海报卡片。
 public enum FolderPosterGridHelper {
+    /// 将文件海报网格中刮削为同一部电影（相同 `mediaIdentity`）的多个文件/单片目录合并为单张海报卡片，
+    /// 默认保留画质/体积最高者为主版本，并在点击后将全部版本透传给详情页版本选择器。
+    public static func groupedPosterGridItems(
+        entries: [VFSEntry],
+        cardInfos: [String: FolderPosterCardInfo]
+    ) -> [FolderPosterGridItem] {
+        struct MovieGroup {
+            var members: [(entry: VFSEntry, video: VFSEntry, info: FolderPosterCardInfo)]
+        }
+
+        enum Slot {
+            case single(VFSEntry)
+            case movieGroup(String)
+        }
+
+        var slots: [Slot] = []
+        slots.reserveCapacity(entries.count)
+        var groupsByIdentity: [String: MovieGroup] = [:]
+
+        for entry in entries {
+            if let info = cardInfos[entry.relativePath],
+               !info.isCollectionFolder,
+               let identity = info.mediaIdentity,
+               identity.hasPrefix("movie:") {
+                let video: VFSEntry? = entry.isDirectory ? info.resolvedVideo : (entry.isPlayableVideo ? entry : nil)
+                if let video {
+                    if groupsByIdentity[identity] == nil {
+                        slots.append(.movieGroup(identity))
+                        groupsByIdentity[identity] = MovieGroup(members: [])
+                    }
+                    groupsByIdentity[identity]?.members.append((entry, video, info))
+                    continue
+                }
+            }
+            slots.append(.single(entry))
+        }
+
+        var result: [FolderPosterGridItem] = []
+        result.reserveCapacity(slots.count)
+        for slot in slots {
+            switch slot {
+            case .single(let entry):
+                result.append(FolderPosterGridItem(
+                    primaryEntry: entry,
+                    mergedVideos: [],
+                    memberEntries: [entry],
+                    cardInfo: cardInfos[entry.relativePath]
+                ))
+            case .movieGroup(let identity):
+                guard let group = groupsByIdentity[identity], !group.members.isEmpty else { continue }
+                if group.members.count == 1 {
+                    let only = group.members[0]
+                    result.append(FolderPosterGridItem(
+                        primaryEntry: only.entry,
+                        mergedVideos: [],
+                        memberEntries: [only.entry],
+                        cardInfo: only.info
+                    ))
+                    continue
+                }
+                let sortedVideos = VideoFilenameMetadataParser.sortVersions(group.members.map(\.video))
+                let primaryVideoPath = sortedVideos.first?.relativePath
+                let primaryMember = group.members.first(where: { $0.video.relativePath == primaryVideoPath }) ?? group.members[0]
+                let bestInfo = group.members.map(\.info).first(where: { $0.posterData != nil && !$0.needsReview })
+                    ?? group.members.map(\.info).first(where: { $0.posterData != nil })
+                    ?? primaryMember.info
+                result.append(FolderPosterGridItem(
+                    primaryEntry: primaryMember.entry,
+                    mergedVideos: sortedVideos,
+                    memberEntries: group.members.map(\.entry),
+                    cardInfo: bestInfo
+                ))
+            }
+        }
+        return result
+    }
     /// 常见附属字幕/花絮/系统隐藏目录，不影响单片或单季文件夹的判定。
     private static let ignorableAuxiliaryDirNames: Set<String> = [
         "subs", "subtitles", "subtitle", "sub", "extras", "extra",
@@ -679,16 +798,48 @@ public enum FolderPosterGridHelper {
     public static func flattenMultiSeasonFolders(
         in entries: [VFSEntry],
         maxDepth: Int = 3,
-        listChildren: (String) async -> [VFSEntry]?
+        listChildren: @escaping @Sendable (String) async -> [VFSEntry]?
     ) async -> [VFSEntry] {
-        var result: [VFSEntry] = []
-        for entry in entries {
+        guard !entries.isEmpty else { return [] }
+        guard maxDepth > 0 else { return entries }
+
+        // 先按 6 并发批量读取本层需要检查的子目录，保序拼接结果，消除大目录进入时的串行 IO 等待。
+        var candidateIndices: [Int] = []
+        candidateIndices.reserveCapacity(entries.count)
+        for (idx, entry) in entries.enumerated() {
             let lowerName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard entry.isDirectory,
-                  !categoryFolderNames.contains(lowerName),
-                  maxDepth > 0,
-                  !Task.isCancelled,
-                  let children = await listChildren(entry.relativePath) else {
+            if entry.isDirectory && !categoryFolderNames.contains(lowerName) {
+                candidateIndices.append(idx)
+            }
+        }
+        var childrenByIndex: [Int: [VFSEntry]] = [:]
+        if !candidateIndices.isEmpty {
+            let maxConcurrency = min(6, candidateIndices.count)
+            await withTaskGroup(of: (Int, [VFSEntry]?).self) { group in
+                var cursor = 0
+                func submitNext() {
+                    guard cursor < candidateIndices.count else { return }
+                    let idx = candidateIndices[cursor]
+                    cursor += 1
+                    let relPath = entries[idx].relativePath
+                    group.addTask {
+                        guard !Task.isCancelled else { return (idx, nil) }
+                        return (idx, await listChildren(relPath))
+                    }
+                }
+                for _ in 0..<maxConcurrency { submitNext() }
+                for await (idx, loaded) in group {
+                    if let loaded { childrenByIndex[idx] = loaded }
+                    if !Task.isCancelled { submitNext() }
+                }
+            }
+        }
+
+        var result: [VFSEntry] = []
+        result.reserveCapacity(entries.count)
+        for (idx, entry) in entries.enumerated() {
+            guard !Task.isCancelled else { break }
+            guard let children = childrenByIndex[idx] else {
                 result.append(entry)
                 continue
             }
@@ -785,15 +936,18 @@ public enum FolderPosterGridHelper {
 public struct FolderPosterCard: View {
     public let entry: VFSEntry
     public let cardInfo: FolderPosterCardInfo?
+    public let versionCount: Int
 
     public init(entry: VFSEntry, posterData: Data?) {
         self.entry = entry
         self.cardInfo = posterData.map { FolderPosterCardInfo(posterData: $0) }
+        self.versionCount = 1
     }
 
-    public init(entry: VFSEntry, cardInfo: FolderPosterCardInfo?) {
+    public init(entry: VFSEntry, cardInfo: FolderPosterCardInfo?, versionCount: Int = 1) {
         self.entry = entry
         self.cardInfo = cardInfo
+        self.versionCount = versionCount
     }
 
     private var isPlainCollectionFolder: Bool {
@@ -821,9 +975,33 @@ public struct FolderPosterCard: View {
     }
 
     public var body: some View {
+        let posterBytes = isPlainCollectionFolder ? nil : cardInfo?.posterData
+        let posterKey: String = {
+            guard let posterBytes, !posterBytes.isEmpty else { return "" }
+            return LocalPosterImageCache.dataCacheKey(prefix: entry.relativePath, data: posterBytes, maxPixelSize: 360)
+        }()
         VStack(alignment: .leading, spacing: 6) {
-            FileStyle.cover(entry.isDirectory ? "folder" : "film",
-                            image: isPlainCollectionFolder ? nil : cardInfo?.posterData.flatMap { decodeImage(from: $0) })
+            AsyncDataPosterImage(
+                data: posterBytes,
+                cacheKey: posterKey,
+                maxPixelSize: 360,
+                placeholderSymbol: entry.isDirectory ? "folder" : "film"
+            )
+            .overlay(alignment: .topTrailing) {
+                if versionCount > 1 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("\(versionCount)")
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(.black.opacity(0.72), in: Capsule())
+                    .padding(6)
+                }
+            }
             MediaTitleLabel(title: cleanTitle).foregroundStyle(.white)
                 .frame(minHeight: 28, alignment: .top)
             Text(isPlainCollectionFolder ? " " : (cardInfo?.needsReview == true ? uiText("待确认") : subtitleText))
@@ -832,15 +1010,5 @@ public struct FolderPosterCard: View {
                 .lineLimit(1)
                 .opacity(isPlainCollectionFolder ? 0 : 1)
         }
-    }
-
-    private func decodeImage(from data: Data) -> Image? {
-        #if os(macOS)
-        guard let nsImage = NSImage(data: data) else { return nil }
-        return Image(nsImage: nsImage)
-        #else
-        guard let uiImage = UIImage(data: data) else { return nil }
-        return Image(uiImage: uiImage)
-        #endif
     }
 }

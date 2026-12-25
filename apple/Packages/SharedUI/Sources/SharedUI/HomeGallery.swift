@@ -29,6 +29,8 @@ public struct GalleryTitle: Identifiable, Sendable, Hashable {
     public let added: Date
     public let seasons: [Int: [VFSEntry]]
     public let seasonInfos: [Int: GallerySeasonInfo]
+    /// 预计算的每季逻辑集数（已折叠同集多版本），供首页角标与进度统计 O(1) 读取，避免主线程重复正则解析。
+    public let seasonLogicalCounts: [Int: Int]
 
     public init(
         id: String,
@@ -41,7 +43,8 @@ public struct GalleryTitle: Identifiable, Sendable, Hashable {
         backdrop: URL?,
         added: Date,
         seasons: [Int: [VFSEntry]],
-        seasonInfos: [Int: GallerySeasonInfo] = [:]
+        seasonInfos: [Int: GallerySeasonInfo] = [:],
+        seasonLogicalCounts: [Int: Int] = [:]
     ) {
         self.id = id
         self.sourceKey = sourceKey
@@ -54,10 +57,71 @@ public struct GalleryTitle: Identifiable, Sendable, Hashable {
         self.added = added
         self.seasons = seasons
         self.seasonInfos = seasonInfos
+        self.seasonLogicalCounts = seasonLogicalCounts
     }
 
     public var seasonNumbers: [Int] { seasons.keys.sorted() }
     public var isSeries: Bool { !seasons.keys.contains(-1) }
+
+    public func logicalEpisodeCount(inSeason season: Int) -> Int {
+        if let precomputed = seasonLogicalCounts[season] {
+            return precomputed
+        }
+        return logicalEpisodeGroups(inSeason: season).count
+    }
+
+    /// 将指定季（或电影）的原始文件按“逻辑集/片”分组：同电影或同集号的多个版本折叠为同一组，并按画质/分段顺序排好默认版本。
+    public func logicalEpisodeGroups(inSeason season: Int) -> [[VFSEntry]] {
+        let files = seasons[season] ?? []
+        guard !files.isEmpty else { return [] }
+        if !isSeries || season == -1 {
+            return [VideoFilenameMetadataParser.sortVersions(files)]
+        }
+        var byEpisode: [Int: [VFSEntry]] = [:]
+        var episodeOrder: [Int] = []
+        var unparsed: [VFSEntry] = []
+        for file in files {
+            if let ep = VideoFilenameMetadataParser.extractSeasonEpisode(from: file)?.episode {
+                if byEpisode[ep] == nil { episodeOrder.append(ep) }
+                byEpisode[ep, default: []].append(file)
+            } else {
+                unparsed.append(file)
+            }
+        }
+        var groups: [[VFSEntry]] = episodeOrder.sorted().compactMap { ep in
+            guard let variants = byEpisode[ep], !variants.isEmpty else { return nil }
+            return VideoFilenameMetadataParser.sortVersions(variants)
+        }
+        for file in unparsed {
+            groups.append([file])
+        }
+        return groups
+    }
+
+    /// 返回指定季的代表剧集列表（每集仅保留 1 个主版本，供连播队列与未看集数统计复用）。
+    public func representativeEpisodes(inSeason season: Int, preferring preferredEntry: VFSEntry? = nil) -> [VFSEntry] {
+        logicalEpisodeGroups(inSeason: season).compactMap { group in
+            if let preferredEntry, group.contains(where: { $0.relativePath == preferredEntry.relativePath }) {
+                return preferredEntry
+            }
+            return group.first
+        }
+    }
+
+    /// 返回与 `entry` 对应的全部可选版本（电影返回该片所有版本，电视剧返回同季同集号的所有版本）。
+    public func versions(for entry: VFSEntry, inSeason season: Int? = nil) -> [VFSEntry] {
+        if !isSeries {
+            let all = VideoFilenameMetadataParser.sortVersions(seasons[-1] ?? [entry])
+            return all.isEmpty ? [entry] : all
+        }
+        let targetSeason = season ?? seasons.first(where: { $0.value.contains(where: { $0.relativePath == entry.relativePath }) })?.key
+        guard let targetSeason else { return [entry] }
+        let groups = logicalEpisodeGroups(inSeason: targetSeason)
+        if let matched = groups.first(where: { $0.contains(where: { $0.relativePath == entry.relativePath }) }) {
+            return matched
+        }
+        return [entry]
+    }
 
     public func posterURL(forSeason season: Int) -> URL? {
         seasonInfos[season]?.poster ?? poster
@@ -74,10 +138,19 @@ public struct GalleryTitle: Identifiable, Sendable, Hashable {
         season == 0 ? uiText("特别篇", "Specials") : uiText("第 \(season) 季", "Season \(season)")
     }
 
+    private static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
+
     public static func key(_ source: NetworkMediaSourceConfig) -> String {
         let parts = [source.id, source.protocolKind.rawValue, source.host, String(source.port ?? 0),
                      source.shareName, source.rootPath, source.username, source.domain ?? ""]
-        return SHA256.hash(data: Data(parts.joined(separator: "\u{0}").utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(parts.joined(separator: "\u{0}").utf8))
+        var out: [UInt8] = []
+        out.reserveCapacity(64)
+        for byte in digest {
+            out.append(hexTable[Int(byte >> 4)])
+            out.append(hexTable[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 }
 
@@ -313,9 +386,11 @@ public struct GalleryDetail: View {
                 initialFavorited: isFavorited,
                 onToggleFavorited: onToggleFavorited,
                 offlineStatus: offlineStatus,
-                onToggleOfflineDownload: onToggleOfflineDownload
+                onToggleOfflineDownload: onToggleOfflineDownload,
+                isSameTitleCollection: true,
+                forcedMediaType: item.isSeries ? "tv" : "movie"
             )
-            .id("\(season)#\(entry.relativePath)")
+            .id("\(item.id)#s\(season)")
             .toolbar {
                 #if !os(macOS)
                 if connecting { ProgressView().controlSize(.small) }
@@ -384,5 +459,116 @@ struct MediaTitleLabel: View {
             .lineLimit(hero ? 2 : 1)
             .minimumScaleFactor(hero ? 0.65 : 0.85)
             .multilineTextAlignment(centered ? .center : .leading)
+    }
+}
+
+/// 跨端自适应画面布局度量：专门兼容折叠屏（iPhone Fold / Duo 外屏竖屏 ↔ 内屏展开宽屏）、常规 iPhone、iPad 与桌面端。
+public struct AdaptiveLayoutMetrics: Equatable, Sendable {
+    public enum FormFactor: Equatable, Sendable {
+        /// 外屏紧凑竖屏 / 常规 iPhone 竖屏（宽度 < 600pt）
+        case compact
+        /// 折叠屏内屏展开态 / iPhone Duo / iPad mini / 宽屏横屏（600pt <= 宽度 < 960pt）
+        case expanded
+        /// 大屏 iPad / 桌面大窗（宽度 >= 960pt）
+        case large
+    }
+
+    public let formFactor: FormFactor
+    public let containerWidth: CGFloat
+    public let horizontalMargin: CGFloat
+    public let sectionSpacing: CGFloat
+    public let itemSpacing: CGFloat
+    public let heroCardWidth: CGFloat
+    public let posterTileWidth: CGFloat
+    public let showsTileWidth: CGFloat
+    public let collectionCardSize: CGSize
+    public let genreCardSize: CGSize
+    public let gridColumnMinimum: CGFloat
+    public let gridSpacing: CGFloat
+    public let shelfItemLimit: Int
+    public let usesSplitDetailHero: Bool
+
+    public var isExpandedOrLarger: Bool { formFactor != .compact }
+
+    public static func resolve(
+        width: CGFloat,
+        height: CGFloat? = nil,
+        horizontalSizeClassIsRegular: Bool = false,
+        verticalSizeClassIsCompact: Bool = false
+    ) -> AdaptiveLayoutMetrics {
+        let safeWidth = max(320, width.isFinite ? width : 390)
+        let isShortLandscapePhone = verticalSizeClassIsCompact || (height.map { $0.isFinite && $0 > 0 && $0 < 520 } ?? false)
+        let formFactor: FormFactor
+        if isShortLandscapePhone {
+            // 普通 iPhone 横屏（如 Pro Max 956×440）：宽度足够分栏，但高度较矮，采用紧凑横屏比例避免竖向溢出。
+            formFactor = safeWidth >= 600 ? .expanded : .compact
+        } else if safeWidth >= 960 {
+            formFactor = .large
+        } else if safeWidth >= 600 || (horizontalSizeClassIsRegular && safeWidth >= 520) {
+            formFactor = .expanded
+        } else {
+            formFactor = .compact
+        }
+
+        switch formFactor {
+        case .compact:
+            let heroW = min(420, max(260, safeWidth * 0.80))
+            let genreW = min(302, max(230, safeWidth * 0.76))
+            return AdaptiveLayoutMetrics(
+                formFactor: .compact,
+                containerWidth: safeWidth,
+                horizontalMargin: 20,
+                sectionSpacing: 15,
+                itemSpacing: 14,
+                heroCardWidth: heroW,
+                posterTileWidth: 96,
+                showsTileWidth: 106,
+                collectionCardSize: CGSize(width: 142, height: 76),
+                genreCardSize: CGSize(width: genreW, height: 136),
+                gridColumnMinimum: 102,
+                gridSpacing: 14,
+                shelfItemLimit: 24,
+                usesSplitDetailHero: false
+            )
+        case .expanded:
+            // 普通 iPhone 横屏高度有限，卡片适度收紧；折叠屏内屏展开态（iPhone Duo / Fold）竖向空间充足，海报更舒展。
+            let heroW = isShortLandscapePhone
+                ? min(360, max(270, (safeWidth - 64) / 2.25))
+                : min(440, max(310, (safeWidth - 68) / 2.08))
+            return AdaptiveLayoutMetrics(
+                formFactor: .expanded,
+                containerWidth: safeWidth,
+                horizontalMargin: isShortLandscapePhone ? 20 : 26,
+                sectionSpacing: isShortLandscapePhone ? 16 : 20,
+                itemSpacing: isShortLandscapePhone ? 15 : 18,
+                heroCardWidth: heroW,
+                posterTileWidth: isShortLandscapePhone ? 108 : 132,
+                showsTileWidth: isShortLandscapePhone ? 116 : 142,
+                collectionCardSize: isShortLandscapePhone ? CGSize(width: 152, height: 80) : CGSize(width: 172, height: 90),
+                genreCardSize: isShortLandscapePhone ? CGSize(width: 236, height: 112) : CGSize(width: 256, height: 128),
+                gridColumnMinimum: isShortLandscapePhone ? 112 : 136,
+                gridSpacing: isShortLandscapePhone ? 15 : 18,
+                shelfItemLimit: 32,
+                usesSplitDetailHero: true
+            )
+        case .large:
+            let heroW = min(480, max(360, (safeWidth - 88) / 2.55))
+            return AdaptiveLayoutMetrics(
+                formFactor: .large,
+                containerWidth: safeWidth,
+                horizontalMargin: 32,
+                sectionSpacing: 22,
+                itemSpacing: 20,
+                heroCardWidth: heroW,
+                posterTileWidth: 144,
+                showsTileWidth: 154,
+                collectionCardSize: CGSize(width: 188, height: 96),
+                genreCardSize: CGSize(width: 276, height: 136),
+                gridColumnMinimum: 148,
+                gridSpacing: 20,
+                shelfItemLimit: 36,
+                usesSplitDetailHero: true
+            )
+        }
     }
 }

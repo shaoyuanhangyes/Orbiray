@@ -240,6 +240,9 @@ public struct MediaSourcesView: View {
     }
 
     @AppStorage("files.listMode") private var listMode = false
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @StateObject private var discovery = ShareDiscovery()
     @State private var showAdd = false
     @State private var pendingFolder = false
@@ -415,11 +418,24 @@ public struct MediaSourcesView: View {
                         #endif
                     }.padding(.top, 60)
                 } else {
-                    LazyVGrid(columns: [listMode ? GridItem(.flexible()) : FileStyle.column], spacing: 20) {
+                    let isExpanded: Bool = {
+                        #if os(iOS)
+                        return horizontalSizeClass == .regular
+                        #else
+                        return false
+                        #endif
+                    }()
+                    LazyVGrid(columns: [listMode ? GridItem(.flexible()) : FileStyle.column(isExpanded: isExpanded)], spacing: isExpanded ? 24 : 20) {
                         ForEach(locations) { tile($0) }
                     }
                 }
-            }.padding(16)
+            }.padding({
+                #if os(iOS)
+                horizontalSizeClass == .regular ? 24 : 16
+                #else
+                16
+                #endif
+            }())
         }
         .background(Color.black.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
@@ -473,14 +489,21 @@ public struct MediaSourcesView: View {
 
 enum FileStyle {
     static var column: GridItem {
+        column(isExpanded: false)
+    }
+
+    static func column(isExpanded: Bool) -> GridItem {
         #if os(tvOS)
         let minimum: CGFloat = 210
+        let spacing: CGFloat = 20
         #elseif os(macOS)
         let minimum: CGFloat = 145
+        let spacing: CGFloat = 16
         #else
-        let minimum: CGFloat = 100
+        let minimum: CGFloat = isExpanded ? 138 : 102
+        let spacing: CGFloat = isExpanded ? 18 : 15
         #endif
-        return GridItem(.adaptive(minimum: minimum), spacing: 15)
+        return GridItem(.adaptive(minimum: minimum), spacing: spacing)
     }
 
     @MainActor static func cover(_ symbol: String, compact: Bool = false, image: Image? = nil) -> some View {

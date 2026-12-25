@@ -268,8 +268,29 @@ public struct IOSHUD: View {
         }.accessibilityLabel(label)
     }
 
+    private var currentWindowSafeArea: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?
+            .safeAreaInsets ?? .zero
+    }
+
     private func controls(_ size: CGSize) -> some View {
-        let margin = size.width > size.height ? max(52, size.width * 0.078) : 16
+        let safe = currentWindowSafeArea
+        let isExpanded = min(size.width, size.height) >= 560
+        let isLandscape = size.width > size.height
+        let horizontalSafe = max(safe.left, safe.right)
+        let margin: CGFloat = isExpanded
+            ? max(horizontalSafe + 16, 28)
+            : (isLandscape ? max(horizontalSafe + 12, max(44, size.width * 0.068)) : max(horizontalSafe + 12, 16))
+        let topPad: CGFloat = isExpanded
+            ? max(safe.top + 10, 18)
+            : (isLandscape ? max(safe.top + 8, max(12, size.height * 0.055)) : max(safe.top + 8, 54))
+        let bottomPad: CGFloat = isExpanded
+            ? max(safe.bottom + 12, 22)
+            : max(safe.bottom + 8, max(14, size.height * 0.065))
+        let volumeWidth: CGFloat = isExpanded ? min(260, size.width * 0.34) : min(214, size.width * 0.44)
         let current = scrubbing ?? controller.currentTime
         let selected = queue.labels.indices.contains(queue.selected) ? queue.labels[queue.selected] : title
         return ZStack {
@@ -352,7 +373,7 @@ public struct IOSHUD: View {
                         icon(controller.isMuted || controller.volume == 0 ? "speaker.slash.fill" : "speaker.wave.3.fill", uiText("静音"), size: 17) {
                             controller.setMuted(!controller.isMuted)
                         }
-                    }.padding(.leading, 10).frame(width: min(214, size.width * 0.44)).glassCapsule()
+                    }.padding(.leading, 10).frame(width: volumeWidth).glassCapsule()
                 }
                 Spacer()
                 HStack(alignment: .bottom, spacing: 10) {
@@ -382,8 +403,8 @@ public struct IOSHUD: View {
                 }.font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.66))
             }
             .padding(.horizontal, margin)
-            .padding(.top, size.height > size.width ? 60 : max(12, size.height * 0.063))
-            .padding(.bottom, max(14, size.height * 0.073))
+            .padding(.top, topPad)
+            .padding(.bottom, bottomPad)
             HStack(spacing: max(22, min(44, size.width * 0.044))) {
                 icon("arrow.counterclockwise", uiText("后退10秒"), size: 25) { controller.seekBy(delta: -10, exact: true) }
                 icon(controller.state.isPlaying ? "pause.fill" : "play.fill", controller.state.isPlaying ? uiText("暂停") : uiText("播放"), size: 33) {
@@ -571,7 +592,9 @@ public struct IOSHUD: View {
     }
 
     private func popup(_ page: Panel, size: CGSize) -> some View {
-        let width = min(260, size.width * 0.72)
+        let safe = currentWindowSafeArea
+        let isExpanded = min(size.width, size.height) >= 560
+        let width = isExpanded ? min(320, max(260, size.width * 0.38)) : min(260, size.width * 0.72)
         let height: CGFloat
         switch page {
         case .settings: height = 218
@@ -585,8 +608,12 @@ public struct IOSHUD: View {
             }
             height = CGFloat(controller.subtitleTracks.count + extras.count) * 54 + 168
         }
-        let right = page == .episodes ? size.width * 0.09 : min(size.width * 0.183, size.width - width - 12)
-        let bottom = size.height * (page == .episodes ? 0.10 : page == .settings ? 0.19 : 0.215)
+        let right: CGFloat = isExpanded
+            ? max(safe.right + 20, 28)
+            : (page == .episodes ? max(safe.right + 12, size.width * 0.09) : min(size.width * 0.183, size.width - width - 12))
+        let bottom: CGFloat = isExpanded
+            ? max(safe.bottom + 76, size.height * 0.14)
+            : max(safe.bottom + 24, size.height * (page == .episodes ? 0.10 : page == .settings ? 0.19 : 0.215))
         let header = page == .audio ? uiText("音轨") : page == .rate ? uiText("播放速度") : page == .subtitles ? uiText("字幕") : uiText("高级选项")
         return VStack(spacing: 0) {
             if page != .settings && page != .episodes {
@@ -609,7 +636,7 @@ public struct IOSHUD: View {
         }
         .font(.system(size: 17))
         .padding(.horizontal, 20).padding(.vertical, 14)
-        .frame(width: width, height: min(size.height - bottom - 10, height))
+        .frame(width: width, height: min(max(120, size.height - bottom - max(10, safe.top + 8)), height))
         .glassPanel()
         .id(page)
         .padding(.trailing, right).padding(.bottom, bottom)

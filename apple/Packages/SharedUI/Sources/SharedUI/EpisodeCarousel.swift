@@ -43,6 +43,10 @@ struct EpisodeCarousel<Card: View>: View {
     }
 }
 
+private final class ShelfScrollBox {
+    var offset: CGFloat = 0
+}
+
 struct PagedShelf<Header: View, Content: View>: View {
     let ids: [String]
     let cardWidth: CGFloat
@@ -54,7 +58,9 @@ struct PagedShelf<Header: View, Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @State private var width: CGFloat = 0
-    @State private var offset: CGFloat = 0
+    @State private var scrollBox = ShelfScrollBox()
+    @State private var canGoBack = false
+    @State private var canGoForward = false
     @Namespace private var viewport
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
@@ -63,17 +69,25 @@ struct PagedShelf<Header: View, Content: View>: View {
     @State private var startX: CGFloat?
     #endif
 
+    private func syncArrowAvailability(width currentWidth: CGFloat, offset currentOffset: CGFloat) {
+        let paging = EpisodePaging(count: ids.count, width: currentWidth, offset: currentOffset, cardWidth: cardWidth, spacing: spacing)
+        let back = currentWidth > 0 && paging.limit > 1 && paging.canGoBack
+        let forward = currentWidth > 0 && paging.limit > 1 && paging.canGoForward
+        if canGoBack != back { canGoBack = back }
+        if canGoForward != forward { canGoForward = forward }
+    }
+
     var body: some View {
-        let paging = EpisodePaging(count: ids.count, width: width, offset: offset, cardWidth: cardWidth, spacing: spacing)
+        let showArrows = width > 0 && EpisodePaging(count: ids.count, width: width, offset: 0, cardWidth: cardWidth, spacing: spacing).limit > 1
         ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     header()
                     Spacer()
-                    if width > 0 && paging.limit > 1 {
+                    if showArrows {
                         #if !os(tvOS)
-                        arrow(false, enabled: paging.canGoBack, paging: paging, proxy: proxy)
-                        arrow(true, enabled: paging.canGoForward, paging: paging, proxy: proxy)
+                        arrow(false, enabled: canGoBack, proxy: proxy)
+                        arrow(true, enabled: canGoForward, proxy: proxy)
                         #endif
                     }
                 }
@@ -82,8 +96,10 @@ struct PagedShelf<Header: View, Content: View>: View {
                     LazyHStack(alignment: .top, spacing: spacing) { content() }
                     .scrollTargetLayout()
                     .contentShape(Rectangle())
-                    .onGeometryChange(for: CGFloat.self) { -$0.frame(in: .named(viewport)).minX } action: {
-                        offset = $0
+                    .onGeometryChange(for: CGFloat.self) { -$0.frame(in: .named(viewport)).minX } action: { newOffset in
+                        // 仅在翻页箭头可用状态切换时更新 @State，避免横向滑动时 120Hz 反复重建整行卡片。
+                        scrollBox.offset = newOffset
+                        syncArrowAvailability(width: width, offset: newOffset)
                     }
                     #if os(macOS)
                     .background(EpisodeScrollProbe(anchor: anchor))
@@ -104,7 +120,13 @@ struct PagedShelf<Header: View, Content: View>: View {
                 }
                 .coordinateSpace(name: viewport)
                 .scrollTargetBehavior(.viewAligned)
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+                    width = newWidth
+                    syncArrowAvailability(width: newWidth, offset: scrollBox.offset)
+                }
+                .onChange(of: ids.count) { _, _ in
+                    syncArrowAvailability(width: width, offset: scrollBox.offset)
+                }
                 .padding(.horizontal, inset)
                 .onChange(of: selected, initial: true) { previous, id in
                     guard let id else { return }
@@ -123,8 +145,9 @@ struct PagedShelf<Header: View, Content: View>: View {
     }
 
     #if !os(tvOS)
-    private func arrow(_ forward: Bool, enabled: Bool, paging: EpisodePaging, proxy: ScrollViewProxy) -> some View {
+    private func arrow(_ forward: Bool, enabled: Bool, proxy: ScrollViewProxy) -> some View {
         Button {
+            let paging = EpisodePaging(count: ids.count, width: width, offset: scrollBox.offset, cardWidth: cardWidth, spacing: spacing)
             let index = paging.target(forward: forward)
             guard ids.indices.contains(index) else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {

@@ -1569,4 +1569,532 @@ extension SharedUITests {
         XCTAssertNotNil(view)
         XCTAssertLessThan(elapsed, 0.5, "326-episode detail initialization took too long: \(elapsed)s")
     }
+
+    func testMultiVersionParsingEditionsPartsSortingAndProgressSharing() {
+        let qDir = TMDBMetadataCacheService.extractSearchQuery(
+            from: "Blade Runner (1982) {edition-Director's Cut} 2160p DV REMUX.mkv"
+        )
+        let qTheatrical = TMDBMetadataCacheService.extractSearchQuery(
+            from: "Blade Runner (1982) {edition-Theatrical Cut} 1080p BluRay.mkv"
+        )
+        XCTAssertEqual(qDir.title, "Blade Runner")
+        XCTAssertEqual(qDir.year, "1982")
+        XCTAssertFalse(qDir.isTV)
+        XCTAssertEqual(qDir, qTheatrical)
+
+        let qChineseCut = TMDBMetadataCacheService.extractSearchQuery(from: "银翼杀手.导演剪辑版.2160p.mkv")
+        XCTAssertEqual(qChineseCut.title, "银翼杀手")
+
+        let hpPart1 = VideoFilenameMetadataParser.parse(filename: "Harry.Potter.Part.1.2010.1080p.mkv")
+        XCTAssertNil(hpPart1.partNumber, "Part 1 before year is part of the movie title, not a disc split")
+
+        let titanic1 = VFSEntry(name: "Titanic (1997) Part 1.1080p.mkv", relativePath: "Titanic/Titanic (1997) Part 1.1080p.mkv", isDirectory: false, size: 100)
+        let titanic2 = VFSEntry(name: "Titanic (1997) Part 2.1080p.mkv", relativePath: "Titanic/Titanic (1997) Part 2.1080p.mkv", isDirectory: false, size: 200)
+        XCTAssertEqual(VideoFilenameMetadataParser.parse(filename: titanic1.name).partNumber, 1)
+        XCTAssertEqual(VideoFilenameMetadataParser.parse(filename: titanic2.name).partNumber, 2)
+        XCTAssertEqual(VideoFilenameMetadataParser.sortVersions([titanic2, titanic1]).map(\.name), [titanic1.name, titanic2.name])
+        XCTAssertFalse(VideoFilenameMetadataParser.canShareProgress(between: titanic1, and: titanic2))
+
+        let v1080 = VFSEntry(name: "Dune.2021.1080p.BluRay.x264.mkv", relativePath: "Movies/1080p/Dune.2021.1080p.BluRay.x264.mkv", isDirectory: false, size: 8_000_000_000)
+        let v4kWeb = VFSEntry(name: "Dune.2021.2160p.HDR.WEB-DL.HEVC.mkv", relativePath: "Movies/4K/Dune.2021.2160p.HDR.WEB-DL.HEVC.mkv", isDirectory: false, size: 18_000_000_000)
+        let v4kRemux = VFSEntry(name: "Dune.2021.2160p.DoVi.REMUX.HEVC.Atmos.mkv", relativePath: "Movies/REMUX/Dune.2021.2160p.DoVi.REMUX.HEVC.Atmos.mkv", isDirectory: false, size: 65_000_000_000)
+        let vImax = VFSEntry(name: "Dune.2021.IMAX.2160p.HDR.mkv", relativePath: "Movies/IMAX/Dune.2021.IMAX.2160p.HDR.mkv", isDirectory: false, size: 25_000_000_000)
+        let vDirCut = VFSEntry(name: "Dune.2021.{edition-Director's Cut}.2160p.mkv", relativePath: "Movies/DC/Dune.2021.{edition-Director's Cut}.2160p.mkv", isDirectory: false, size: 40_000_000_000)
+        let vAltCut = VFSEntry(name: "Dune.2021.{edition-Alternate Ending}.1080p.mkv", relativePath: "Movies/Alt/Dune.2021.{edition-Alternate Ending}.1080p.mkv", isDirectory: false, size: 9_000_000_000)
+
+        let sorted = VideoFilenameMetadataParser.sortVersions([v1080, v4kWeb, v4kRemux])
+        XCTAssertEqual(sorted.map(\.relativePath), [v4kRemux.relativePath, v4kWeb.relativePath, v1080.relativePath])
+
+        XCTAssertTrue(VideoFilenameMetadataParser.canShareProgress(between: v4kRemux, and: v1080))
+        XCTAssertTrue(VideoFilenameMetadataParser.canShareProgress(between: vImax, and: v1080))
+        XCTAssertFalse(VideoFilenameMetadataParser.canShareProgress(between: vDirCut, and: v1080))
+        XCTAssertFalse(VideoFilenameMetadataParser.canShareProgress(between: vAltCut, and: v1080))
+
+        // 规格完全相同的副本自动附带父目录名区分
+        let dupA = VFSEntry(name: "Dune.2021.1080p.mkv", relativePath: "FolderA/Dune.2021.1080p.mkv", isDirectory: false, size: 5_000_000_000)
+        let dupB = VFSEntry(name: "Dune.2021.1080p.mkv", relativePath: "FolderB/Dune.2021.1080p.mkv", isDirectory: false, size: 5_000_000_000)
+        let descriptors = VideoFilenameMetadataParser.versionDescriptors(for: [dupA, dupB])
+        XCTAssertEqual(descriptors.count, 2)
+        XCTAssertNotEqual(descriptors[0].menuSubtitle, descriptors[1].menuSubtitle)
+        XCTAssertTrue(descriptors[0].menuSubtitle.contains("FolderA"))
+        XCTAssertTrue(descriptors[1].menuSubtitle.contains("FolderB"))
+    }
+
+    func testGalleryRetainsAllMovieAndTVVersionsAndNextEpisodeSkipsSameEpisodeVariants() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-multiversion-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = TMDBMetadataCacheService(cacheDirectory: root)
+        let source = NetworkMediaSourceConfig(id: "nas-mv", name: "NAS", protocolKind: .smb, host: "nas.local", shareName: "Video")
+
+        // 同源内同一电影 3 个不同版本（同一 cacheKey）
+        let dune1080 = VFSEntry(name: "Dune.2021.1080p.BluRay.mkv", relativePath: "Film/Dune/Dune.2021.1080p.BluRay.mkv", isDirectory: false, size: 10_000_000_000)
+        let dune4k = VFSEntry(name: "Dune.2021.2160p.DoVi.REMUX.mkv", relativePath: "Film/Dune/Dune.2021.2160p.DoVi.REMUX.mkv", isDirectory: false, size: 60_000_000_000)
+        let duneDC = VFSEntry(name: "Dune.2021.{edition-Director's Cut}.1080p.mkv", relativePath: "Film/Dune/Dune.2021.{edition-Director's Cut}.1080p.mkv", isDirectory: false, size: 15_000_000_000)
+
+        // 分段电影（Part 1 + Part 2）
+        let part1 = VFSEntry(name: "Titanic.1997.Part1.1080p.mkv", relativePath: "Film/Titanic/Titanic.1997.Part1.1080p.mkv", isDirectory: false, size: 4_000_000_000)
+        let part2 = VFSEntry(name: "Titanic.1997.Part2.1080p.mkv", relativePath: "Film/Titanic/Titanic.1997.Part2.1080p.mkv", isDirectory: false, size: 4_500_000_000)
+
+        // 电视剧同一集两个画质版本 + 下一集
+        let ep1Low = VFSEntry(name: "Orbit.S01E01.1080p.mkv", relativePath: "TV/Orbit/Orbit.S01E01.1080p.mkv", isDirectory: false, size: 2_000_000_000)
+        let ep1High = VFSEntry(name: "Orbit.S01E01.2160p.HDR.mkv", relativePath: "TV/Orbit/Orbit.S01E01.2160p.HDR.mkv", isDirectory: false, size: 8_000_000_000)
+        let ep2 = VFSEntry(name: "Orbit.S01E02.1080p.mkv", relativePath: "TV/Orbit/Orbit.S01E02.1080p.mkv", isDirectory: false, size: 2_100_000_000)
+
+        try await service.rememberGallery(
+            source: source,
+            files: [dune1080, dune4k, duneDC, part2, part1, ep1Low, ep1High, ep2],
+            replaceAll: true
+        )
+
+        let titles = await service.gallery(sources: [source])
+        let duneTitle = try XCTUnwrap(titles.first(where: { $0.title == "Dune" }))
+        XCTAssertFalse(duneTitle.isSeries)
+        XCTAssertEqual(duneTitle.seasons[-1]?.count, 3, "All 3 movie versions must be retained in gallery")
+        XCTAssertEqual(duneTitle.seasons[-1]?.first?.relativePath, dune4k.relativePath, "Highest quality version should be primary")
+
+        // 电影 4K 播完后，不应把 1080p 当作下一集推荐到“继续观看”
+        let done4k = EpisodeProgressSnapshot(seconds: 7200, duration: 7200, updated: Date())
+        let movieRec = NextEpisodeResolver.resolve(for: duneTitle) { file in
+            file.relativePath == dune4k.relativePath ? done4k : nil
+        }
+        XCTAssertEqual(movieRec?.isContinueWatching, false)
+
+        // 分段电影 Part 1 播完后，应自动推进到 Part 2
+        let titanicTitle = try XCTUnwrap(titles.first(where: { $0.title == "Titanic" }))
+        XCTAssertEqual(titanicTitle.seasons[-1]?.map(\.name), [part1.name, part2.name])
+        let partRec = NextEpisodeResolver.resolve(for: titanicTitle) { file in
+            file.relativePath == part1.relativePath ? done4k : nil
+        }
+        XCTAssertEqual(partRec?.isContinueWatching, true)
+        XCTAssertEqual(partRec?.entry.relativePath, part2.relativePath)
+
+        // 电视剧同一集双版本折叠：逻辑集数为 2，播完 E01 4K 后直接跳到 E02（不把 E01 1080p 当下一集）
+        let orbitTitle = try XCTUnwrap(titles.first(where: { $0.title == "Orbit" }))
+        XCTAssertTrue(orbitTitle.isSeries)
+        let groups = orbitTitle.logicalEpisodeGroups(inSeason: 1)
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertEqual(groups[0].map(\.relativePath), [ep1High.relativePath, ep1Low.relativePath])
+        XCTAssertEqual(groups[1].map(\.relativePath), [ep2.relativePath])
+        XCTAssertEqual(orbitTitle.representativeEpisodes(inSeason: 1).map(\.relativePath), [ep1High.relativePath, ep2.relativePath])
+
+        let unwatchedBefore = NextEpisodeResolver.unwatchedLogicalCount(for: orbitTitle, inSeason: 1) { _ in nil }
+        XCTAssertEqual(unwatchedBefore, 2)
+
+        let unwatchedAfterEp1 = NextEpisodeResolver.unwatchedLogicalCount(for: orbitTitle, inSeason: 1) { file in
+            file.relativePath == ep1High.relativePath ? done4k : nil
+        }
+        XCTAssertEqual(unwatchedAfterEp1, 1)
+
+        let tvRec = NextEpisodeResolver.resolve(for: orbitTitle) { file in
+            file.relativePath == ep1High.relativePath ? done4k : nil
+        }
+        XCTAssertEqual(tvRec?.isContinueWatching, true)
+        XCTAssertEqual(tvRec?.entry.relativePath, ep2.relativePath)
+
+        // nextEpisode 跳过同一集的其他版本
+        let rawSeason = orbitTitle.seasons[1] ?? []
+        XCTAssertEqual(NextEpisodeResolver.nextEpisode(after: ep1High, in: rawSeason)?.relativePath, ep2.relativePath)
+    }
+
+    func testTheatricalMovieBracketNumberNotMisparsedAsTVEpisode() {
+        let movieName = "[DBD-Raws][名侦探柯南][剧场版][26][黑铁的鱼影][1080P][BDRip][HEVC-10bit][FLAC].mkv"
+        let movieEntry = VFSEntry(
+            name: movieName,
+            relativePath: "Anime/名侦探柯南/柯南剧场版/[DBD-Raws][名侦探柯南][剧场版][26][黑铁的鱼影][正片+特别篇+特典映像][1080P][BDRip][HEVC-10bit][FLAC][MKV]/\(movieName)",
+            isDirectory: false,
+            size: 3_768_000_000
+        )
+        XCTAssertNil(
+            VideoFilenameMetadataParser.extractSeasonEpisode(from: movieName),
+            "[剧场版][26] must not be treated as Season 1 Episode 26"
+        )
+        XCTAssertNil(
+            VideoFilenameMetadataParser.extractSeasonEpisode(from: movieEntry),
+            "Theatrical movie inside 柯南剧场版 must not be treated as Season 1 Episode 26"
+        )
+        let query = TMDBMetadataCacheService.extractSearchQuery(from: movieName)
+        XCTAssertFalse(query.isTV, "Theatrical movie query must be movie, not tv")
+
+        // 同目录内普通番剧方括号编号（无剧场版标识）依然正常解析为剧集
+        let animeTV = "[DBD-Raws][Naruto Shippuuden][026][1080P].mkv"
+        let parsedTV = VideoFilenameMetadataParser.extractSeasonEpisode(from: animeTV)
+        XCTAssertEqual(parsedTV?.season, 1)
+        XCTAssertEqual(parsedTV?.episode, 26)
+    }
+
+    func testFolderPosterGridMergesDuplicateMovieVersionsByMediaIdentity() {
+        let m26DBD = VFSEntry(
+            name: "[DBD-Raws][名侦探柯南][剧场版][26][黑铁的鱼影][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            relativePath: "Anime/柯南/[DBD-Raws][名侦探柯南][剧场版][26][黑铁的鱼影][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            isDirectory: false,
+            size: 3_510_216_974
+        )
+        let m26SBSUB = VFSEntry(
+            name: "[SBSUB][CONAN][M26][BDRIP][1080P][AVC_AAC][CHS_JP](89470FB8).mkv",
+            relativePath: "Anime/柯南/[SBSUB][CONAN][M26][BDRIP][1080P][AVC_AAC][CHS_JP](89470FB8).mkv",
+            isDirectory: false,
+            size: 1_681_049_148
+        )
+        let m26SP = VFSEntry(
+            name: "[SBSUB][CONAN][M26SP][The_Story_of_Ai_Haibara].mp4",
+            relativePath: "Anime/柯南/[SBSUB][CONAN][M26SP][The_Story_of_Ai_Haibara].mp4",
+            isDirectory: false,
+            size: 962_970_001
+        )
+        let posterBytes = Data([0xFF, 0xD8, 0xFF])
+        let cardInfos: [String: FolderPosterCardInfo] = [
+            m26DBD.relativePath: FolderPosterCardInfo(
+                posterData: posterBytes, year: "2023", displayTitle: "名侦探柯南：黑铁的鱼影", mediaIdentity: "movie:tmdb:1045944"
+            ),
+            m26SBSUB.relativePath: FolderPosterCardInfo(
+                posterData: posterBytes, year: "2023", displayTitle: "名侦探柯南：黑铁的鱼影", mediaIdentity: "movie:tmdb:1045944"
+            ),
+            m26SP.relativePath: FolderPosterCardInfo(
+                posterData: posterBytes, year: "2023", displayTitle: "名侦探柯南：灰原哀物语", mediaIdentity: "movie:tmdb:1100512"
+            )
+        ]
+
+        let items = FolderPosterGridHelper.groupedPosterGridItems(
+            entries: [m26SBSUB, m26DBD, m26SP],
+            cardInfos: cardInfos
+        )
+        XCTAssertEqual(items.count, 2, "Two copies of Black Iron Submarine should merge into 1 poster card")
+        XCTAssertEqual(items[0].primaryEntry.relativePath, m26DBD.relativePath, "Higher-size/bitrate version should be primary")
+        XCTAssertTrue(items[0].isMergedMultiVersion)
+        XCTAssertEqual(items[0].mergedVideos.map(\.relativePath), [m26DBD.relativePath, m26SBSUB.relativePath])
+        XCTAssertEqual(items[1].primaryEntry.relativePath, m26SP.relativePath)
+        XCTAssertFalse(items[1].isMergedMultiVersion)
+    }
+
+    func testColdLaunchGalleryAndWatchingSummaryScaleFast() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-coldlaunch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = TMDBMetadataCacheService(cacheDirectory: root)
+        let source = NetworkMediaSourceConfig(id: "nas-perf", name: "NAS", protocolKind: .smb, host: "nas.local", shareName: "Video")
+
+        // 构造 10 部剧（每部 2 季 × 50 集 = 1000 集）+ 100 部电影 = 1100 个文件
+        var files: [VFSEntry] = []
+        files.reserveCapacity(1100)
+        for showIdx in 1...10 {
+            for s in 1...2 {
+                for ep in 1...50 {
+                    let name = String(format: "Series%02d.S%02dE%02d.1080p.HEVC.mkv", showIdx, s, ep)
+                    files.append(VFSEntry(name: name, relativePath: "TV/Series\(showIdx)/S\(s)/\(name)", isDirectory: false, size: 1_000_000_000))
+                }
+            }
+        }
+        for movieIdx in 1...100 {
+            let name = String(format: "Movie%03d.2024.2160p.DV.mkv", movieIdx)
+            files.append(VFSEntry(name: name, relativePath: "Movies/\(name)", isDirectory: false, size: 15_000_000_000))
+        }
+        try await service.rememberGallery(source: source, files: files, replaceAll: true)
+
+        // 模拟冷启动新实例
+        let cold = TMDBMetadataCacheService(cacheDirectory: root)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let titles = await cold.gallery(sources: [source])
+        let galleryElapsed = CFAbsoluteTimeGetCurrent() - t0
+        XCTAssertEqual(titles.count, 110)
+
+        // 验证预计算逻辑集数与零进度 O(1) summarize 快路径
+        let t1 = CFAbsoluteTimeGetCurrent()
+        var totalSeriesUnwatched = 0
+        for title in titles {
+            let summary = NextEpisodeResolver.summarize(for: title, hasAnyProgress: false) { _ in nil }
+            totalSeriesUnwatched += summary.totalUnwatched
+        }
+        let summaryElapsed = CFAbsoluteTimeGetCurrent() - t1
+        XCTAssertEqual(totalSeriesUnwatched, 1000)
+        XCTAssertLessThan(summaryElapsed, 0.05, "Zero-progress summarize across 1100 files must stay O(1): \(summaryElapsed)s")
+        XCTAssertLessThan(galleryElapsed, 2.5, "Cold-launch gallery for 1100 files took too long: \(galleryElapsed)s")
+
+        // 验证二次冷启动命中 gallery-snapshot.json 单文件快照，1100 个文件毫秒级恢复
+        let coldSnapshot = TMDBMetadataCacheService(cacheDirectory: root)
+        let t2 = CFAbsoluteTimeGetCurrent()
+        let snapshotTitles = await coldSnapshot.gallery(sources: [source])
+        let snapshotElapsed = CFAbsoluteTimeGetCurrent() - t2
+        XCTAssertEqual(snapshotTitles.count, 110)
+        XCTAssertLessThan(snapshotElapsed, 0.15, "Snapshot cold-launch gallery for 1100 files took too long: \(snapshotElapsed)s")
+    }
+
+    func testGallerySnapshotColdLaunchHitRelocationAndInvalidation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-snapshot-\(UUID().uuidString)")
+        let relocated = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-snapshot-moved-\(UUID().uuidString)")
+        let defaults = UserDefaults.standard
+        let metaKey = "orbiray.mediaLanguage.metadata"
+        let artKey = "orbiray.mediaLanguage.artwork"
+        let oldMeta = defaults.string(forKey: metaKey)
+        let oldArt = defaults.string(forKey: artKey)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: relocated)
+            defaults.set(oldMeta, forKey: metaKey)
+            defaults.set(oldArt, forKey: artKey)
+        }
+        defaults.set("auto", forKey: metaKey)
+        defaults.set("auto", forKey: artKey)
+
+        let service = TMDBMetadataCacheService(cacheDirectory: root)
+        let source = NetworkMediaSourceConfig(id: "nas-snap", name: "NAS", protocolKind: .smb, host: "nas.local", shareName: "Video")
+        let movie = VFSEntry(name: "Dune.2021.2160p.mkv", relativePath: "Movies/Dune.2021.2160p.mkv", isDirectory: false, size: 10_000)
+        let ep1 = VFSEntry(name: "Orbit.S01E01.mkv", relativePath: "TV/Orbit/S01/Orbit.S01E01.mkv", isDirectory: false, size: 2_000)
+        try await service.rememberGallery(source: source, files: [movie, ep1], replaceAll: true)
+
+        // 手动绑定并写入海报
+        let manualMovie = MetadataSearchCandidate(provider: .manual, remoteId: UUID().uuidString, mediaType: "movie", title: "沙丘", year: "2021")
+        _ = await service.applyCandidate(manualMovie, forFilename: movie.name, apiKey: nil, sourceKey: GalleryTitle.key(source), relativePath: movie.relativePath)
+
+        // 首次调用生成 gallery-snapshot.json
+        let built = await service.gallery(sources: [source])
+        XCTAssertEqual(built.count, 2)
+        let snapshotFile = root.appendingPathComponent("gallery-snapshot.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapshotFile.path), "gallery(sources:) must persist gallery-snapshot.json")
+
+        // 模拟冷启动命中快照
+        let cold = TMDBMetadataCacheService(cacheDirectory: root)
+        let hit = await cold.gallery(sources: [source])
+        XCTAssertEqual(hit, built)
+
+        // 模拟 iOS 重装后沙盒容器 UUID 路径变更：把缓存目录整体搬移到新路径，快照仍命中且路径解析到新容器
+        try FileManager.default.copyItem(at: root, to: relocated)
+        let movedMatches = root.appendingPathExtension("matches.json")
+        if FileManager.default.fileExists(atPath: movedMatches.path) {
+            try FileManager.default.copyItem(at: movedMatches, to: relocated.appendingPathExtension("matches.json"))
+        }
+        defer { try? FileManager.default.removeItem(at: relocated.appendingPathExtension("matches.json")) }
+        let relocatedService = TMDBMetadataCacheService(cacheDirectory: relocated)
+        let relocatedTitles = await relocatedService.gallery(sources: [source])
+        XCTAssertEqual(relocatedTitles.map(\.id), built.map(\.id))
+        XCTAssertEqual(relocatedTitles.first(where: { $0.title == "沙丘" })?.year, "2021")
+
+        // 变更 gallery 索引后快照必须自动失效并反映最新条目
+        try await cold.rememberGallery(source: source, files: [movie], replaceAll: true)
+        let afterRemove = await cold.gallery(sources: [source])
+        XCTAssertEqual(afterRemove.count, 1)
+        XCTAssertEqual(afterRemove.first?.title, "沙丘")
+
+        // 清空缓存后快照同步清除
+        await cold.clearCache()
+        let afterClear = await cold.gallery(sources: [source])
+        XCTAssertTrue(afterClear.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapshotFile.path))
+    }
+
+    func testFastResolveCardInfoUsesCachedSummaryAndPosterOffline() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-fastcard-\(UUID().uuidString)")
+        let defaults = UserDefaults.standard
+        let metaKey = "orbiray.mediaLanguage.metadata"
+        let artKey = "orbiray.mediaLanguage.artwork"
+        let oldMeta = defaults.string(forKey: metaKey)
+        let oldArt = defaults.string(forKey: artKey)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            TMDBStubProtocol.handler = nil
+            defaults.set(oldMeta, forKey: metaKey)
+            defaults.set(oldArt, forKey: artKey)
+        }
+        defaults.set("zh-CN", forKey: metaKey)
+        defaults.set("zh-CN", forKey: artKey)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            let body: String
+            if url.path.contains("/search/movie") {
+                body = #"{"results":[{"id":438631,"title":"沙丘","original_title":"Dune","release_date":"2021-09-15"}]}"#
+            } else if url.path.hasSuffix("/movie/438631") {
+                body = #"{"title":"沙丘","original_title":"Dune","release_date":"2021-09-15","poster_path":"/dune.jpg","backdrop_path":"/dune_bg.jpg"}"#
+            } else if url.path.hasSuffix("/dune.jpg") {
+                body = "DUNE_POSTER_BYTES"
+            } else {
+                body = "HUGE_BACKDROP"
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+
+        let service = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let initial = await service.resolveMetadata(for: "Dune.2021.2160p.mkv", apiKey: "k")
+        XCTAssertEqual(initial?.displayTitle, "沙丘")
+
+        // 断网且新建冷服务实例：resolveCardInfo 应直接走轻量缓存快路径，零网络命中海报、标题、年份与电影归组 ID
+        TMDBStubProtocol.handler = { _ in
+            XCTFail("Fast card path must not hit network for cached movie poster")
+            throw URLError(.notConnectedToInternet)
+        }
+        let cold = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let card = await cold.resolveCardInfo(for: "Dune.2021.2160p.mkv", apiKey: "k")
+        XCTAssertEqual(card.displayTitle, "沙丘")
+        XCTAssertEqual(card.year, "2021")
+        XCTAssertEqual(card.posterData, Data("DUNE_POSTER_BYTES".utf8))
+        XCTAssertEqual(card.mediaIdentity, "movie:tmdb:438631")
+    }
+
+    func testAdaptiveLayoutMetricsCoversFoldableOuterAndInnerScreens() {
+        // 外屏折叠态（常规 iPhone / 折叠屏外屏竖屏）
+        let cover = AdaptiveLayoutMetrics.resolve(width: 393, horizontalSizeClassIsRegular: false)
+        XCTAssertEqual(cover.formFactor, .compact)
+        XCTAssertFalse(cover.usesSplitDetailHero)
+        XCTAssertLessThan(cover.posterTileWidth, 110)
+        XCTAssertLessThan(cover.gridColumnMinimum, 110)
+
+        // 折叠屏内屏展开态（iPhone Fold / Duo ~760pt）
+        let unfolded = AdaptiveLayoutMetrics.resolve(width: 760, horizontalSizeClassIsRegular: true)
+        XCTAssertEqual(unfolded.formFactor, .expanded)
+        XCTAssertTrue(unfolded.usesSplitDetailHero)
+        XCTAssertGreaterThan(unfolded.posterTileWidth, cover.posterTileWidth)
+        XCTAssertGreaterThan(unfolded.gridColumnMinimum, cover.gridColumnMinimum)
+        XCTAssertLessThan(unfolded.heroCardWidth * 2, unfolded.containerWidth)
+
+        // 大屏横屏展开态 / iPad Pro
+        let large = AdaptiveLayoutMetrics.resolve(width: 1180, horizontalSizeClassIsRegular: true)
+        XCTAssertEqual(large.formFactor, .large)
+        XCTAssertTrue(large.usesSplitDetailHero)
+        XCTAssertGreaterThan(large.shelfItemLimit, cover.shelfItemLimit)
+
+        // 普通 iPhone 横屏（例如 iPhone 16 Pro Max 956×440，宽但高较矮）不得误用超大竖向海报尺寸
+        let phoneLandscape = AdaptiveLayoutMetrics.resolve(
+            width: 956,
+            height: 440,
+            horizontalSizeClassIsRegular: true,
+            verticalSizeClassIsCompact: true
+        )
+        XCTAssertEqual(phoneLandscape.formFactor, .expanded)
+        XCTAssertTrue(phoneLandscape.usesSplitDetailHero)
+        XCTAssertLessThan(phoneLandscape.posterTileWidth, unfolded.posterTileWidth)
+
+        // 异常极小/非有限宽度兜底不崩溃
+        let fallback = AdaptiveLayoutMetrics.resolve(width: .nan, horizontalSizeClassIsRegular: false)
+        XCTAssertEqual(fallback.formFactor, .compact)
+        XCTAssertGreaterThan(fallback.heroCardWidth, 200)
+    }
+
+    func testCinemetaSeriesWithTMDBIdLocalizesTitleGenresOverviewAndEpisodesToChinese() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-cinemeta-zh-\(UUID().uuidString)")
+        let defaults = UserDefaults.standard
+        let metaKey = "orbiray.mediaLanguage.metadata"
+        let artKey = "orbiray.mediaLanguage.artwork"
+        let oldMeta = defaults.string(forKey: metaKey)
+        let oldArt = defaults.string(forKey: artKey)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            TMDBStubProtocol.handler = nil
+            defaults.set(oldMeta, forKey: metaKey)
+            defaults.set(oldArt, forKey: artKey)
+        }
+        defaults.set("zh-CN", forKey: metaKey)
+        defaults.set("zh-CN", forKey: artKey)
+
+        // 复现真实 Cinemeta 缓存目录：mediaType == "series", tmdbId == 72645，全英文标题/类型/简介/分集
+        let source = NetworkMediaSourceConfig(id: "nas-tk", name: "NAS", protocolKind: .smb, host: "nas.local", shareName: "Video")
+        let ep1 = VFSEntry(name: "三国演义.S01E01.mkv", relativePath: "TV/三国演义/三国演义.S01E01.mkv", isDirectory: false, size: 1000)
+        let cacheKey = "Cinemeta-tv-tt0108914"
+        let entryDir = root.appendingPathComponent(cacheKey, isDirectory: true)
+        let seasonDir = entryDir.appendingPathComponent("seasons/s1", isDirectory: true)
+        try FileManager.default.createDirectory(at: seasonDir, withIntermediateDirectories: true)
+
+        let metaJSON = """
+        {
+          "tmdbId": 72645,
+          "mediaType": "series",
+          "displayTitle": "The Romance of Three Kingdoms",
+          "year": "1994",
+          "genres": ["Drama", "History", "War"],
+          "overview": "In 2nd century China, chaos reigns.",
+          "cast": [],
+          "episodes": [
+            {"season": 1, "episode": 1, "title": "Oath of the Peach Garden", "overview": "English ep1"}
+          ],
+          "cachedAt": 0,
+          "imdbId": "tt0108914"
+        }
+        """
+        try Data(metaJSON.utf8).write(to: entryDir.appendingPathComponent("meta.json"))
+        try Data("EN_POSTER".utf8).write(to: entryDir.appendingPathComponent("poster.jpg"))
+        let seasonJSON = """
+        {"season": 1, "year": "1994", "overview": "English season overview", "episodes": []}
+        """
+        try Data(seasonJSON.utf8).write(to: seasonDir.appendingPathComponent("season.json"))
+
+        // 写入 Cinemeta 文件夹绑定
+        let sourceKey = GalleryTitle.key(source)
+        let matchesJSON = """
+        {
+          "item-\(TMDBMetadataCacheService.cacheKey(for: TMDBMetadataCacheService.extractSearchQuery(from: ep1.name)))": {
+            "provider": "Cinemeta",
+            "remoteId": "tt0108914",
+            "isTV": true
+          }
+        }
+        """
+        // 直接按默认 cacheKey 测试（更简洁且同时验证普通缓存路径与 series 类型）
+        let defaultKey = TMDBMetadataCacheService.cacheKey(for: TMDBMetadataCacheService.extractSearchQuery(from: ep1.name))
+        let defaultEntryDir = root.appendingPathComponent(defaultKey, isDirectory: true)
+        try FileManager.default.copyItem(at: entryDir, to: defaultEntryDir)
+        _ = matchesJSON
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            let path = url.path
+            let body: String
+            if path.hasSuffix("/tv/72645") {
+                body = #"{"name":"三国演义","original_name":"三国演义","original_language":"zh","overview":"东汉末年，群雄逐鹿。","genres":[{"id":18,"name":"剧情"},{"id":36,"name":"历史"}],"poster_path":"/zh_tk.jpg"}"#
+            } else if path.hasSuffix("/tv/72645/season/1") {
+                body = #"{"air_date":"1994-11-04","overview":"群雄逐鹿第一季","poster_path":"/zh_s1.jpg","episodes":[{"episode_number":1,"name":"桃园三结义","overview":"刘关张桃园结义"}]}"#
+            } else if path.hasSuffix("/zh_tk.jpg") {
+                body = "ZH_POSTER"
+            } else if path.hasSuffix("/zh_s1.jpg") {
+                body = "ZH_S1_POSTER"
+            } else {
+                body = "{}"
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+
+        let service = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        try await service.rememberGallery(source: source, files: [ep1], replaceAll: true)
+        let updated = await service.ensureLocalizedMetadata(
+            for: [source],
+            apiKey: "test-key",
+            targetLanguage: "zh-CN",
+            artworkLanguage: "zh-CN"
+        )
+        XCTAssertGreaterThan(updated, 0)
+
+        let titles = await service.gallery(sources: [source])
+        XCTAssertEqual(titles.first?.title, "三国演义")
+        XCTAssertEqual(titles.first?.genres, ["剧情", "历史"])
+
+        // 打开详情页时应同时把 series 类型的第 1 季分集标题与简介切换为中文
+        let detail = await service.resolveMetadata(
+            for: ep1.name,
+            apiKey: "test-key",
+            folderSeason: 1,
+            sourceKey: sourceKey,
+            relativePath: ep1.relativePath
+        )
+        XCTAssertEqual(detail?.displayTitle, "三国演义")
+        XCTAssertEqual(detail?.genres, ["剧情", "历史"])
+        XCTAssertEqual(detail?.episodes.first(where: { $0.season == 1 && $0.episode == 1 })?.title, "桃园三结义")
+        XCTAssertEqual(detail?.posterData, Data("ZH_S1_POSTER".utf8))
+
+        // 断网冷启动仍保持全中文标题与分集
+        TMDBStubProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        let cold = TMDBMetadataCacheService(cacheDirectory: root, urlSession: session)
+        let offlineDetail = await cold.resolveMetadata(
+            for: ep1.name,
+            apiKey: "test-key",
+            folderSeason: 1,
+            sourceKey: sourceKey,
+            relativePath: ep1.relativePath
+        )
+        XCTAssertEqual(offlineDetail?.displayTitle, "三国演义")
+        XCTAssertEqual(offlineDetail?.episodes.first(where: { $0.season == 1 && $0.episode == 1 })?.title, "桃园三结义")
+    }
 }
