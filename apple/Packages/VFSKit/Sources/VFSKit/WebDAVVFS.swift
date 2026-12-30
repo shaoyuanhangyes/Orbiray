@@ -420,6 +420,65 @@ public actor WebDAVVFS: VFSFileSystem {
         )
     }
 
+    /// 删除 WebDAV 远端文件或目录（HTTP `DELETE`）。
+    public func deleteItem(at relativePath: String, isDirectory: Bool = false) async throws {
+        let targetURL = try resolveURL(for: relativePath, isDirectory: isDirectory)
+        var req = URLRequest(url: targetURL)
+        req.httpMethod = "DELETE"
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid WebDAV DELETE response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw VFSError.permissionDenied("WebDAV 拒绝删除（HTTP \(http.statusCode)）")
+            }
+            if http.statusCode == 404 {
+                throw VFSError.notFound(relativePath)
+            }
+            throw VFSError.connectionFailed("WebDAV DELETE failed (HTTP \(http.statusCode))")
+        }
+    }
+
+    /// 重命名 WebDAV 远端同目录文件或文件夹（HTTP `MOVE` + `Overwrite: F` 防止误覆盖）。
+    public func renameItem(at relativePath: String, to newName: String, isDirectory: Bool = false) async throws -> String {
+        let cleaned = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, !cleaned.contains("/"), !cleaned.contains("\\"), cleaned != ".", cleaned != ".." else {
+            throw VFSError.invalidPath("Invalid WebDAV destination name: \(newName)")
+        }
+        let normalizedRel = try Self.normalizeDAVPath(relativePath)
+        let parentRel = (normalizedRel as NSString).deletingLastPathComponent
+        let newRel = (parentRel.isEmpty || parentRel == ".") ? cleaned : "\(parentRel)/\(cleaned)"
+
+        let srcURL = try resolveURL(for: normalizedRel, isDirectory: isDirectory)
+        let dstURL = try resolveURL(for: newRel, isDirectory: isDirectory)
+
+        var req = URLRequest(url: srcURL)
+        req.httpMethod = "MOVE"
+        req.setValue(dstURL.absoluteString, forHTTPHeaderField: "Destination")
+        req.setValue("F", forHTTPHeaderField: "Overwrite")
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid WebDAV MOVE response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw VFSError.permissionDenied("WebDAV 拒绝重命名（HTTP \(http.statusCode)）")
+            }
+            if http.statusCode == 412 {
+                throw VFSError.invalidPath("目标文件名已存在")
+            }
+            throw VFSError.connectionFailed("WebDAV MOVE failed (HTTP \(http.statusCode))")
+        }
+        return newRel
+    }
+
     // Decode each href segment once. A literal "%20" arrives as "%2520".
     private static func hrefPath(_ href: String) -> String? {
         let raw: String

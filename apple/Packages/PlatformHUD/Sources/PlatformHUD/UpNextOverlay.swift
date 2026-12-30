@@ -1,10 +1,11 @@
 import CorePlayer
 import SwiftUI
 
-/// 三端通用的播完倒计时连播浮层（Up Next）：支持立即播放下一集或随时取消。
+/// 三端通用的播完倒计时连播浮层（Up Next）：支持立即播放下一集、倒计时进度条与随时取消。
 public struct UpNextOverlay: View {
     public let nextTitle: String
     public let secondsRemaining: Int
+    public let totalSeconds: Int
     public let onPlayNow: () -> Void
     public let onCancel: () -> Void
 
@@ -16,13 +17,20 @@ public struct UpNextOverlay: View {
     public init(
         nextTitle: String,
         secondsRemaining: Int,
+        totalSeconds: Int = 8,
         onPlayNow: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.nextTitle = nextTitle
         self.secondsRemaining = secondsRemaining
+        self.totalSeconds = max(1, totalSeconds)
         self.onPlayNow = onPlayNow
         self.onCancel = onCancel
+    }
+
+    private var countdownProgress: Double {
+        let clamped = max(0, min(secondsRemaining, totalSeconds))
+        return 1.0 - (Double(clamped) / Double(totalSeconds))
     }
 
     public var body: some View {
@@ -40,6 +48,18 @@ public struct UpNextOverlay: View {
                 .font(.headline)
                 .foregroundStyle(.white)
                 .lineLimit(2)
+
+            GeometryReader { geo in
+                Capsule()
+                    .fill(.white.opacity(0.2))
+                    .overlay(alignment: .leading) {
+                        Capsule()
+                            .fill(.white)
+                            .frame(width: max(0, geo.size.width * countdownProgress))
+                            .animation(.linear(duration: 0.9), value: secondsRemaining)
+                    }
+            }
+            .frame(height: 3)
 
             HStack(spacing: 12) {
                 Button(action: onPlayNow) {

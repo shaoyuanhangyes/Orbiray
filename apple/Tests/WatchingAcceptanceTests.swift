@@ -292,4 +292,116 @@ final class WatchingAcceptanceTests: XCTestCase {
         XCTAssertEqual(trimmed.progress["current"]?.seconds, 30)
         XCTAssertEqual(trimmed.titleFlags["series"]?.bookmarked, true)
     }
+
+    func testClearContinueWatchingPreservesWatchedHistoryAndTracksPerSeasonWatchedCards() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-audit-watch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = AppRuntimeEnvironment(profileDirectory: root, useIsolatedFileTokenStore: true, initialMediaDirectory: root)
+        let app = OrbirayAppState(runtimeEnvironment: env, skipAutoBootstrap: true)
+        let source = NetworkMediaSourceConfig(name: "NAS", protocolKind: .webdav, host: "nas.invalid")
+        try await app.networkSourceStore.upsert(source)
+        await app.reloadNetworkSources()
+
+        let ep1 = VFSEntry(name: "Starlight.S01E01.mkv", relativePath: "Starlight/Starlight.S01E01.mkv", isDirectory: false, size: 100)
+        let ep2 = VFSEntry(name: "Starlight.S01E02.mkv", relativePath: "Starlight/Starlight.S01E02.mkv", isDirectory: false, size: 100)
+        let s2ep1 = VFSEntry(name: "Starlight.S02E01.mkv", relativePath: "Starlight/Starlight.S02E01.mkv", isDirectory: false, size: 100)
+        let movieFile = VFSEntry(name: "Arrival.2016.mkv", relativePath: "Movies/Arrival.2016.mkv", isDirectory: false, size: 100)
+        try await app.tmdbMetadataCache.rememberGallery(source: source, files: [ep1, ep2, s2ep1, movieFile], replaceAll: true)
+        await app.refreshGallery()
+
+        let series = try XCTUnwrap(app.galleryTitles.first(where: \.isSeries))
+        let movie = try XCTUnwrap(app.galleryTitles.first(where: { !$0.isSeries }))
+
+        // Unwatched movie must NOT be marked watched
+        XCTAssertFalse(app.watchedTitleIDs.contains(movie.id))
+        XCTAssertFalse(app.watchedCardIDs.contains(movie.id))
+        app.setTitleWatched(true, title: movie)
+        XCTAssertTrue(app.watchedTitleIDs.contains(movie.id))
+        XCTAssertTrue(app.watchedCardIDs.contains(movie.id))
+
+        // Watch S01E01 fully, S01E02 halfway -> series is in Continue Watching
+        app.setEpisodeWatched(true, sourceKey: series.sourceKey, entry: ep1)
+        let ep2ID = app.playbackID(series.sourceKey, ep2)
+        await app.savePlaybackProgress(itemId: ep2ID, positionSec: 40, durationSec: 100, selectedAudioTrack: nil, selectedSubTrack: nil)
+        XCTAssertNotNil(app.watching[series.id])
+
+        // Removing from Continue Watching must preserve S01E01 watched history!
+        app.clearTitleFromContinueWatching(series)
+        XCTAssertNil(app.watching[series.id])
+        XCTAssertTrue(app.isEpisodeWatched(sourceKey: series.sourceKey, entry: ep1), "Clearing Continue Watching must never wipe already-watched episodes")
+        XCTAssertNil(app.entryProgressSnapshot(sourceKey: series.sourceKey, entry: ep2))
+
+        // Per-season watchedCardIDs: mark S1 watched while S2 stays unwatched
+        app.setSeasonWatched(true, title: series, season: 1)
+        XCTAssertTrue(app.watchedCardIDs.contains("\(series.id)#s1"))
+        XCTAssertFalse(app.watchedCardIDs.contains("\(series.id)#s2"))
+        XCTAssertFalse(app.watchedTitleIDs.contains(series.id))
+    }
+
+    func testFlatMovieFolderManualMatchDoesNotHijackSiblingMovie() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-flat-movie-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = AppRuntimeEnvironment(profileDirectory: root, useIsolatedFileTokenStore: true, initialMediaDirectory: root)
+        let app = OrbirayAppState(runtimeEnvironment: env, skipAutoBootstrap: true)
+        let source = NetworkMediaSourceConfig(name: "NAS", protocolKind: .webdav, host: "nas.invalid")
+        try await app.networkSourceStore.upsert(source)
+        await app.reloadNetworkSources()
+
+        let tenet = VFSEntry(name: "Tenet.2020.mkv", relativePath: "Movies/Tenet.2020.mkv", isDirectory: false, size: 100)
+        let inception = VFSEntry(name: "Inception.2010.mkv", relativePath: "Movies/Inception.2010.mkv", isDirectory: false, size: 100)
+        try await app.tmdbMetadataCache.rememberGallery(source: source, files: [tenet, inception], replaceAll: true)
+        await app.refreshGallery()
+        XCTAssertEqual(app.galleryTitles.count, 2)
+
+        let tenetTitle = try XCTUnwrap(app.galleryTitles.first(where: { $0.title.localizedCaseInsensitiveContains("Tenet") }))
+        let manualTenet = MetadataSearchCandidate(
+            provider: .manual,
+            remoteId: UUID().uuidString,
+            mediaType: "movie",
+            title: "信条",
+            year: "2020"
+        )
+        _ = await app.applyMetadataCandidate(manualTenet, forGalleryTitle: tenetTitle, entry: tenet)
+
+        // Flat sibling movie in the exact same "Movies" folder must NOT be hijacked into "信条"
+        XCTAssertEqual(app.galleryTitles.count, 2, "Manual match on one movie in a flat Movies/ folder must not merge sibling movies")
+        XCTAssertTrue(app.galleryTitles.contains(where: { $0.title == "信条" }))
+        XCTAssertTrue(app.galleryTitles.contains(where: { $0.title.localizedCaseInsensitiveContains("Inception") }))
+    }
+
+    func testClearContinueWatchingHidesSeasonCardPreservesCompletedSiblingAndResumesOnNewWatch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-cw-dismiss-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = AppRuntimeEnvironment(profileDirectory: root, useIsolatedFileTokenStore: true, initialMediaDirectory: root)
+        let app = OrbirayAppState(runtimeEnvironment: env, skipAutoBootstrap: true)
+        let source = NetworkMediaSourceConfig(name: "NAS", protocolKind: .webdav, host: "nas.invalid")
+        try await app.networkSourceStore.upsert(source)
+        await app.reloadNetworkSources()
+
+        let ep1v4k = VFSEntry(name: "Orbit.S01E01.2160p.mkv", relativePath: "Orbit/Orbit.S01E01.2160p.mkv", isDirectory: false, size: 400)
+        let ep1v1080 = VFSEntry(name: "Orbit.S01E01.1080p.mkv", relativePath: "Orbit/Orbit.S01E01.1080p.mkv", isDirectory: false, size: 100)
+        let ep2 = VFSEntry(name: "Orbit.S01E02.2160p.mkv", relativePath: "Orbit/Orbit.S01E02.2160p.mkv", isDirectory: false, size: 400)
+        try await app.tmdbMetadataCache.rememberGallery(source: source, files: [ep1v4k, ep1v1080, ep2], replaceAll: true)
+        await app.refreshGallery()
+
+        let series = try XCTUnwrap(app.galleryTitles.first)
+        // Complete 4K version of E01, then start rewatching 1080p version halfway
+        app.setEpisodeWatched(true, sourceKey: series.sourceKey, entry: ep1v4k)
+        let ep1v1080ID = app.playbackID(series.sourceKey, ep1v1080)
+        await app.savePlaybackProgress(itemId: ep1v1080ID, positionSec: 40, durationSec: 100, selectedAudioTrack: nil, selectedSubTrack: nil)
+        XCTAssertNotNil(app.watching[series.id])
+        XCTAssertNotNil(app.cardWatching["\(series.id)#s1"])
+
+        // Dismiss from Continue Watching: hides BOTH title and season card progress AND preserves 4K E01 watched status
+        app.clearTitleFromContinueWatching(series)
+        XCTAssertNil(app.watching[series.id])
+        XCTAssertNil(app.cardWatching["\(series.id)#s1"], "Dismissed series must also clear per-season cardWatching progress")
+        XCTAssertTrue(app.isEpisodeWatched(sourceKey: series.sourceKey, entry: ep1v4k), "Clearing unfinished alternate-version rewatch must keep completed sibling watched")
+
+        // Watching E02 later clears the dismissal watermark so Continue Watching reappears
+        let ep2ID = app.playbackID(series.sourceKey, ep2)
+        await app.savePlaybackProgress(itemId: ep2ID, positionSec: 25, durationSec: 100, selectedAudioTrack: nil, selectedSubTrack: nil)
+        XCTAssertNotNil(app.watching[series.id])
+        XCTAssertNotNil(app.cardWatching["\(series.id)#s1"])
+    }
 }

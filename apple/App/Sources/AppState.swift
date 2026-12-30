@@ -103,8 +103,22 @@ public final class OrbirayAppState: ObservableObject {
             if iCloudSyncEnabled {
                 Task { await syncWithICloud() }
             } else {
+                debouncedICloudPushTask?.cancel()
+                debouncedICloudPushTask = nil
                 syncStatusMessage = uiText("iCloud 同步已关闭。", "iCloud sync is off.")
             }
+        }
+    }
+
+    /// 退后台或退出前立即落盘挂起的心跳进度与防抖 iCloud 推送，避免丢失最后几秒观看记录；无脏数据时跳过冗余写盘。
+    public func flushPendingPersistenceAndSync() {
+        if hasPendingProgressDiskWrite {
+            persistProgressToDisk(syncMirror: true, asyncBackground: false)
+        }
+        if debouncedICloudPushTask != nil {
+            debouncedICloudPushTask?.cancel()
+            debouncedICloudPushTask = nil
+            scheduleICloudPushIfEnabled(immediate: true)
         }
     }
 
@@ -144,6 +158,7 @@ public final class OrbirayAppState: ObservableObject {
     @Published public private(set) var offlineStorageSummary: String = ""
 
     @Published public var libraryErrorMessage: String?
+    @Published public var lastPlaybackErrorMessage: String?
 
     @Published public private(set) var sourceRows: [MediaSourceRowViewModel] = []
     @Published public private(set) var networkSources: [NetworkMediaSourceConfig] = []
@@ -212,6 +227,7 @@ public final class OrbirayAppState: ObservableObject {
     @Published public var pendingSwitchToSourcesSidebar: Bool = false
 
     @Published public var currentBrowserPath: String = ""
+    @Published public private(set) var browserBreadcrumbs: [(title: String, path: String)] = []
     @Published public var browserEntries: [VFSEntry] = []
     @Published public var isLoadingBrowser: Bool = false
     @Published public var browserErrorMessage: String?
@@ -453,6 +469,13 @@ public final class OrbirayAppState: ObservableObject {
         }
     }
 
+    deinit {
+        if let observer = iCloudObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        scopedFolder?.stopAccessingSecurityScopedResource()
+    }
+
     private let device = "local-device"
     private var localSources: [NetworkMediaSourceConfig] = []
     private var hasLoadedLocalSources = false
@@ -468,9 +491,64 @@ public final class OrbirayAppState: ObservableObject {
     @Published public private(set) var cardWatching: [String: Double] = [:]
     @Published public private(set) var unwatchedCounts: [String: Int] = [:]
     @Published public private(set) var seasonUnwatchedCounts: [String: Int] = [:]
+    @Published public private(set) var watchingUpdatedAt: [String: Date] = [:]
+    @Published public private(set) var watchingEpisodeCaption: [String: String] = [:]
+    @Published public private(set) var watchedTitleIDs: Set<String> = []
+    /// 卡片维度已看集合：电影使用 `title.id`，剧集按季使用 `"\(title.id)#s\(season)"`。
+    @Published public private(set) var watchedCardIDs: Set<String> = []
+    /// 每次播放进度/已看状态变动递增，驱动本地与远端文件浏览器及详情页实时刷新。
+    @Published public private(set) var progressVersion: UInt64 = 0
     @Published public private(set) var bookmarkedTitleIDs: Set<String> = []
     @Published public private(set) var favoritedTitleIDs: Set<String> = []
+    @Published public private(set) var onlineSubtitleCacheSummary: String = ""
     public static let completionThreshold: Double = 0.90
+
+    /// O(1) 主线程快速索引，避免 15s 心跳与 SwiftUI 卡片渲染期间对全库线性扫描和重复 SHA256。
+    private var titleBySourceAndPath: [String: GalleryTitle] = [:]
+    private var playbackIDCache: [String: String] = [:]
+    private var debouncedICloudPushTask: Task<Void, Never>?
+    private var isApplyingCachedICloudPayload = false
+    private var companionSubtitleTasks: [String: Task<Void, Never>] = [:]
+    private final class LockedProgressWriteGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+
+        func next() -> UInt64 {
+            lock.lock()
+            generation &+= 1
+            let gen = generation
+            lock.unlock()
+            return gen
+        }
+
+        func isCurrent(_ gen: UInt64) -> Bool {
+            lock.lock()
+            let current = (generation == gen)
+            lock.unlock()
+            return current
+        }
+    }
+
+    private let progressWriteQueue = DispatchQueue(label: "com.orbiray.progress-disk", qos: .utility)
+    private let progressWriteGate = LockedProgressWriteGate()
+    private var hasPendingProgressDiskWrite = false
+
+    private func rebuildGalleryLookupIndexes() {
+        var map: [String: GalleryTitle] = Dictionary(minimumCapacity: galleryTitles.count * 2)
+        var freshPlaybackIDs: [String: String] = Dictionary(minimumCapacity: galleryTitles.count * 2)
+        for title in galleryTitles {
+            for files in title.seasons.values {
+                for file in files {
+                    let composite = "\(title.sourceKey)\0\(file.relativePath)"
+                    map[composite] = title
+                    freshPlaybackIDs[composite] = playbackIDCache[composite]
+                        ?? Self.computePlaybackID(title.sourceKey, relativePath: file.relativePath)
+                }
+            }
+        }
+        titleBySourceAndPath = map
+        playbackIDCache = freshPlaybackIDs
+    }
 
     private func isCompleted(_ position: EpisodeProgressSnapshot) -> Bool {
         position.isCompleted(threshold: Self.completionThreshold)
@@ -510,11 +588,33 @@ public final class OrbirayAppState: ObservableObject {
         _ = mirror.save(snapshot)
     }
 
-    private func persistProgressToDisk(syncMirror: Bool = true) {
-        do {
-            try FileManager.default.createDirectory(at: progressURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(progress).write(to: progressURL, options: .atomic)
-        } catch {
+    private func persistProgressToDisk(syncMirror: Bool = true, asyncBackground: Bool = false) {
+        let snapshot = progress
+        let url = progressURL
+        let gate = progressWriteGate
+        let gen = gate.next()
+        if asyncBackground {
+            hasPendingProgressDiskWrite = true
+            progressWriteQueue.async {
+                guard gate.isCurrent(gen) else { return }
+                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if let encoded = try? JSONEncoder().encode(snapshot), gate.isCurrent(gen) {
+                    try? encoded.write(to: url, options: .atomic)
+                }
+            }
+            return
+        }
+        hasPendingProgressDiskWrite = false
+        var writeError: Error?
+        progressWriteQueue.sync {
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+            } catch {
+                writeError = error
+            }
+        }
+        if writeError != nil {
             libraryErrorMessage = uiText("无法保存本机播放进度")
         }
         if syncMirror { updatePersistentMirrorIfNeeded() }
@@ -546,6 +646,10 @@ public final class OrbirayAppState: ObservableObject {
         var perCardWatching = [String: Double]()
         var unwatched = [String: Int]()
         var perSeasonUnwatched = [String: Int]()
+        var updatedDates = [String: Date]()
+        var captions = [String: String]()
+        var watchedTitles = Set<String>()
+        var watchedCards = Set<String>()
         let hasGlobalProgress = !progress.isEmpty
         for title in galleryTitles {
             // 先用零正则快路径探测该片是否有任何观看记录；无记录的剧集 O(1) 读取预计算逻辑集数，避免主线程重复正则与排序。
@@ -565,21 +669,70 @@ public final class OrbirayAppState: ObservableObject {
                 hasAnyProgress: !progressByPath.isEmpty,
                 progress: { file in progressByPath[file.relativePath] }
             )
+            let dismissedAt = titleFlags[title.id]?.continueWatchingDismissedAt
+            let isDismissed: Bool = {
+                guard let dismissedAt, let lastUpdated = summary.overall?.lastUpdated else { return false }
+                return lastUpdated <= dismissedAt
+            }()
             if title.isSeries {
                 for (seasonNum, count) in summary.perSeasonUnwatched {
                     perSeasonUnwatched["\(title.id)#s\(seasonNum)"] = count
                 }
-                for (seasonNum, fraction) in summary.perSeasonWatching {
-                    perCardWatching["\(title.id)#s\(seasonNum)"] = fraction
+                if !isDismissed {
+                    for (seasonNum, fraction) in summary.perSeasonWatching {
+                        perCardWatching["\(title.id)#s\(seasonNum)"] = fraction
+                    }
+                }
+                for seasonNum in summary.watchedSeasons {
+                    watchedCards.insert("\(title.id)#s\(seasonNum)")
                 }
                 if summary.totalUnwatched > 0 {
                     unwatched[title.id] = summary.totalUnwatched
                 }
+            } else if summary.isWatched {
+                watchedCards.insert(title.id)
             }
-            if let recommendation = summary.overall,
+            if summary.isWatched {
+                watchedTitles.insert(title.id)
+            }
+            if !isDismissed,
+               let recommendation = summary.overall,
                recommendation.isContinueWatching,
                let fraction = recommendation.progressFraction {
                 values[title.id] = fraction
+                if let lastUpdated = recommendation.lastUpdated {
+                    updatedDates[title.id] = lastUpdated
+                    if title.isSeries {
+                        updatedDates["\(title.id)#s\(recommendation.season)"] = lastUpdated
+                    }
+                }
+                let recSnap = progressByPath[recommendation.entry.relativePath]
+                let remainingMinutes: Int? = {
+                    guard let recSnap, recSnap.duration > 0, !recSnap.isCompleted(threshold: Self.completionThreshold) else { return nil }
+                    let rem = max(0, recSnap.duration - recSnap.seconds)
+                    return rem >= 60 ? Int((rem / 60.0).rounded()) : (rem > 5 ? 1 : nil)
+                }()
+                let epTag: String? = {
+                    guard title.isSeries else { return nil }
+                    if let se = VideoFilenameMetadataParser.extractSeasonEpisode(from: recommendation.entry) {
+                        return String(format: "S%02dE%02d", se.season, se.episode)
+                    }
+                    return GalleryTitle.seasonLabel(recommendation.season)
+                }()
+                var captionParts: [String] = []
+                if let epTag { captionParts.append(epTag) }
+                if let mins = remainingMinutes {
+                    captionParts.append(uiText("剩余 \(mins) 分钟", "\(mins)m left"))
+                } else if title.isSeries {
+                    captionParts.append(uiText("下一集", "Next Episode"))
+                }
+                if !captionParts.isEmpty {
+                    let cap = captionParts.joined(separator: " · ")
+                    captions[title.id] = cap
+                    if title.isSeries {
+                        captions["\(title.id)#s\(recommendation.season)"] = cap
+                    }
+                }
                 if title.isSeries {
                     activeSeasons[title.id] = recommendation.season
                 } else {
@@ -592,6 +745,22 @@ public final class OrbirayAppState: ObservableObject {
         if cardWatching != perCardWatching { cardWatching = perCardWatching }
         if unwatchedCounts != unwatched { unwatchedCounts = unwatched }
         if seasonUnwatchedCounts != perSeasonUnwatched { seasonUnwatchedCounts = perSeasonUnwatched }
+        if watchingUpdatedAt != updatedDates { watchingUpdatedAt = updatedDates }
+        if watchingEpisodeCaption != captions { watchingEpisodeCaption = captions }
+        if watchedTitleIDs != watchedTitles { watchedTitleIDs = watchedTitles }
+        if watchedCardIDs != watchedCards { watchedCardIDs = watchedCards }
+        publishEcosystemSnapshots()
+    }
+
+    private func publishEcosystemSnapshots() {
+        OrbiraySharedSnapshotStore.shared.updateSnapshot(
+            titles: galleryTitles,
+            watching: watching,
+            watchingUpdatedAt: watchingUpdatedAt,
+            watchingCaptions: watchingEpisodeCaption,
+            watchingSeasons: watchingSeasons
+        )
+        OrbiraySpotlightIndexer.shared.indexTitles(galleryTitles)
     }
     private var progressURL: URL { runtimeEnvironment.profileDirectory.appendingPathComponent("local-progress.json") }
     private var titleFlagsURL: URL { runtimeEnvironment.profileDirectory.appendingPathComponent("title-flags.json") }
@@ -634,6 +803,7 @@ public final class OrbirayAppState: ObservableObject {
         }
         await refreshMetadataCacheSummary()
         await refreshOfflineDownloads()
+        await refreshOnlineSubtitleCacheSummary()
         refreshSavedOpenSubtitlesKeyStatus()
         if iCloudSyncEnabled {
             await syncWithICloud()
@@ -648,7 +818,7 @@ public final class OrbirayAppState: ObservableObject {
         for title in galleryTitles where title.poster == nil {
             guard !Task.isCancelled else { return }
             if let first = title.seasonNumbers.first, let file = title.seasons[first]?.first,
-               await tmdbMetadataCache.repairIndexedPoster(for: file, apiKey: currentTMDBAPIKey()) {
+               await tmdbMetadataCache.repairIndexedPoster(for: file, apiKey: currentTMDBAPIKey(), sourceKey: title.sourceKey) {
                 await refreshGallery()
             }
         }
@@ -694,10 +864,20 @@ public final class OrbirayAppState: ObservableObject {
 
     public func deleteSource(sourceId: String) async {
         cancelScan(sourceId)
+        if browsingFolder?.id == sourceId {
+            closeFolder()
+        }
         lastScannedFingerprints.removeValue(forKey: sourceId)
         persistScanFingerprints()
         await bindingStore.unbind(userId: device, sourceId: sourceId)
         await refreshSources()
+        if allSources.isEmpty {
+            localizationTask?.cancel()
+            localizationTask = nil
+            activeLocalizationSignature = nil
+            pendingTrailingBackfill = false
+            localizationGeneration &+= 1
+        }
         await refreshGallery()
     }
 
@@ -705,7 +885,8 @@ public final class OrbirayAppState: ObservableObject {
 
     /// 查找与指定条目属于同一片/同一集且允许共享进度的兼容版本（如 4K 与 1080p 共享；导演剪辑版与院线版或 Part1/Part2 独立）。
     private func progressCompatibleVersions(sourceKey: String, entry: VFSEntry) -> [VFSEntry] {
-        guard let title = galleryTitles.first(where: { candidate in
+        let composite = "\(sourceKey)\0\(entry.relativePath)"
+        guard let title = titleBySourceAndPath[composite] ?? galleryTitles.first(where: { candidate in
             candidate.sourceKey == sourceKey && candidate.seasons.values.joined().contains(where: { $0.relativePath == entry.relativePath })
         }) else {
             return [entry]
@@ -729,6 +910,13 @@ public final class OrbirayAppState: ObservableObject {
         return best
     }
 
+    public func entryProgressSnapshot(sourceKey: String, entry: VFSEntry) -> EpisodeProgressSnapshot? {
+        guard let snap = effectiveProgressSnapshot(sourceKey: sourceKey, entry: entry), !snap.isDeleted else {
+            return nil
+        }
+        return snap
+    }
+
     public func isEpisodeWatched(sourceKey: String, entry: VFSEntry) -> Bool {
         guard let rec = effectiveProgressSnapshot(sourceKey: sourceKey, entry: entry) else { return false }
         return isCompleted(rec)
@@ -747,16 +935,119 @@ public final class OrbirayAppState: ObservableObject {
                 progress[id] = EpisodeProgressSnapshot.cleared(at: now)
             }
         }
+        progressVersion &+= 1
         updateWatching()
         persistProgressToDisk()
-        scheduleICloudPushIfEnabled()
+        scheduleICloudPushIfEnabled(immediate: true)
         if mediaServerSyncEnabled {
-            Task { await syncPlayedStateToMediaServer(watched: watched, sourceKey: sourceKey, relativePath: entry.relativePath) }
+            let uniquePaths = Array(Set(targets.map(\.relativePath)))
+            Task {
+                for relPath in uniquePaths {
+                    await syncPlayedStateToMediaServer(watched: watched, sourceKey: sourceKey, relativePath: relPath)
+                }
+            }
         }
     }
 
+    /// 将整季所有剧集一键标为已看或未看（Infuse 标准交互）。
+    public func setSeasonWatched(_ watched: Bool, title: GalleryTitle, season: Int) {
+        let files = title.seasons[season] ?? []
+        guard !files.isEmpty else { return }
+        let now = Date()
+        for entry in files {
+            let id = playbackID(title.sourceKey, entry)
+            if watched {
+                let dur = max(progress[id]?.duration ?? 0, 1)
+                progress[id] = EpisodeProgressSnapshot(seconds: dur, duration: dur, updated: now, isDeleted: false)
+            } else {
+                progress[id] = EpisodeProgressSnapshot.cleared(at: now)
+            }
+        }
+        progressVersion &+= 1
+        updateWatching()
+        persistProgressToDisk()
+        scheduleICloudPushIfEnabled(immediate: true)
+        if mediaServerSyncEnabled {
+            let uniquePaths = Array(Set(files.map(\.relativePath)))
+            let sourceKey = title.sourceKey
+            Task {
+                for relPath in uniquePaths {
+                    await syncPlayedStateToMediaServer(watched: watched, sourceKey: sourceKey, relativePath: relPath)
+                }
+            }
+        }
+    }
+
+    /// 将整部电影或整部剧集一键标为已看或未看。
+    public func setTitleWatched(_ watched: Bool, title: GalleryTitle) {
+        let now = Date()
+        var allPaths: [String] = []
+        for files in title.seasons.values {
+            for entry in files {
+                allPaths.append(entry.relativePath)
+                let id = playbackID(title.sourceKey, entry)
+                if watched {
+                    let dur = max(progress[id]?.duration ?? 0, 1)
+                    progress[id] = EpisodeProgressSnapshot(seconds: dur, duration: dur, updated: now, isDeleted: false)
+                } else {
+                    progress[id] = EpisodeProgressSnapshot.cleared(at: now)
+                }
+            }
+        }
+        progressVersion &+= 1
+        updateWatching()
+        persistProgressToDisk()
+        scheduleICloudPushIfEnabled(immediate: true)
+        if mediaServerSyncEnabled {
+            let sourceKey = title.sourceKey
+            let uniquePaths = Array(Set(allPaths))
+            Task {
+                for relPath in uniquePaths {
+                    await syncPlayedStateToMediaServer(watched: watched, sourceKey: sourceKey, relativePath: relPath)
+                }
+            }
+        }
+    }
+
+    /// 从「继续观看」中移除：仅清除尚未看完的进行中残余进度，绝不抹除已完成剧集或同槽位已看完版本的已看历史，并记录隐藏时间戳抑制旧完播续推。
+    public func clearTitleFromContinueWatching(_ title: GalleryTitle) {
+        let now = Date()
+        var progressMutated = false
+        for files in title.seasons.values {
+            for file in files {
+                let id = playbackID(title.sourceKey, file)
+                if let snap = progress[id], snap.hasActiveProgress, !isCompleted(snap) {
+                    // 若共享进度兼容版本中已有已完成记录，直接移除本条未完成重看记录（绝不写入覆盖性的 isDeleted 墓碑抹除已完成历史）。
+                    let hasCompletedSibling = progressCompatibleVersions(sourceKey: title.sourceKey, entry: file).contains { sibling in
+                        guard sibling.relativePath != file.relativePath else { return false }
+                        guard let sibSnap = progress[playbackID(title.sourceKey, sibling)] else { return false }
+                        return isCompleted(sibSnap)
+                    }
+                    if hasCompletedSibling {
+                        progress.removeValue(forKey: id)
+                    } else {
+                        progress[id] = EpisodeProgressSnapshot.cleared(at: now)
+                    }
+                    progressMutated = true
+                }
+            }
+        }
+        var flags = titleFlags[title.id] ?? TitleUserFlags()
+        flags.continueWatchingDismissedAt = now
+        flags.updated = now
+        titleFlags[title.id] = flags
+        persistTitleFlagsToDisk()
+        if progressMutated {
+            progressVersion &+= 1
+            persistProgressToDisk()
+        }
+        updateWatching()
+        scheduleICloudPushIfEnabled(immediate: true)
+    }
+
     public func galleryTitleID(sourceKey: String, entry: VFSEntry) -> String {
-        if let matched = galleryTitles.first(where: { title in
+        let composite = "\(sourceKey)\0\(entry.relativePath)"
+        if let matched = titleBySourceAndPath[composite] ?? galleryTitles.first(where: { title in
             title.sourceKey == sourceKey && title.seasons.values.joined().contains(where: { $0.relativePath == entry.relativePath })
         }) {
             return matched.id
@@ -799,11 +1090,25 @@ public final class OrbirayAppState: ObservableObject {
     }
 
     public func savePlaybackPreference(_ preference: PlaybackTrackPreference, for itemId: String) {
+        if let existing = trackPreferences[itemId],
+           existing.audioTrackId == preference.audioTrackId,
+           existing.audioLanguage == preference.audioLanguage,
+           existing.audioTitle == preference.audioTitle,
+           existing.subtitleDisabled == preference.subtitleDisabled,
+           existing.subtitleTrackId == preference.subtitleTrackId,
+           existing.subtitleLanguage == preference.subtitleLanguage,
+           existing.subtitleTitle == preference.subtitleTitle,
+           existing.playbackRate == preference.playbackRate,
+           existing.subtitleDelay == preference.subtitleDelay,
+           existing.audioDelay == preference.audioDelay {
+            // 偏好核心字段无变化时跳过写盘与立即 iCloud 推送，避免每 15s 播放心跳绕过防抖。
+            return
+        }
         var updated = preference
         updated.updated = Date()
         trackPreferences[itemId] = updated
         persistTrackPreferencesToDisk()
-        scheduleICloudPushIfEnabled()
+        scheduleICloudPushIfEnabled(immediate: false)
     }
 
     public func savePlaybackProgress(itemId: String, positionSec: Double, durationSec: Double,
@@ -833,13 +1138,24 @@ public final class OrbirayAppState: ObservableObject {
         if isStopped, let sourceKey, let relativePath {
             activeMediaServerPlayItems.remove("\(sourceKey)\0\(relativePath)")
         }
+        let now = Date()
         if positionSec <= 0 {
-            progress[itemId] = EpisodeProgressSnapshot.cleared(at: Date())
+            progress[itemId] = EpisodeProgressSnapshot.cleared(at: now)
         } else if positionSec >= durationSec * Self.completionThreshold {
             // 播完后保留完成记录（夹紧到 durationSec），避免重新变成未看或回退第一集。
-            progress[itemId] = EpisodeProgressSnapshot(seconds: durationSec, duration: durationSec, updated: Date(), isDeleted: false)
+            progress[itemId] = EpisodeProgressSnapshot(seconds: durationSec, duration: durationSec, updated: now, isDeleted: false)
         } else {
-            progress[itemId] = EpisodeProgressSnapshot(seconds: positionSec, duration: durationSec, updated: Date(), isDeleted: false)
+            progress[itemId] = EpisodeProgressSnapshot(seconds: positionSec, duration: durationSec, updated: now, isDeleted: false)
+        }
+        // 产生新的有效观看进度时，清除可能因时钟偏移或刚移出导致的过时隐藏时间戳，确保影片正常浮出到「继续观看」。
+        if positionSec > 0, let sourceKey, let relativePath,
+           let matchedTitle = titleBySourceAndPath["\(sourceKey)\0\(relativePath)"],
+           var flags = titleFlags[matchedTitle.id],
+           flags.continueWatchingDismissedAt != nil {
+            flags.continueWatchingDismissedAt = nil
+            flags.updated = now
+            titleFlags[matchedTitle.id] = flags
+            persistTitleFlagsToDisk(syncMirror: false)
         }
         if selectedAudioTrack != nil || selectedSubTrack != nil {
             var pref = trackPreferences[itemId] ?? PlaybackTrackPreference()
@@ -857,9 +1173,11 @@ public final class OrbirayAppState: ObservableObject {
             trackPreferences[itemId] = pref
             persistTrackPreferencesToDisk()
         }
+        progressVersion &+= 1
         updateWatching()
-        persistProgressToDisk()
-        scheduleICloudPushIfEnabled()
+        let isLiveHeartbeat = !isPaused && !isStopped
+        persistProgressToDisk(syncMirror: !isLiveHeartbeat, asyncBackground: isLiveHeartbeat)
+        scheduleICloudPushIfEnabled(immediate: !isLiveHeartbeat)
         if mediaServerSyncEnabled, let sourceKey, let relativePath {
             await syncProgressToMediaServer(
                 sourceKey: sourceKey,
@@ -874,8 +1192,8 @@ public final class OrbirayAppState: ObservableObject {
 
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
-    public func playbackID(_ key: String, _ entry: VFSEntry) -> String {
-        let digest = SHA256.hash(data: Data((key + "\0" + entry.relativePath).utf8))
+    private static func computePlaybackID(_ key: String, relativePath: String) -> String {
+        let digest = SHA256.hash(data: Data((key + "\0" + relativePath).utf8))
         var bytes: [UInt8] = []
         bytes.reserveCapacity(64)
         for byte in digest {
@@ -885,9 +1203,19 @@ public final class OrbirayAppState: ObservableObject {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    private func resumed(_ request: PlaybackLaunchRequest, key: String, entry: VFSEntry) -> PlaybackLaunchRequest {
+    public func playbackID(_ key: String, _ entry: VFSEntry) -> String {
+        let composite = "\(key)\0\(entry.relativePath)"
+        if let cached = playbackIDCache[composite] {
+            return cached
+        }
+        let computed = Self.computePlaybackID(key, relativePath: entry.relativePath)
+        playbackIDCache[composite] = computed
+        return computed
+    }
+
+    private func resumed(_ request: PlaybackLaunchRequest, key: String, entry: VFSEntry, startFromBeginning: Bool = false) -> PlaybackLaunchRequest {
         let id = playbackID(key, entry)
-        let saved = effectiveProgressSnapshot(sourceKey: key, entry: entry)
+        let saved = startFromBeginning ? nil : effectiveProgressSnapshot(sourceKey: key, entry: entry)
         // 已完成或已清除记录的影片不从片尾续播，从 0 重新开始。
         let startPosition: Double
         if let saved, saved.hasActiveProgress, !isCompleted(saved) {
@@ -895,9 +1223,10 @@ public final class OrbirayAppState: ObservableObject {
         } else {
             startPosition = 0
         }
-        let artworkURL = galleryTitles.first(where: { title in
+        let composite = "\(key)\0\(entry.relativePath)"
+        let artworkURL = (titleBySourceAndPath[composite] ?? galleryTitles.first(where: { title in
             title.sourceKey == key && title.seasons.values.joined().contains(where: { $0.relativePath == entry.relativePath })
-        })?.poster
+        }))?.poster
         return PlaybackLaunchRequest(
             url: request.url,
             title: request.title,
@@ -1398,6 +1727,7 @@ public final class OrbirayAppState: ObservableObject {
             if root.startAccessingSecurityScopedResource() { scopedFolder = root }
             localVFS = LocalVFS(rootURL: root)
             currentBrowserPath = ""
+            browserBreadcrumbs = [(title: source.name, path: "")]
             isLoadingBrowser = true
             browsingFolder = source
         } catch { sourcesErrorMessage = friendlyError(error, context: uiText("无法打开文件夹")) }
@@ -1408,6 +1738,7 @@ public final class OrbirayAppState: ObservableObject {
         scopedFolder?.stopAccessingSecurityScopedResource()
         scopedFolder = nil
         browsingFolder = nil
+        browserBreadcrumbs = []
         browserEntries = []
         isLoadingBrowser = false
         localDisplaySnapshotCache.removeAll()
@@ -1501,17 +1832,146 @@ public final class OrbirayAppState: ObservableObject {
         }
     }
 
+    private static func validatedNewItemName(_ rawName: String) -> String? {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(":") else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public func renameLocalEntry(_ entry: VFSEntry, newName: String) async -> String? {
+        guard let cleanName = Self.validatedNewItemName(newName) else {
+            return uiText("文件名不合法，请避免斜杠或空名称。", "Invalid filename.")
+        }
+        do {
+            let sourceURL = try localVFS.resolveURL(for: entry.relativePath)
+            let targetURL = sourceURL.deletingLastPathComponent().appendingPathComponent(cleanName)
+            guard sourceURL != targetURL else { return nil }
+            guard !FileManager.default.fileExists(atPath: targetURL.path) else {
+                return uiText("目标名称已存在。", "A file or folder with that name already exists.")
+            }
+            try FileManager.default.moveItem(at: sourceURL, to: targetURL)
+            localDisplaySnapshotCache.removeAll()
+            await reloadBrowser()
+            if let sourceId = browsingFolder?.id {
+                scheduleScan(sourceId)
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func deleteLocalEntry(_ entry: VFSEntry) async -> String? {
+        do {
+            let targetURL = try localVFS.resolveURL(for: entry.relativePath)
+            let fm = FileManager.default
+            #if os(macOS)
+            do {
+                try fm.trashItem(at: targetURL, resultingItemURL: nil)
+            } catch {
+                try fm.removeItem(at: targetURL)
+            }
+            #else
+            try fm.removeItem(at: targetURL)
+            #endif
+            localDisplaySnapshotCache.removeAll()
+            await reloadBrowser()
+            if let sourceId = browsingFolder?.id {
+                scheduleScan(sourceId)
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func renameRemoteEntry(_ entry: VFSEntry, newName: String) async -> String? {
+        guard let cleanName = Self.validatedNewItemName(newName) else {
+            return uiText("文件名不合法，请避免斜杠或空名称。", "Invalid filename.")
+        }
+        guard let session = activeNetworkSession, let source = activeNetworkSource else {
+            return uiText("当前未连接到远端媒体源。", "No active remote source.")
+        }
+        do {
+            _ = try await session.renameItem(at: entry.relativePath, to: cleanName, isDirectory: entry.isDirectory)
+            await directoryCache.clear(source.id)
+            remoteDisplaySnapshotCache = remoteDisplaySnapshotCache.filter { !$0.key.hasPrefix("\(source.id)\0") }
+            await refreshRemoteDirectory()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func deleteRemoteEntry(_ entry: VFSEntry) async -> String? {
+        guard let session = activeNetworkSession, let source = activeNetworkSource else {
+            return uiText("当前未连接到远端媒体源。", "No active remote source.")
+        }
+        do {
+            try await session.deleteItem(at: entry.relativePath, isDirectory: entry.isDirectory)
+            await directoryCache.clear(source.id)
+            remoteDisplaySnapshotCache = remoteDisplaySnapshotCache.filter { !$0.key.hasPrefix("\(source.id)\0") }
+            await refreshRemoteDirectory()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     public func openBrowserDirectory(_ entry: VFSEntry) {
         guard entry.isDirectory else { return }
+        if browserBreadcrumbs.isEmpty, let rootName = browsingFolder?.name {
+            browserBreadcrumbs = [(title: rootName, path: "")]
+        }
+        browserBreadcrumbs.append((title: entry.name, path: entry.relativePath))
         currentBrowserPath = entry.relativePath
         prepareLocalDirectoryDisplay(for: entry.relativePath)
         Task { await reloadBrowser() }
     }
 
     public func navigateBrowserUp() {
+        if browserBreadcrumbs.count > 1 {
+            browserBreadcrumbs.removeLast()
+            let nextPath = browserBreadcrumbs.last?.path ?? ""
+            currentBrowserPath = nextPath
+            prepareLocalDirectoryDisplay(for: nextPath)
+            Task { await reloadBrowser() }
+            return
+        }
         guard !currentBrowserPath.isEmpty else { return }
         let parts = currentBrowserPath.split(separator: "/").dropLast()
         let nextPath = parts.joined(separator: "/")
+        navigateBrowserToPath(nextPath)
+    }
+
+    public func navigateBrowserBreadcrumb(index: Int) {
+        guard index >= 0, index < browserBreadcrumbs.count else { return }
+        browserBreadcrumbs = Array(browserBreadcrumbs.prefix(index + 1))
+        let nextPath = browserBreadcrumbs.last?.path ?? ""
+        currentBrowserPath = nextPath
+        prepareLocalDirectoryDisplay(for: nextPath)
+        Task { await reloadBrowser() }
+    }
+
+    public func navigateBrowserToPath(_ nextPath: String) {
+        if let idx = browserBreadcrumbs.lastIndex(where: { $0.path == nextPath }) {
+            browserBreadcrumbs = Array(browserBreadcrumbs.prefix(idx + 1))
+        } else if let rootName = browsingFolder?.name {
+            var rebuilt: [(title: String, path: String)] = [(rootName, "")]
+            var acc = ""
+            for part in nextPath.split(separator: "/").map(String.init) {
+                acc = acc.isEmpty ? part : "\(acc)/\(part)"
+                rebuilt.append((part, acc))
+            }
+            browserBreadcrumbs = rebuilt
+        }
         currentBrowserPath = nextPath
         prepareLocalDirectoryDisplay(for: nextPath)
         Task { await reloadBrowser() }
@@ -1616,11 +2076,32 @@ public final class OrbirayAppState: ObservableObject {
     }
 
     public func downloadOnlineSubtitle(_ result: OnlineSubtitleResult, mediaKey: String) async throws -> URL {
-        try await onlineSubtitleService.download(
+        let url = try await onlineSubtitleService.download(
             result: result,
             mediaKey: mediaKey,
             apiKey: currentOpenSubtitlesAPIKey()
         )
+        await refreshOnlineSubtitleCacheSummary()
+        return url
+    }
+
+    public func cachedOnlineSubtitles(for mediaKey: String) -> [SubtitleChoice] {
+        onlineSubtitleService.cachedSubtitles(for: mediaKey).map(SubtitleChoice.init(url:))
+    }
+
+    public func refreshOnlineSubtitleCacheSummary() async {
+        let stats = await onlineSubtitleService.cacheStats()
+        if stats.fileCount == 0 {
+            onlineSubtitleCacheSummary = uiText("暂无已缓存的在线字幕", "No cached online subtitles")
+        } else {
+            let formatted = ByteCountFormatter.string(fromByteCount: Int64(min(stats.totalBytes, UInt64(Int64.max))), countStyle: .file)
+            onlineSubtitleCacheSummary = uiText("已缓存 \(stats.fileCount) 个字幕（\(formatted)）", "\(stats.fileCount) cached subtitle(s) (\(formatted))")
+        }
+    }
+
+    public func clearOnlineSubtitleCache() async {
+        await onlineSubtitleService.clearCache()
+        await refreshOnlineSubtitleCacheSummary()
     }
 
     // MARK: - P0-6 Offline Downloads (iOS / macOS; tvOS does not promise permanent downloads)
@@ -1715,6 +2196,49 @@ public final class OrbirayAppState: ObservableObject {
                     }
                 )
                 await refreshOfflineDownloads()
+                // 同步拉取同目录匹配的外挂字幕到离线包目录（可随删除取消，写入前验证任务仍存在避免孤儿文件）。
+                if [.smb, .webdav, .http].contains(source.protocolKind) {
+                    let downloadId = OfflineDownloadItem.stableId(sourceKey: sourceKey, relativePath: relativePath)
+                    companionSubtitleTasks[downloadId]?.cancel()
+                    let subTask = Task.detached(priority: .utility) { [offlineDownloadEngine] in
+                        let subSession = NetworkSourceSession(config: source, secret: secret, urlSession: URLSession(configuration: cfg))
+                        defer { Task { await subSession.disconnect() } }
+                        let parent = (relativePath as NSString).deletingLastPathComponent
+                        guard !Task.isCancelled,
+                              let siblings = try? await subSession.listDirectory(at: parent) else { return }
+                        let targetEntry = VFSEntry(name: filename, relativePath: relativePath, isDirectory: false, size: expectedSize)
+                        let matches = VideoFilenameMetadataParser.subtitleChoices(for: targetEntry, in: siblings)
+                        for sub in matches {
+                            guard !Task.isCancelled else { return }
+                            let isBitmap = [".sup", ".sub"].contains(where: sub.name.lowercased().hasSuffix)
+                            if let data = await subSession.fetchFileData(relativePath: sub.relativePath, maxBytes: (isBitmap ? 64 : 10) * 1024 * 1024),
+                               !Task.isCancelled {
+                                await offlineDownloadEngine.saveCompanionSubtitle(
+                                    sourceKey: sourceKey,
+                                    relativePath: relativePath,
+                                    filename: sub.name,
+                                    data: data,
+                                    requireExistingItem: true
+                                )
+                            }
+                            if sub.name.lowercased().hasSuffix(".idx") {
+                                let pairName = (sub.name as NSString).deletingPathExtension + ".sub"
+                                if let pair = siblings.first(where: { !$0.isDirectory && $0.name.caseInsensitiveCompare(pairName) == .orderedSame }),
+                                   let pairData = await subSession.fetchFileData(relativePath: pair.relativePath, maxBytes: 64 * 1024 * 1024),
+                                   !Task.isCancelled {
+                                    await offlineDownloadEngine.saveCompanionSubtitle(
+                                        sourceKey: sourceKey,
+                                        relativePath: relativePath,
+                                        filename: pair.name,
+                                        data: pairData,
+                                        requireExistingItem: true
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    companionSubtitleTasks[downloadId] = subTask
+                }
             } catch {
                 sourcesErrorMessage = error.localizedDescription
             }
@@ -1742,6 +2266,7 @@ public final class OrbirayAppState: ObservableObject {
     }
 
     public func deleteOfflineDownload(id: String) {
+        companionSubtitleTasks.removeValue(forKey: id)?.cancel()
         Task {
             await offlineDownloadEngine.delete(id: id) { [weak self] in
                 await self?.refreshOfflineDownloads()
@@ -1750,28 +2275,112 @@ public final class OrbirayAppState: ObservableObject {
         }
     }
 
+    private func makeOfflineLaunchRequest(url: URL, title: String, sourceKey: String, entry: VFSEntry, startFromBeginning: Bool = false) async -> PlaybackLaunchRequest {
+        let companionURLs = await offlineDownloadEngine.companionSubtitleURLs(sourceKey: sourceKey, relativePath: entry.relativePath)
+        let sessionId: String?
+        if !companionURLs.isEmpty {
+            let sid = UUID().uuidString
+            activePlaybackSessions[sid] = ActivePlaybackSessionEntry(
+                headers: nil,
+                externalSubtitles: { companionURLs.map(SubtitleChoice.init(url:)) },
+                onRelease: {}
+            )
+            sessionId = sid
+        } else {
+            sessionId = nil
+        }
+        return resumed(
+            PlaybackLaunchRequest(url: url, title: title, playbackSessionId: sessionId, hintsExtension: url.pathExtension),
+            key: sourceKey,
+            entry: entry,
+            startFromBeginning: startFromBeginning
+        )
+    }
+
     public func prepareOfflinePlayback(_ item: OfflineDownloadItem) async -> PlaybackLaunchRequest? {
+        lastPlaybackErrorMessage = nil
         guard let url = await offlineDownloadEngine.completedFileURL(sourceKey: item.sourceKey, relativePath: item.relativePath) else {
+            lastPlaybackErrorMessage = uiText("未找到已下载的离线文件，可能已被移除。", "Offline file was not found and may have been removed.")
             return nil
         }
         let entry = VFSEntry(name: item.filename, relativePath: item.relativePath, isDirectory: false, size: item.totalBytes)
-        return resumed(
-            PlaybackLaunchRequest(url: url, title: item.title, hintsExtension: url.pathExtension),
-            key: item.sourceKey,
-            entry: entry
-        )
+        return await makeOfflineLaunchRequest(url: url, title: item.title, sourceKey: item.sourceKey, entry: entry)
     }
 
     // MARK: - P0-8 Opt-in Accountless Sync (iCloud for Local/NAS; Explicit-User Media Servers)
 
     public func syncNow() {
         Task {
+            var messages: [String] = []
             if iCloudSyncEnabled {
                 await syncWithICloud()
+                if !syncStatusMessage.isEmpty { messages.append(syncStatusMessage) }
             }
             if mediaServerSyncEnabled {
-                syncStatusMessage = uiText("已启用 Emby / Jellyfin / Plex 同步（起播与暂停/标记已看时自动按明确身份读写）。", "Media server sync active (reads/writes with explicit user identity during playback & watched toggles).")
+                await pullMediaServerStatesBatch(interactive: true)
+                if !syncStatusMessage.isEmpty { messages.append(syncStatusMessage) }
             }
+            if messages.count > 1 {
+                syncStatusMessage = messages.joined(separator: " ")
+            }
+        }
+    }
+
+    private enum MediaServerPullOutcome {
+        case skipped
+        case upToDate
+        case updated
+        case authFailed(String)
+        case failed(String)
+    }
+
+    private func pullMediaServerStatesBatch(interactive: Bool = false) async {
+        let serverSources = allSources.filter { [.emby, .jellyfin, .plex].contains($0.protocolKind) }
+        guard !serverSources.isEmpty else {
+            syncStatusMessage = uiText("未配置 Emby / Jellyfin / Plex 媒体服务器。", "No Emby / Jellyfin / Plex sources configured.")
+            return
+        }
+        var updatedCount = 0
+        var lastErrorMessage: String?
+        for source in serverSources {
+            let key = GalleryTitle.key(source)
+            let itemsToPull = galleryTitles
+                .filter { $0.sourceKey == key }
+                .prefix(24)
+                .compactMap { title -> VFSEntry? in
+                    if let rec = NextEpisodeResolver.resolve(for: title, threshold: Self.completionThreshold, progress: {
+                        progress[playbackID(key, $0)]
+                    }) {
+                        return rec.entry
+                    }
+                    return title.seasonNumbers.first.flatMap { title.seasons[$0]?.first }
+                }
+            for entry in itemsToPull {
+                let outcome = await pullMediaServerStateIfEnabled(source: source, sourceKey: key, entry: entry, interactive: interactive)
+                switch outcome {
+                case .updated:
+                    updatedCount += 1
+                case .authFailed(let msg):
+                    lastErrorMessage = msg
+                    break
+                case .failed(let msg):
+                    lastErrorMessage = msg
+                case .skipped, .upToDate:
+                    break
+                }
+                if case .authFailed = outcome { break }
+            }
+        }
+        if updatedCount > 0 {
+            if let err = lastErrorMessage {
+                syncStatusMessage = uiText("已更新 \(updatedCount) 项播放进度，部分来源出错：\(err)", "Updated \(updatedCount) item(s); some sources failed: \(err)")
+            } else {
+                syncStatusMessage = uiText("媒体服务器同步完成，已更新 \(updatedCount) 项播放进度。", "Media server sync complete: updated \(updatedCount) item(s).")
+            }
+        } else if let err = lastErrorMessage {
+            syncStatusMessage = err
+        } else {
+            syncStatusMessage = uiText("媒体服务器同步完成，所有已检查项目均已是最新。", "Media server sync complete: all checked items are up to date.")
         }
     }
 
@@ -1878,8 +2487,11 @@ public final class OrbirayAppState: ObservableObject {
             persistTitleFlagsToDisk()
         }
         if progressChanged {
-            updateWatching()
+            progressVersion &+= 1
             persistProgressToDisk()
+        }
+        if progressChanged || flagsChanged {
+            updateWatching()
         }
         if prefsChanged {
             persistTrackPreferencesToDisk()
@@ -1887,12 +2499,23 @@ public final class OrbirayAppState: ObservableObject {
         return progressChanged || flagsChanged || prefsChanged
     }
 
-    private func scheduleICloudPushIfEnabled() {
+    private func scheduleICloudPushIfEnabled(immediate: Bool = true) {
         guard iCloudSyncEnabled else { return }
         guard isICloudSyncAvailable else {
             syncStatusMessage = iCloudUnavailableMessage()
             return
         }
+        if !immediate {
+            debouncedICloudPushTask?.cancel()
+            debouncedICloudPushTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled, let self, self.iCloudSyncEnabled else { return }
+                self.scheduleICloudPushIfEnabled(immediate: true)
+            }
+            return
+        }
+        debouncedICloudPushTask?.cancel()
+        debouncedICloudPushTask = nil
         let payload = buildCrossDeviceSyncPayload()
         let result = iCloudSyncCoordinator.push(local: payload)
         cachedCrossDevicePayload = result.merged
@@ -1981,40 +2604,49 @@ public final class OrbirayAppState: ObservableObject {
         }
     }
 
-    private func pullMediaServerStateIfEnabled(source: NetworkMediaSourceConfig, sourceKey: String, entry: VFSEntry) async {
+    @discardableResult
+    private func pullMediaServerStateIfEnabled(source: NetworkMediaSourceConfig, sourceKey: String, entry: VFSEntry, interactive: Bool = false) async -> MediaServerPullOutcome {
         guard !Task.isCancelled,
               mediaServerSyncEnabled,
-              [.emby, .jellyfin, .plex].contains(source.protocolKind) else { return }
+              [.emby, .jellyfin, .plex].contains(source.protocolKind) else { return .skipped }
         let session: NetworkSourceSession
         do {
-            session = try reusableMediaServerSession(for: source)
+            session = try reusableMediaServerSession(for: source, interactive: interactive)
         } catch {
-            syncStatusMessage = uiText("读取 \(source.name) 凭据失败，跳过远端进度读取。", "Failed to read credentials for \(source.name); skipped remote sync.")
-            return
+            let msg = uiText("读取 \(source.name) 凭据失败，跳过远端进度读取。", "Failed to read credentials for \(source.name); skipped remote sync.")
+            syncStatusMessage = msg
+            return .authFailed(msg)
         }
         do {
-            guard let remote = try await session.fetchServerPlaybackState(for: entry.relativePath) else { return }
+            guard let remote = try await session.fetchServerPlaybackState(for: entry.relativePath) else { return .upToDate }
             guard !Task.isCancelled,
                   mediaServerSyncEnabled,
-                  allSources.contains(where: { $0.id == source.id && GalleryTitle.key($0) == sourceKey }) else { return }
+                  allSources.contains(where: { $0.id == source.id && GalleryTitle.key($0) == sourceKey }) else { return .skipped }
             let id = playbackID(sourceKey, entry)
             let local = progress[id]
+            var didUpdate = false
             if let merged = MediaServerSyncMerger.merge(
                 local: local,
                 remote: remote,
                 completionThreshold: Self.completionThreshold
             ), merged != local {
                 progress[id] = merged
+                progressVersion &+= 1
                 updateWatching()
                 persistProgressToDisk()
+                didUpdate = true
             }
             syncStatusMessage = uiText("已从 \(source.name) 同步进度（用户：\(remote.userIdentity)）。", "Synced from \(source.name) (user: \(remote.userIdentity)).")
+            return didUpdate ? .updated : .upToDate
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return .skipped }
+            let msg = friendlyError(error, context: uiText("媒体服务器进度读取失败"))
+            syncStatusMessage = msg
             if case VFSError.permissionDenied = error {
                 invalidateMediaServerSession(sourceId: source.id)
+                return .authFailed(msg)
             }
-            syncStatusMessage = friendlyError(error, context: uiText("媒体服务器进度读取失败"))
+            return .failed(msg)
         }
     }
 
@@ -2312,7 +2944,121 @@ public final class OrbirayAppState: ObservableObject {
         return updated
     }
 
-    public func invalidateMetadataCache(for target: VFSEntry, remote: Bool) async {
+    private func galleryFilesForMetadataAction(title: GalleryTitle, entry: VFSEntry, seasonFilter: Int?) -> [VFSEntry] {
+        let raw: [VFSEntry]
+        if let seasonFilter, let seasonFiles = title.seasons[seasonFilter], !seasonFiles.isEmpty {
+            raw = seasonFiles
+        } else {
+            raw = Array(title.seasons.values.joined())
+        }
+        var seen = Set<String>()
+        var ordered: [VFSEntry] = []
+        if seen.insert(entry.relativePath).inserted {
+            ordered.append(entry)
+        }
+        for file in raw where seen.insert(file.relativePath).inserted {
+            ordered.append(file)
+        }
+        return ordered
+    }
+
+    /// 仅当目标目录独占属于同一剧集/单季（绝不包含同一来源下其他影片的任何视频文件）时才允许写入目录级覆盖，
+    /// 避免在平铺电影目录（如 `Movies/` 下有数十部不同电影）手动匹配 1 部影片时劫持整个目录。
+    private func exclusiveSeriesFolderOverride(
+        for files: [VFSEntry],
+        title: GalleryTitle,
+        isSeriesCandidate: Bool
+    ) -> (NetworkMediaSourceConfig, String)? {
+        guard title.isSeries || isSeriesCandidate else { return nil }
+        guard let source = allSources.first(where: { GalleryTitle.key($0) == title.sourceKey }),
+              ![.emby, .jellyfin, .plex].contains(source.protocolKind) else { return nil }
+        let dirs = Set(files.map { TMDBMetadataCacheService.normalizedRelativeDirectory(of: $0.relativePath) })
+        guard dirs.count == 1, let dir = dirs.first, !dir.isEmpty else { return nil }
+        let targetPaths = Set(files.map(\.relativePath))
+        // 检查整个媒体库同来源中，该目录下是否混有属于其他影片或非本次目标的视频文件。
+        for otherTitle in galleryTitles where otherTitle.sourceKey == title.sourceKey && otherTitle.id != title.id {
+            for otherFile in otherTitle.seasons.values.joined() {
+                if TMDBMetadataCacheService.normalizedRelativeDirectory(of: otherFile.relativePath) == dir {
+                    return nil
+                }
+            }
+        }
+        // 同时确认同片其他未选中的季不会位于同一平铺目录而被误覆盖。
+        for sameTitleFile in title.seasons.values.joined() where !targetPaths.contains(sameTitleFile.relativePath) {
+            if TMDBMetadataCacheService.normalizedRelativeDirectory(of: sameTitleFile.relativePath) == dir {
+                return nil
+            }
+        }
+        return (source, dir)
+    }
+
+    public func applyMetadataCandidate(
+        _ candidate: MetadataSearchCandidate,
+        forGalleryTitle title: GalleryTitle,
+        entry: VFSEntry
+    ) async -> VideoEntryDetailMetadata? {
+        let targetFiles = galleryFilesForMetadataAction(title: title, entry: entry, seasonFilter: candidate.season)
+        let folderOverride = exclusiveSeriesFolderOverride(
+            for: targetFiles,
+            title: title,
+            isSeriesCandidate: candidate.mediaType == "tv"
+        )
+        let apiKey = currentTMDBAPIKey()
+        var primaryUpdated: VideoEntryDetailMetadata?
+        if let folderOverride, let primaryFile = targetFiles.first {
+            // 独占单剧/单季目录只需写入一次文件夹级覆盖（TMDBMetadataCacheService 内部会自动清理旧冲突单集绑定），避免对后续集写入冗余 itemBindingKey。
+            primaryUpdated = await tmdbMetadataCache.applyCandidate(
+                candidate,
+                forFilename: VideoFilenameMetadataParser.metadataFilename(for: primaryFile),
+                apiKey: apiKey,
+                folderSeason: VideoFilenameMetadataParser.folderSeason(for: primaryFile),
+                folder: folderOverride,
+                sourceKey: title.sourceKey,
+                relativePath: primaryFile.relativePath
+            )
+        } else {
+            for (idx, file) in targetFiles.enumerated() {
+                let applied = await tmdbMetadataCache.applyCandidate(
+                    candidate,
+                    forFilename: VideoFilenameMetadataParser.metadataFilename(for: file),
+                    apiKey: apiKey,
+                    folderSeason: VideoFilenameMetadataParser.folderSeason(for: file),
+                    folder: nil,
+                    sourceKey: title.sourceKey,
+                    relativePath: file.relativePath
+                )
+                if idx == 0 { primaryUpdated = applied }
+            }
+        }
+        if primaryUpdated != nil {
+            LocalPosterImageCache.shared.invalidateAll()
+            await refreshGallery()
+        }
+        await refreshMetadataCacheSummary()
+        return primaryUpdated
+    }
+
+    public func invalidateMetadataCache(
+        forGalleryTitle title: GalleryTitle,
+        entry: VFSEntry,
+        clearManualBinding: Bool = true
+    ) async {
+        LocalPosterImageCache.shared.invalidateAll()
+        let targetFiles = galleryFilesForMetadataAction(title: title, entry: entry, seasonFilter: nil)
+        // 不再提前单独删除 folderOverride，统一交由 invalidateCache(..., clearManualBinding:) 内部在移除绑定同时保护共享 tmdb-* 缓存目录。
+        for file in targetFiles {
+            await tmdbMetadataCache.invalidateCache(
+                for: VideoFilenameMetadataParser.metadataFilename(for: file),
+                sourceKey: title.sourceKey,
+                relativePath: file.relativePath,
+                clearManualBinding: clearManualBinding
+            )
+        }
+        await refreshGallery()
+        await refreshMetadataCacheSummary()
+    }
+
+    public func invalidateMetadataCache(for target: VFSEntry, remote: Bool, clearManualBinding: Bool = true) async {
         LocalPosterImageCache.shared.invalidateAll()
         if target.isDirectory, let source = remote ? activeNetworkSource : browsingFolder,
            await tmdbMetadataCache.hasFolderOverride(source: source, path: target.relativePath) {
@@ -2327,9 +3073,159 @@ public final class OrbirayAppState: ObservableObject {
         await tmdbMetadataCache.invalidateCache(
             for: VideoFilenameMetadataParser.metadataFilename(for: entry),
             sourceKey: source.map(GalleryTitle.key),
-            relativePath: entry.relativePath
+            relativePath: entry.relativePath,
+            clearManualBinding: clearManualBinding
         )
+        await refreshGallery()
         await refreshMetadataCacheSummary()
+    }
+
+    /// 单文件夹递归刷新扫描：刷新目录缓存（含季子目录等嵌套目录）、清理已删除子目录僵尸条目并重新入库刮削，无需重扫整个 NAS。
+    public func rescanSingleFolder(folderPath: String, remote: Bool) async {
+        let maxDepth = 4
+        let maxDirectories = 64
+        if remote {
+            guard let source = activeNetworkSource, let session = activeNetworkSession else { return }
+            let capturedSourceId = source.id
+            let supportsDirReplacement = [.smb, .http, .webdav].contains(source.protocolKind)
+            var queue: [(path: String, depth: Int)] = [(folderPath, 0)]
+            var visited = Set<String>()
+            var allVideos: [VFSEntry] = []
+            var failedFolders: [String] = []
+            var lastError: Error?
+            var reachedLimit = false
+            while !queue.isEmpty {
+                guard !Task.isCancelled, activeNetworkSource?.id == capturedSourceId else { return }
+                if visited.count >= maxDirectories {
+                    reachedLimit = true
+                    break
+                }
+                let current = queue.removeFirst()
+                guard visited.insert(current.path).inserted else { continue }
+                do {
+                    let entries = try await session.listDirectory(at: current.path)
+                    guard !Task.isCancelled, activeNetworkSource?.id == capturedSourceId else { return }
+                    if cacheBrowser { await directoryCache.store(entries, source: source, path: current.path) }
+                    let visibleVideos = entries.filter { !$0.isDirectory && $0.isPlayableVideo && !$0.name.hasPrefix(".") }
+                    allVideos.append(contentsOf: visibleVideos)
+                    if current.depth < maxDepth {
+                        for dir in FolderPosterGridHelper.meaningfulSubdirectories(in: entries) {
+                            queue.append((dir.relativePath, current.depth + 1))
+                        }
+                    } else if !FolderPosterGridHelper.meaningfulSubdirectories(in: entries).isEmpty {
+                        reachedLimit = true
+                    }
+                } catch {
+                    if error is CancellationError { return }
+                    lastError = error
+                    failedFolders.append(current.path)
+                }
+            }
+            guard !Task.isCancelled, activeNetworkSource?.id == capturedSourceId else { return }
+            if visited.count == failedFolders.count, let lastError {
+                remoteBrowserErrorMessage = friendlyError(lastError, context: uiText("扫描文件夹失败", "Folder scan failed"))
+                return
+            }
+            if supportsDirReplacement && !reachedLimit {
+                try? await tmdbMetadataCache.rememberGallery(
+                    source: source,
+                    files: allVideos,
+                    replacingSubtree: folderPath,
+                    preservingFolders: failedFolders
+                )
+            } else {
+                try? await tmdbMetadataCache.rememberGallery(source: source, files: allVideos)
+            }
+            let apiKey = currentTMDBAPIKey()
+            let sourceKey = GalleryTitle.key(source)
+            for video in allVideos {
+                guard !Task.isCancelled, activeNetworkSource?.id == capturedSourceId else { return }
+                _ = await tmdbMetadataCache.resolveMetadata(
+                    for: VideoFilenameMetadataParser.metadataFilename(for: video),
+                    apiKey: apiKey,
+                    folderSeason: VideoFilenameMetadataParser.folderSeason(for: video),
+                    sourceKey: sourceKey,
+                    relativePath: video.relativePath
+                )
+            }
+            guard !Task.isCancelled, activeNetworkSource?.id == capturedSourceId else { return }
+            remoteDisplaySnapshotCache.removeAll()
+            LocalPosterImageCache.shared.invalidateAll()
+            await refreshRemoteDirectory()
+            await refreshGallery()
+            if let lastError, !failedFolders.isEmpty {
+                remoteBrowserErrorMessage = friendlyError(lastError, context: uiText("部分子目录扫描失败", "Some subfolders failed to scan"))
+            }
+        } else {
+            guard let source = browsingFolder else { return }
+            let capturedSourceId = source.id
+            var queue: [(path: String, depth: Int)] = [(folderPath, 0)]
+            var visited = Set<String>()
+            var allVideos: [VFSEntry] = []
+            var failedFolders: [String] = []
+            var lastError: Error?
+            var reachedLimit = false
+            while !queue.isEmpty {
+                guard !Task.isCancelled, browsingFolder?.id == capturedSourceId else { return }
+                if visited.count >= maxDirectories {
+                    reachedLimit = true
+                    break
+                }
+                let current = queue.removeFirst()
+                guard visited.insert(current.path).inserted else { continue }
+                do {
+                    let entries = try await localVFS.listDirectory(at: current.path)
+                    guard !Task.isCancelled, browsingFolder?.id == capturedSourceId else { return }
+                    let visibleVideos = entries.filter { !$0.isDirectory && $0.isPlayableVideo && !$0.name.hasPrefix(".") }
+                    allVideos.append(contentsOf: visibleVideos)
+                    if current.depth < maxDepth {
+                        for dir in FolderPosterGridHelper.meaningfulSubdirectories(in: entries) {
+                            queue.append((dir.relativePath, current.depth + 1))
+                        }
+                    } else if !FolderPosterGridHelper.meaningfulSubdirectories(in: entries).isEmpty {
+                        reachedLimit = true
+                    }
+                } catch {
+                    if error is CancellationError { return }
+                    lastError = error
+                    failedFolders.append(current.path)
+                }
+            }
+            guard !Task.isCancelled, browsingFolder?.id == capturedSourceId else { return }
+            if visited.count == failedFolders.count, let lastError {
+                libraryErrorMessage = friendlyError(lastError, context: uiText("扫描文件夹失败", "Folder scan failed"))
+                return
+            }
+            if !reachedLimit {
+                try? await tmdbMetadataCache.rememberGallery(
+                    source: source,
+                    files: allVideos,
+                    replacingSubtree: folderPath,
+                    preservingFolders: failedFolders
+                )
+            } else {
+                try? await tmdbMetadataCache.rememberGallery(source: source, files: allVideos)
+            }
+            let apiKey = currentTMDBAPIKey()
+            let sourceKey = GalleryTitle.key(source)
+            for video in allVideos {
+                guard !Task.isCancelled, browsingFolder?.id == capturedSourceId else { return }
+                _ = await tmdbMetadataCache.resolveMetadata(
+                    for: VideoFilenameMetadataParser.metadataFilename(for: video),
+                    apiKey: apiKey,
+                    folderSeason: VideoFilenameMetadataParser.folderSeason(for: video),
+                    sourceKey: sourceKey,
+                    relativePath: video.relativePath
+                )
+            }
+            guard !Task.isCancelled, browsingFolder?.id == capturedSourceId else { return }
+            LocalPosterImageCache.shared.invalidateAll()
+            await reloadBrowser()
+            await refreshGallery()
+            if let lastError, !failedFolders.isEmpty {
+                libraryErrorMessage = friendlyError(lastError, context: uiText("部分子目录扫描失败", "Some subfolders failed to scan"))
+            }
+        }
     }
 
     /// 读取本地文件夹同目录 `.nfo` 与 `fanart/clearlogo/poster`，缺失字段自动由用户数据目录 TMDB 二级缓存补全。
@@ -2535,9 +3431,18 @@ public final class OrbirayAppState: ObservableObject {
                 if self.galleryTitles != titles {
                     self.galleryTitles = titles
                 }
+                self.rebuildGalleryLookupIndexes()
                 let nextSourceKeys = Set(titles.map(\.sourceKey))
                 if self.activeGallerySourceKeys != nextSourceKeys {
                     self.activeGallerySourceKeys = nextSourceKeys
+                }
+                if self.iCloudSyncEnabled && !self.isApplyingCachedICloudPayload &&
+                    (!self.cachedCrossDevicePayload.progress.isEmpty ||
+                     !self.cachedCrossDevicePayload.titleFlags.isEmpty ||
+                     !self.cachedCrossDevicePayload.trackPreferences.isEmpty) {
+                    self.isApplyingCachedICloudPayload = true
+                    _ = self.applyCrossDeviceSyncPayload(self.cachedCrossDevicePayload)
+                    self.isApplyingCachedICloudPayload = false
                 }
                 self.updateWatching()
                 if shouldBackfill && !titles.isEmpty {
@@ -2572,6 +3477,11 @@ public final class OrbirayAppState: ObservableObject {
         }
         let sources = allSources
         guard !sources.isEmpty else {
+            localizationTask?.cancel()
+            localizationTask = nil
+            activeLocalizationSignature = nil
+            pendingTrailingBackfill = false
+            localizationGeneration &+= 1
             metadataBackfillStatus = uiText("暂无媒体来源，未执行多语言补齐。", "No media sources configured. Backfill skipped.")
             return
         }
@@ -2610,21 +3520,14 @@ public final class OrbirayAppState: ObservableObject {
                 onBatchUpdate: { [weak self] in
                     guard let appState = self else { return }
                     await MainActor.run {
-                        guard appState.localizationGeneration == gen else { return }
-                        Task { @MainActor in
-                            LocalPosterImageCache.shared.invalidateAll()
-                            let fresh = await appState.tmdbMetadataCache.gallery(sources: appState.allSources)
-                            guard appState.localizationGeneration == gen else { return }
-                            if appState.galleryTitles != fresh {
-                                appState.galleryTitles = fresh
-                            }
-                            let nextSourceKeys = Set(fresh.map(\.sourceKey))
-                            if appState.activeGallerySourceKeys != nextSourceKeys {
-                                appState.activeGallerySourceKeys = nextSourceKeys
-                            }
-                            appState.updateWatching()
-                        }
+                        guard appState.localizationGeneration == gen, !appState.allSources.isEmpty else { return }
+                        LocalPosterImageCache.shared.invalidateAll()
                     }
+                    let shouldRefresh = await MainActor.run {
+                        appState.localizationGeneration == gen && !appState.allSources.isEmpty
+                    }
+                    guard shouldRefresh else { return }
+                    await appState.refreshGallery(triggerBackfill: false)
                 }
             )
             let issueMessage = await self.tmdbMetadataCache.lastBackfillIssueMessage()
@@ -2675,6 +3578,7 @@ public final class OrbirayAppState: ObservableObject {
             let previousCount = galleryTitles.count
             galleryTitles.removeAll { !keys.contains($0.sourceKey) }
             if galleryTitles.count != previousCount {
+                rebuildGalleryLookupIndexes()
                 let nextSourceKeys = Set(galleryTitles.map(\.sourceKey))
                 if activeGallerySourceKeys != nextSourceKeys {
                     activeGallerySourceKeys = nextSourceKeys
@@ -2754,6 +3658,12 @@ public final class OrbirayAppState: ObservableObject {
         lastScannedFingerprints.removeValue(forKey: id)
         persistScanFingerprints()
         invalidateMediaServerSession(sourceId: id)
+        for item in offlineDownloads where item.sourceId == id && item.state != .completed {
+            companionSubtitleTasks.removeValue(forKey: item.id)?.cancel()
+        }
+        await offlineDownloadEngine.cancelUnfinished(forSourceId: id) { [weak self] in
+            await self?.refreshOfflineDownloads()
+        }
         do {
             try networkCredentialStore.deleteSecret(for: id)
             authorizedSecrets[id] = nil
@@ -2763,6 +3673,13 @@ public final class OrbirayAppState: ObservableObject {
             networkScanSummaries.removeValue(forKey: id)
             await reloadNetworkSources()
             updatePersistentMirrorIfNeeded()
+            if allSources.isEmpty {
+                localizationTask?.cancel()
+                localizationTask = nil
+                activeLocalizationSignature = nil
+                pendingTrailingBackfill = false
+                localizationGeneration &+= 1
+            }
             await refreshGallery()
             libraryErrorMessage = nil
             sourcesStatusMessage = uiText("已删除网络媒体源并清理本机凭据。")
@@ -2876,6 +3793,43 @@ public final class OrbirayAppState: ObservableObject {
     public func refreshRemoteDirectory() async {
         let path = remoteBrowserBreadcrumbs.last?.path ?? ""
         await loadRemoteDirectory(path: path, refreshing: true)
+    }
+
+    /// 网格/列表布局切换时优先从内存快照或本地目录缓存瞬时重投影，避免把 Grid 平铺项残留进 List 视图或强刷网络。
+    public func reloadRemoteDirectoryForLayoutChange() async {
+        guard let source = activeNetworkSource else { return }
+        let path = remoteBrowserBreadcrumbs.last?.path ?? ""
+        let listMode = UserDefaults.standard.bool(forKey: "files.listMode")
+        let snapshotKey = remoteDisplaySnapshotKey(sourceId: source.id, path: path, listMode: listMode)
+        // 取消可能仍在途的旧布局读取，防止旧读取晚归覆写新布局。
+        cancelDirectoryRead(resetLoading: false)
+        let request = directoryRequest
+        if let snapshot = remoteDisplaySnapshotCache[snapshotKey] {
+            remoteBrowserEntries = snapshot
+            isRemoteBrowserLoading = false
+            return
+        }
+        if cacheBrowser, let cached = await directoryCache.read(source: source, path: path) {
+            guard request == directoryRequest else { return }
+            let projected: [VFSEntry]
+            if listMode {
+                projected = cached
+            } else {
+                projected = await FolderPosterGridHelper.flattenMultiSeasonFolders(in: cached) { [directoryCache] p in
+                    await directoryCache.read(source: source, path: p)
+                }
+            }
+            guard request == directoryRequest,
+                  activeNetworkSource?.id == source.id,
+                  (remoteBrowserBreadcrumbs.last?.path ?? "") == path,
+                  UserDefaults.standard.bool(forKey: "files.listMode") == listMode else { return }
+            remoteBrowserEntries = projected
+            remoteDisplaySnapshotCache[snapshotKey] = projected
+            isRemoteBrowserLoading = false
+            return
+        }
+        prepareRemoteDirectoryDisplay(for: path, refreshing: false)
+        await loadRemoteDirectory(path: path, refreshing: false, alreadyPrepared: true)
     }
 
     private func cancelDirectoryRead(resetLoading: Bool = true) {
@@ -2995,9 +3949,12 @@ public final class OrbirayAppState: ObservableObject {
 
     /// 构造本地文件直连播放请求，并自动扫描同级文件夹下的外挂字幕。
     /// 构造网络媒体源点播请求，自动扫描并预取同级文件夹下的外挂字幕，在关窗时统一释放代理/连接与临时字幕。
-    public func prepareRemotePlaybackRequest(for entry: VFSEntry) async -> PlaybackLaunchRequest? {
+    public func prepareRemotePlaybackRequest(for entry: VFSEntry, startFromBeginning: Bool = false) async -> PlaybackLaunchRequest? {
+        lastPlaybackErrorMessage = nil
         guard let source = activeNetworkSource, let session = activeNetworkSession else {
-            remoteBrowserErrorMessage = uiText("当前未连接到网络媒体源。")
+            let msg = uiText("当前未连接到网络媒体源。")
+            remoteBrowserErrorMessage = msg
+            lastPlaybackErrorMessage = msg
             return nil
         }
         let key = GalleryTitle.key(source)
@@ -3005,35 +3962,37 @@ public final class OrbirayAppState: ObservableObject {
         let capturedSiblings = remoteBrowserEntries
         if let offlineURL = await offlineDownloadEngine.completedFileURL(sourceKey: key, relativePath: entry.relativePath) {
             guard !Task.isCancelled, activeNetworkSource?.id == capturedSourceId else { return nil }
-            return resumed(
-                PlaybackLaunchRequest(url: offlineURL, title: entry.name, hintsExtension: offlineURL.pathExtension),
-                key: key,
-                entry: entry
-            )
+            return await makeOfflineLaunchRequest(url: offlineURL, title: entry.name, sourceKey: key, entry: entry, startFromBeginning: startFromBeginning)
         }
         await pullMediaServerStateIfEnabled(source: source, sourceKey: key, entry: entry)
         guard !Task.isCancelled,
               activeNetworkSource?.id == capturedSourceId,
               activeNetworkSession === session else { return nil }
-        guard let request = await prepareRemotePlaybackRequest(for: entry, session: session, siblings: capturedSiblings) else { return nil }
+        guard let request = await prepareRemotePlaybackRequest(for: entry, session: session, siblings: capturedSiblings, reportToBrowser: true) else { return nil }
         guard !Task.isCancelled, activeNetworkSource?.id == capturedSourceId else {
             if let sid = request.playbackSessionId { await releasePlaybackSession(id: sid) }
             return nil
         }
-        return resumed(request, key: key, entry: entry)
+        return resumed(request, key: key, entry: entry, startFromBeginning: startFromBeginning)
     }
 
-    public func prepareGalleryPlayback(_ entry: VFSEntry, sourceKey: String) async -> PlaybackLaunchRequest? {
-        // P0-6: 若该影片已离线下载，断网也可直接打开本地离线文件。
+    public func prepareGalleryPlayback(_ entry: VFSEntry, sourceKey: String, startFromBeginning: Bool = false) async -> PlaybackLaunchRequest? {
+        lastPlaybackErrorMessage = nil
+        // P0-6: 若该影片已离线下载，断网也可直接打开本地离线文件（同时挂载离线伴随字幕）。
         if let offlineURL = await offlineDownloadEngine.completedFileURL(sourceKey: sourceKey, relativePath: entry.relativePath) {
             guard !Task.isCancelled else { return nil }
-            return resumed(
-                PlaybackLaunchRequest(url: offlineURL, title: entry.name, hintsExtension: offlineURL.pathExtension),
-                key: sourceKey,
-                entry: entry
+            return await makeOfflineLaunchRequest(
+                url: offlineURL,
+                title: entry.name,
+                sourceKey: sourceKey,
+                entry: entry,
+                startFromBeginning: startFromBeginning
             )
         }
-        guard let source = allSources.first(where: { GalleryTitle.key($0) == sourceKey }) else { return nil }
+        guard let source = allSources.first(where: { GalleryTitle.key($0) == sourceKey }) else {
+            lastPlaybackErrorMessage = uiText("找不到对应的媒体源，可能已被移除。", "Media source was not found and may have been removed.")
+            return nil
+        }
         if source.protocolKind == .local {
             do {
                 let root = try await localRoot(source.id)
@@ -3041,6 +4000,7 @@ public final class OrbirayAppState: ObservableObject {
                 let fs = LocalVFS(rootURL: root)
                 guard let file = try? fs.resolveURL(for: entry.relativePath), FileManager.default.fileExists(atPath: file.path) else {
                     if scoped { root.stopAccessingSecurityScopedResource() }
+                    lastPlaybackErrorMessage = uiText("未找到本地视频文件，请检查文件位置是否变更。", "Local video file was not found. Check whether the file was moved or deleted.")
                     return nil
                 }
                 let parent = (entry.relativePath as NSString).deletingLastPathComponent
@@ -3051,42 +4011,49 @@ public final class OrbirayAppState: ObservableObject {
                 }, onRelease: {
                     if scoped { root.stopAccessingSecurityScopedResource() }
                 })
-                return resumed(PlaybackLaunchRequest(url: file, title: entry.name, playbackSessionId: id), key: sourceKey, entry: entry)
-            } catch { remoteBrowserErrorMessage = friendlyError(error, context: uiText("打开文件失败")); return nil }
+                return resumed(PlaybackLaunchRequest(url: file, title: entry.name, playbackSessionId: id), key: sourceKey, entry: entry, startFromBeginning: startFromBeginning)
+            } catch {
+                lastPlaybackErrorMessage = friendlyError(error, context: uiText("打开文件失败"))
+                return nil
+            }
         }
         if [.emby, .jellyfin, .plex].contains(source.protocolKind) {
             let session: NetworkSourceSession
             do { session = try reusableMediaServerSession(for: source, interactive: true) }
             catch {
-                remoteBrowserErrorMessage = uiText("未能读取钥匙串，请在文件中打开共享并授权。")
+                lastPlaybackErrorMessage = uiText("未能读取钥匙串，请在文件中打开共享并授权。")
                 return nil
             }
             await pullMediaServerStateIfEnabled(source: source, sourceKey: sourceKey, entry: entry)
             guard !Task.isCancelled, allSources.contains(where: { $0.id == source.id && GalleryTitle.key($0) == sourceKey }) else { return nil }
-            let request = await prepareRemotePlaybackRequest(for: entry, session: session, siblings: nil)
+            let request = await prepareRemotePlaybackRequest(for: entry, session: session, siblings: nil, reportToBrowser: false)
             guard !Task.isCancelled else {
                 if let sid = request?.playbackSessionId { await releasePlaybackSession(id: sid) }
                 return nil
             }
-            return request.map { resumed($0, key: sourceKey, entry: entry) }
+            return request.map { resumed($0, key: sourceKey, entry: entry, startFromBeginning: startFromBeginning) }
         }
         let secret: NetworkSourceSecret?
         do { secret = try credential(source.id, interactive: true) }
         catch {
-            remoteBrowserErrorMessage = uiText("未能读取钥匙串，请在文件中打开共享并授权。")
+            lastPlaybackErrorMessage = uiText("未能读取钥匙串，请在文件中打开共享并授权。")
             return nil
         }
         let session = NetworkSourceSession(config: source, secret: secret, urlSession: URLSession(configuration: sessionConfiguration))
         // The indexed entry already contains the path (or server ID) needed to start.
         // A directory listing is optional and must never gate video access.
-        let request = await prepareRemotePlaybackRequest(for: entry, session: session, siblings: nil)
+        let request = await prepareRemotePlaybackRequest(for: entry, session: session, siblings: nil, reportToBrowser: false)
         await session.disconnect()
-        return request.map { resumed($0, key: sourceKey, entry: entry) }
+        return request.map { resumed($0, key: sourceKey, entry: entry, startFromBeginning: startFromBeginning) }
     }
 
     private func prepareRemotePlaybackRequest(for entry: VFSEntry, session: NetworkSourceSession,
-                                              siblings knownEntries: [VFSEntry]?) async -> PlaybackLaunchRequest? {
-        remoteBrowserErrorMessage = nil
+                                              siblings knownEntries: [VFSEntry]?,
+                                              reportToBrowser: Bool = false) async -> PlaybackLaunchRequest? {
+        lastPlaybackErrorMessage = nil
+        if reportToBrowser {
+            remoteBrowserErrorMessage = nil
+        }
         do {
             let target = try await session.preparePlaybackTarget(for: entry)
             let playbackSessionId = UUID().uuidString
@@ -3172,9 +4139,156 @@ public final class OrbirayAppState: ObservableObject {
                 )
             }
         } catch {
-            if !Task.isCancelled { remoteBrowserErrorMessage = friendlyError(error, context: uiText("准备远端播放流失败")) }
+            if !Task.isCancelled {
+                let message = friendlyError(error, context: uiText("准备远端播放流失败"))
+                lastPlaybackErrorMessage = message
+                if reportToBrowser {
+                    remoteBrowserErrorMessage = message
+                }
+            }
             return nil
         }
+    }
+
+    public struct StandaloneLaunchPayload: Sendable {
+        public let url: URL
+        public let title: String
+        public let headers: [String: String]?
+        public let hintsExtension: String?
+        public let startPosition: Double
+        public let musicMode: Bool
+        public let subtitleURLs: [(label: String, url: URL)]
+        public let createdAt: Date
+
+        public init(
+            url: URL,
+            title: String,
+            headers: [String: String]? = nil,
+            hintsExtension: String? = nil,
+            startPosition: Double = 0,
+            musicMode: Bool = false,
+            subtitleURLs: [(label: String, url: URL)] = []
+        ) {
+            self.url = url
+            self.title = title
+            self.headers = headers
+            self.hintsExtension = hintsExtension
+            self.startPosition = startPosition
+            self.musicMode = musicMode
+            self.subtitleURLs = subtitleURLs
+            self.createdAt = Date()
+        }
+    }
+
+    private var pendingStandalonePayloads: [URL: StandaloneLaunchPayload] = [:]
+
+    public func registerPendingStandaloneLaunch(_ payload: StandaloneLaunchPayload) {
+        let cutoff = Date().addingTimeInterval(-30)
+        pendingStandalonePayloads = pendingStandalonePayloads.filter { $0.value.createdAt >= cutoff }
+        pendingStandalonePayloads[payload.url] = payload
+    }
+
+    public func consumePendingStandaloneLaunch(for url: URL) -> StandaloneLaunchPayload? {
+        pendingStandalonePayloads.removeValue(forKey: url)
+    }
+
+    public func makeSecurityScopedLocalLaunchRequest(
+        url: URL,
+        title: String? = nil,
+        startPosition: Double = 0
+    ) -> PlaybackLaunchRequest {
+        let scoped = url.startAccessingSecurityScopedResource()
+        let sid = UUID().uuidString
+        activePlaybackSessions[sid] = ActivePlaybackSessionEntry(
+            headers: nil,
+            externalSubtitles: { [] },
+            onRelease: {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+        )
+        let resolvedTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? title!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : url.deletingPathExtension().lastPathComponent
+        return PlaybackLaunchRequest(
+            url: url,
+            title: resolvedTitle,
+            startPosition: max(0, startPosition.isFinite ? startPosition : 0),
+            playbackSessionId: sid
+        )
+    }
+
+    public func makeDirectStreamLaunchRequest(
+        url: URL,
+        title: String,
+        headers: [String: String]? = nil,
+        hintsExtension: String? = nil,
+        startPosition: Double = 0,
+        subtitleURLs: [(label: String, url: URL)] = []
+    ) -> PlaybackLaunchRequest {
+        let sessionId: String?
+        let hasHeaders = (headers?.isEmpty == false)
+        let hasSubs = !subtitleURLs.isEmpty
+        if hasHeaders || hasSubs {
+            final class TempURLCollector: @unchecked Sendable {
+                private let lock = NSLock()
+                private var urls: [URL] = []
+                func append(_ url: URL) { lock.withLock { urls.append(url) } }
+                func drain() -> [URL] {
+                    lock.withLock {
+                        let copy = urls
+                        urls.removeAll()
+                        return copy
+                    }
+                }
+            }
+            let sid = UUID().uuidString
+            let capturedHeaders = headers
+            let capturedSubs = subtitleURLs
+            let collector = TempURLCollector()
+            activePlaybackSessions[sid] = ActivePlaybackSessionEntry(
+                headers: capturedHeaders,
+                externalSubtitles: {
+                    capturedSubs.map { entry in
+                        let subURL = entry.url
+                        let ext = subURL.pathExtension.isEmpty ? "vtt" : subURL.pathExtension.lowercased()
+                        let fileName = "\(entry.label).\(ext)"
+                        return SubtitleChoice(name: fileName) {
+                            var req = URLRequest(url: subURL)
+                            req.timeoutInterval = 15
+                            capturedHeaders?.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+                            guard let (data, response) = try? await URLSession.shared.data(for: req),
+                                  let http = response as? HTTPURLResponse,
+                                  (200..<300).contains(http.statusCode),
+                                  !data.isEmpty, data.count <= 10 * 1024 * 1024 else {
+                                return nil
+                            }
+                            let tmp = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("orbiray-websub-\(UUID().uuidString).\(ext)")
+                            guard (try? data.write(to: tmp, options: .atomic)) != nil else { return nil }
+                            collector.append(tmp)
+                            return tmp
+                        }
+                    }
+                },
+                onRelease: {
+                    for file in collector.drain() {
+                        try? FileManager.default.removeItem(at: file)
+                    }
+                }
+            )
+            sessionId = sid
+        } else {
+            sessionId = nil
+        }
+        return PlaybackLaunchRequest(
+            url: url,
+            title: title,
+            startPosition: max(0, startPosition.isFinite ? startPosition : 0),
+            playbackSessionId: sessionId,
+            hintsExtension: hintsExtension
+        )
     }
 
     public func playbackHeaders(for sessionId: String) -> [String: String]? {

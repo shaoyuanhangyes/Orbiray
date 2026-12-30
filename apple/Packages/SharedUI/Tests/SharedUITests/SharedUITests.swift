@@ -2097,4 +2097,416 @@ extension SharedUITests {
         XCTAssertEqual(offlineDetail?.displayTitle, "三国演义")
         XCTAssertEqual(offlineDetail?.episodes.first(where: { $0.season == 1 && $0.episode == 1 })?.title, "桃园三结义")
     }
+
+    func testNextEpisodeResolverRewatchingAlternateVersionIsNotTreatedAsCompleted() {
+        let ep4K = VFSEntry(name: "Show.S01E01.2160p.mkv", relativePath: "Show/Show.S01E01.2160p.mkv", isDirectory: false, size: 4000)
+        let ep1080 = VFSEntry(name: "Show.S01E01.1080p.mkv", relativePath: "Show/Show.S01E01.1080p.mkv", isDirectory: false, size: 1000)
+        let ep2 = VFSEntry(name: "Show.S01E02.2160p.mkv", relativePath: "Show/Show.S01E02.2160p.mkv", isDirectory: false, size: 4000)
+
+        let title = GalleryTitle(
+            id: "show-mv",
+            sourceKey: "src-mv",
+            title: "Test Show",
+            year: "2024",
+            genres: [],
+            poster: nil,
+            backdrop: nil,
+            added: Date(),
+            seasons: [1: [ep4K, ep1080, ep2]]
+        )
+
+        let tOld = Date(timeIntervalSince1970: 1000)
+        let tNew = Date(timeIntervalSince1970: 2000)
+        let snapshots: [String: EpisodeProgressSnapshot] = [
+            // 4K version was completed earlier
+            ep4K.relativePath: EpisodeProgressSnapshot(seconds: 2400, duration: 2400, updated: tOld),
+            // User is now actively rewatching the 1080p version halfway through
+            ep1080.relativePath: EpisodeProgressSnapshot(seconds: 1200, duration: 2400, updated: tNew)
+        ]
+
+        let summary = NextEpisodeResolver.summarize(
+            for: title,
+            threshold: 0.90,
+            hasAnyProgress: true,
+            progress: { snapshots[$0.relativePath] }
+        )
+        XCTAssertEqual(summary.overall?.entry.relativePath, ep1080.relativePath, "Actively rewatching alternate version must win Continue Watching")
+        XCTAssertEqual(summary.totalUnwatched, 2, "Slot with active rewatch on a compatible variant must not be classified as completed")
+    }
+
+    func testGallerySearchMatchesCastCollectionsUnscrapedAndSortsByRating() {
+        let f1 = VFSEntry(name: "Inception.2010.mkv", relativePath: "Movies/Inception.2010.mkv", isDirectory: false, size: 100)
+        let f2 = VFSEntry(name: "The.Dark.Knight.2008.mkv", relativePath: "Movies/The.Dark.Knight.2008.mkv", isDirectory: false, size: 100)
+        let f3 = VFSEntry(name: "HomeVideo.2025.mp4", relativePath: "Movies/HomeVideo.2025.mp4", isDirectory: false, size: 100)
+
+        let t1 = GalleryTitle(
+            id: "m1", sourceKey: "s", title: "盗梦空间", originalTitle: "Inception", year: "2010",
+            genres: ["科幻"], poster: URL(fileURLWithPath: "/tmp/p1.jpg"), backdrop: nil,
+            added: Date(timeIntervalSince1970: 10), seasons: [-1: [f1]],
+            rating: 8.8, castNames: ["Leonardo DiCaprio", "Christopher Nolan"]
+        )
+        let t2 = GalleryTitle(
+            id: "m2", sourceKey: "s", title: "蝙蝠侠：黑暗骑士", originalTitle: "The Dark Knight", year: "2008",
+            genres: ["动作"], poster: URL(fileURLWithPath: "/tmp/p2.jpg"), backdrop: nil,
+            added: Date(timeIntervalSince1970: 20), seasons: [-1: [f2]],
+            rating: 9.0, castNames: ["Christian Bale", "Christopher Nolan"],
+            collectionId: 263, collectionName: "黑暗骑士三部曲"
+        )
+        let t3 = GalleryTitle(
+            id: "m3", sourceKey: "s", title: "HomeVideo", originalTitle: nil, year: "2025",
+            genres: [], poster: nil, backdrop: nil,
+            added: Date(timeIntervalSince1970: 30), seasons: [-1: [f3]]
+        )
+
+        // Cast search returns both Nolan films
+        let byCast = GalleryDisplayItem.search(in: [t1, t2, t3], query: "Christopher Nolan", sort: 0)
+        XCTAssertEqual(Set(byCast.map(\.title.id)), ["m1", "m2"])
+
+        // Collection search matches Dark Knight Trilogy
+        let byCollection = GalleryDisplayItem.search(in: [t1, t2, t3], query: "三部曲", sort: 0)
+        XCTAssertEqual(byCollection.map(\.title.id), ["m2"])
+
+        // Unscraped item is searchable instead of silently filtered out
+        let byUnscraped = GalleryDisplayItem.search(in: [t1, t2, t3], query: "HomeVideo", sort: 0)
+        XCTAssertEqual(byUnscraped.map(\.title.id), ["m3"])
+
+        // Rating sort (sort == 3) ranks 9.0 -> 8.8 (empty query keeps catalog clean to scraped items)
+        let byRating = GalleryDisplayItem.search(in: [t1, t2, t3], query: "", sort: 3)
+        XCTAssertEqual(byRating.map(\.title.id), ["m2", "m1"])
+    }
+
+    func testOnlineSubtitleCacheListsAndClearsPerMediaKey() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-sub-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root); TMDBStubProtocol.handler = nil }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TMDBStubProtocol.self]
+        let session = URLSession(configuration: config)
+        let service = OnlineSubtitleService(cacheDirectory: root, urlSession: session)
+
+        TMDBStubProtocol.handler = { req in
+            let url = req.url!
+            if url.path.hasSuffix("/download") {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"link":"https://files.example.test/sub.srt"}"#.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data("1\n00:00:01,000 --> 00:00:03,000\n你好世界\n".utf8))
+        }
+
+        let item = OnlineSubtitleResult(
+            id: "s1", fileId: 42, fileName: "Movie.zh-cn.srt",
+            language: "zh-cn", releaseName: "Movie.zh-cn.srt", downloadCount: 100
+        )
+        _ = try await service.download(result: item, mediaKey: "media-A", apiKey: "k")
+
+        let cached = service.cachedSubtitles(for: "media-A")
+        XCTAssertEqual(cached.count, 1)
+        XCTAssertTrue(service.cachedSubtitles(for: "media-B").isEmpty)
+
+        let statsBefore = await service.cacheStats()
+        XCTAssertEqual(statsBefore.fileCount, 1)
+        XCTAssertGreaterThan(statsBefore.totalBytes, 0)
+
+        await service.clearCache()
+        let statsAfter = await service.cacheStats()
+        XCTAssertEqual(statsAfter.fileCount, 0)
+        XCTAssertTrue(service.cachedSubtitles(for: "media-A").isEmpty)
+    }
+
+    func testTitleWatchingSummaryTracksMoviesMultiSeasonAndMultiPartCompleteness() {
+        let now = Date()
+        // 1. Movie watched vs unwatched vs half-watched
+        let movieEntry = VFSEntry(name: "Dune.2021.mkv", relativePath: "Movies/Dune.2021.mkv", isDirectory: false, size: 100)
+        let movie = GalleryTitle(
+            id: "movie-dune", sourceKey: "src", title: "Dune", year: "2021", genres: [],
+            poster: nil, backdrop: nil, added: now, seasons: [-1: [movieEntry]]
+        )
+        let movieUnwatched = NextEpisodeResolver.summarize(for: movie, hasAnyProgress: false) { _ in nil }
+        XCTAssertFalse(movieUnwatched.isWatched)
+        XCTAssertEqual(movieUnwatched.totalUnwatched, 0)
+
+        let movieHalf = NextEpisodeResolver.summarize(for: movie, hasAnyProgress: true) { _ in
+            EpisodeProgressSnapshot(seconds: 300, duration: 1000, updated: now)
+        }
+        XCTAssertFalse(movieHalf.isWatched)
+
+        let movieDone = NextEpisodeResolver.summarize(for: movie, hasAnyProgress: true) { _ in
+            EpisodeProgressSnapshot(seconds: 950, duration: 1000, updated: now)
+        }
+        XCTAssertTrue(movieDone.isWatched)
+
+        // 2. Multi-season series: S1 fully watched, S2 unwatched
+        let s1e1 = VFSEntry(name: "Show.S01E01.mkv", relativePath: "Show/S01E01.mkv", isDirectory: false, size: 100)
+        let s2e1 = VFSEntry(name: "Show.S02E01.mkv", relativePath: "Show/S02E01.mkv", isDirectory: false, size: 100)
+        let s2e2 = VFSEntry(name: "Show.S02E02.mkv", relativePath: "Show/S02E02.mkv", isDirectory: false, size: 100)
+        let series = GalleryTitle(
+            id: "tv-show", sourceKey: "src", title: "Show", year: "2022", genres: [],
+            poster: nil, backdrop: nil, added: now, seasons: [1: [s1e1], 2: [s2e1, s2e2]]
+        )
+        let s1DoneSummary = NextEpisodeResolver.summarize(for: series, hasAnyProgress: true) { entry in
+            entry.relativePath == s1e1.relativePath ? EpisodeProgressSnapshot(seconds: 100, duration: 100, updated: now) : nil
+        }
+        XCTAssertFalse(s1DoneSummary.isWatched)
+        XCTAssertEqual(s1DoneSummary.watchedSeasons, [1])
+        XCTAssertEqual(s1DoneSummary.perSeasonUnwatched[1] ?? 0, 0)
+        XCTAssertEqual(s1DoneSummary.perSeasonUnwatched[2], 2)
+
+        // 3. Multi-part movie: Part 1 watched + Part 2 unwatched must NOT mark movie watched
+        let part1 = VFSEntry(name: "LOTR.2001.1080p.Part1.mkv", relativePath: "Movies/LOTR.2001.1080p.Part1.mkv", isDirectory: false, size: 100)
+        let part2 = VFSEntry(name: "LOTR.2001.1080p.Part2.mkv", relativePath: "Movies/LOTR.2001.1080p.Part2.mkv", isDirectory: false, size: 100)
+        let multiPartMovie = GalleryTitle(
+            id: "movie-lotr", sourceKey: "src", title: "LOTR", year: "2001", genres: [],
+            poster: nil, backdrop: nil, added: now, seasons: [-1: [part1, part2]]
+        )
+        let onlyPart1Done = NextEpisodeResolver.summarize(for: multiPartMovie, hasAnyProgress: true) { entry in
+            entry.relativePath == part1.relativePath ? EpisodeProgressSnapshot(seconds: 100, duration: 100, updated: now) : nil
+        }
+        XCTAssertFalse(onlyPart1Done.isWatched, "Completing Part 1 alone must not mark a 2-part movie watched")
+
+        let bothPartsDone = NextEpisodeResolver.summarize(for: multiPartMovie, hasAnyProgress: true) { _ in
+            EpisodeProgressSnapshot(seconds: 100, duration: 100, updated: now)
+        }
+        XCTAssertTrue(bothPartsDone.isWatched)
+
+        // 4. Multi-version same edition: newer unwatched tombstone on 4K overrides older watched 1080p
+        let v1080 = VFSEntry(name: "Blade.2017.1080p.mkv", relativePath: "Movies/Blade.2017.1080p.mkv", isDirectory: false, size: 100)
+        let v4k = VFSEntry(name: "Blade.2017.2160p.mkv", relativePath: "Movies/Blade.2017.2160p.mkv", isDirectory: false, size: 200)
+        let dualVersionMovie = GalleryTitle(
+            id: "movie-blade", sourceKey: "src", title: "Blade", year: "2017", genres: [],
+            poster: nil, backdrop: nil, added: now, seasons: [-1: [v1080, v4k]]
+        )
+        let clearedAfter = NextEpisodeResolver.summarize(for: dualVersionMovie, hasAnyProgress: true) { entry in
+            if entry.relativePath == v1080.relativePath {
+                return EpisodeProgressSnapshot(seconds: 100, duration: 100, updated: now)
+            }
+            return EpisodeProgressSnapshot.cleared(at: now.addingTimeInterval(10))
+        }
+        XCTAssertFalse(clearedAfter.isWatched, "Newer unwatched tombstone on 4K variant must clear watched status of same edition")
+    }
+
+    func testDottedExtensionlessServerMovieTitlesPreserveFullName() {
+        let q1 = TMDBMetadataCacheService.extractSearchQuery(from: "Dr. Strangelove (1964)")
+        XCTAssertEqual(q1.title, "Dr Strangelove")
+        XCTAssertEqual(q1.year, "1964")
+
+        let q2 = TMDBMetadataCacheService.extractSearchQuery(from: "Mr. Nobody (2009)")
+        XCTAssertEqual(q2.title, "Mr Nobody")
+        XCTAssertEqual(q2.year, "2009")
+
+        let parsed = VideoFilenameMetadataParser.parse(filename: "Dr. Strangelove (1964)")
+        XCTAssertTrue(parsed.cleanTitle.contains("Strangelove"), "Extensionless server title must not truncate at 'Dr.'")
+
+        // Real video extension must still be stripped cleanly
+        let q3 = TMDBMetadataCacheService.extractSearchQuery(from: "Dr.Strangelove.1964.1080p.mkv")
+        XCTAssertEqual(q3.year, "1964")
+        XCTAssertTrue(q3.title.lowercased().contains("strangelove"))
+    }
+
+    func testNextEpisodeResolverMixedSingleAndSplitPartsAndTombstoneMasking() {
+        let now = Date()
+        // 1. Mixed single-file + CD1/CD2 of the same edition: completing single-file completes the movie
+        let single = VFSEntry(name: "LOTR.2001.2160p.mkv", relativePath: "LOTR/LOTR.2001.2160p.mkv", isDirectory: false, size: 8000)
+        let cd1 = VFSEntry(name: "LOTR.2001.1080p.CD1.mkv", relativePath: "LOTR/LOTR.2001.1080p.CD1.mkv", isDirectory: false, size: 2000)
+        let cd2 = VFSEntry(name: "LOTR.2001.1080p.CD2.mkv", relativePath: "LOTR/LOTR.2001.1080p.CD2.mkv", isDirectory: false, size: 2000)
+        let mixedMovie = GalleryTitle(
+            id: "movie-mixed", sourceKey: "src", title: "LOTR", year: "2001", genres: [],
+            poster: nil, backdrop: nil, added: now, seasons: [-1: [single, cd1, cd2]]
+        )
+        let singleDone = NextEpisodeResolver.summarize(for: mixedMovie, hasAnyProgress: true) { entry in
+            entry.relativePath == single.relativePath ? EpisodeProgressSnapshot(seconds: 1000, duration: 1000, updated: now) : nil
+        }
+        XCTAssertTrue(singleDone.isWatched, "Completing whole-file version must complete mixed whole+split-disc movie")
+
+        // 2. Split-part TV episode advances Part 1 -> Part 2 before jumping to E02
+        let e1p1 = VFSEntry(name: "Show.S01E01.Part1.mkv", relativePath: "Show/Show.S01E01.Part1.mkv", isDirectory: false, size: 1000)
+        let e1p2 = VFSEntry(name: "Show.S01E01.Part2.mkv", relativePath: "Show/Show.S01E01.Part2.mkv", isDirectory: false, size: 1000)
+        let e2 = VFSEntry(name: "Show.S01E02.mkv", relativePath: "Show/Show.S01E02.mkv", isDirectory: false, size: 1000)
+        let splitSeries = GalleryTitle(
+            id: "tv-split", sourceKey: "src", title: "Show", year: "2024", genres: [],
+            poster: nil, backdrop: nil, added: now, seasons: [1: [e1p1, e1p2, e2]]
+        )
+        let afterE1P1 = NextEpisodeResolver.summarize(for: splitSeries, hasAnyProgress: true) { entry in
+            entry.relativePath == e1p1.relativePath ? EpisodeProgressSnapshot(seconds: 100, duration: 100, updated: now) : nil
+        }
+        XCTAssertEqual(afterE1P1.overall?.entry.relativePath, e1p2.relativePath, "Completing E01 Part 1 must advance to E01 Part 2")
+
+        // 3. Newer tombstone masks older completed variant in resolve() so Continue Watching does not advance past it
+        let e1v1 = VFSEntry(name: "Show.S01E01.1080p.mkv", relativePath: "Show/Show.S01E01.1080p.mkv", isDirectory: false, size: 1000)
+        let e1v2 = VFSEntry(name: "Show.S01E01.2160p.mkv", relativePath: "Show/Show.S01E01.2160p.mkv", isDirectory: false, size: 4000)
+        let mvSeries = GalleryTitle(
+            id: "tv-tombstone", sourceKey: "src", title: "Show", year: "2024", genres: [],
+            poster: nil, backdrop: nil, added: now, seasons: [1: [e1v1, e1v2, e2]]
+        )
+        let afterTombstone = NextEpisodeResolver.summarize(for: mvSeries, hasAnyProgress: true) { entry in
+            if entry.relativePath == e1v1.relativePath {
+                return EpisodeProgressSnapshot(seconds: 100, duration: 100, updated: now)
+            }
+            if entry.relativePath == e1v2.relativePath {
+                return EpisodeProgressSnapshot.cleared(at: now.addingTimeInterval(20))
+            }
+            return nil
+        }
+        XCTAssertEqual(afterTombstone.overall?.isContinueWatching, false, "Newer unwatched tombstone on 4K variant must clear Continue Watching")
+        XCTAssertNotEqual(afterTombstone.overall?.entry.relativePath, e2.relativePath, "Newer unwatched tombstone on 4K variant must mask older watched 1080p and not advance to E02")
+    }
+
+    func testSanitizedSubtitleFilenameStripsLeadingDotsAndCloudSyncPreservesDismissal() {
+        let safe = OnlineSubtitleService.sanitizedSubtitleFilename("..hidden.sub.srt", fileId: 99, language: "zh-cn")
+        XCTAssertFalse(safe.hasPrefix("."), "Sanitized subtitle filename must never start with '.'")
+        XCTAssertTrue(safe.hasSuffix(".srt"))
+
+        let tDismiss = Date(timeIntervalSince1970: 1000)
+        let tBookmark = Date(timeIntervalSince1970: 2000)
+        let local = CloudSyncPayload(
+            titleFlags: [
+                "show-1": TitleUserFlags(bookmarked: false, favorited: false, continueWatchingDismissedAt: tDismiss, updated: tDismiss)
+            ],
+            updatedAt: tDismiss
+        )
+        let remote = CloudSyncPayload(
+            titleFlags: [
+                "show-1": TitleUserFlags(bookmarked: true, favorited: false, continueWatchingDismissedAt: nil, updated: tBookmark)
+            ],
+            updatedAt: tBookmark
+        )
+        let merged = CloudSyncMerger.merge(local: local, remote: remote)
+        XCTAssertEqual(merged.titleFlags["show-1"]?.bookmarked, true)
+        XCTAssertEqual(merged.titleFlags["show-1"]?.continueWatchingDismissedAt, tDismiss, "Bookmark toggle on another device must not wipe continueWatchingDismissedAt")
+    }
+
+    func testOnlineSubtitleSeason2EpisodeOnlyFilenameIsNotFalselyFiltered() async {
+        final class OSStubProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let json = """
+                {
+                  "data": [
+                    {
+                      "id": "101",
+                      "attributes": {
+                        "language": "zh-cn",
+                        "download_count": 500,
+                        "release": "Awesome.Show.EP05.1080p",
+                        "feature_details": { "season_number": 2, "episode_number": 5 },
+                        "files": [{ "file_id": 1001, "file_name": "Awesome.Show.EP05.srt" }]
+                      }
+                    },
+                    {
+                      "id": "102",
+                      "attributes": {
+                        "language": "zh-cn",
+                        "download_count": 900,
+                        "release": "Awesome.Show.S01E05.1080p",
+                        "feature_details": { "season_number": 2, "episode_number": 5 },
+                        "files": [{ "file_id": 1002, "file_name": "Awesome.Show.S01E05.srt" }]
+                      }
+                    }
+                  ]
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [OSStubProtocol.self]
+        let service = OnlineSubtitleService(
+            cacheDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("orbiray-os-s2-\(UUID().uuidString)"),
+            urlSession: URLSession(configuration: cfg)
+        )
+        let report = await service.search(
+            query: "Awesome Show",
+            season: 2,
+            episode: 5,
+            languages: ["zh-cn"],
+            apiKey: "dummy-test-key"
+        )
+        XCTAssertEqual(report.results.map(\.fileId), [1001], "Season 2 episode-only filename (EP05) must survive while explicit S01E05 is rejected")
+    }
+
+    @MainActor
+    func testHomeCustomizationStoreCollectionsPlaylistsAndSmartFilters() {
+        let suiteName = "orbiray.test.home.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = HomeCustomizationStore(defaults: defaults)
+        XCTAssertTrue(store.isSectionVisible(.continueWatching))
+        store.setSectionVisible(.movies, false)
+        XCTAssertFalse(store.isSectionVisible(.movies))
+        store.moveSection(.favorites, delta: -1)
+
+        // 自建合集（混编电影与电视剧）与片单
+        let col = store.createCustomCollection(name: "科幻神作", initialTitleID: "t1")
+        XCTAssertNotNil(col)
+        store.toggleTitle("t2", inCustomCollection: col!.id)
+        XCTAssertEqual(store.config.customCollections.first?.titleIDs, ["t1", "t2"])
+
+        let pl = store.createPlaylist(name: "周末影单", initialTitleID: "t1")
+        XCTAssertNotNil(pl)
+        store.toggleTitle("t2", inPlaylist: pl!.id)
+        XCTAssertEqual(store.config.libraryPlaylists.first?.titleIDs, ["t1", "t2"])
+
+        // 固定智能筛选与目录
+        let filter = LibrarySmartFilter(
+            name: "4K HDR 高分电影",
+            mediaKind: .movies,
+            watchStatus: .unwatched,
+            decade: "2020s",
+            resolutionTag: "4K",
+            hdrOnly: true,
+            atmosOrSurroundOnly: true,
+            contentRating: "PG-13",
+            minRating: 8.0
+        )
+        store.pinSmartFilter(filter)
+        store.pinFolder(name: "纪录片", sourceKey: "local:1", relativePath: "Docs")
+        XCTAssertTrue(store.isFolderPinned(sourceKey: "local:1", relativePath: "Docs"))
+
+        // 重新加载 UserDefaults 应完整保留
+        let reloaded = HomeCustomizationStore(defaults: defaults)
+        XCTAssertFalse(reloaded.isSectionVisible(.movies))
+        XCTAssertEqual(reloaded.config.customCollections.count, 1)
+        XCTAssertEqual(reloaded.config.libraryPlaylists.count, 1)
+        XCTAssertEqual(reloaded.config.pinnedShortcuts.count, 2)
+
+        // 智能筛选规则匹配校验
+        let entry4K = VFSEntry(
+            name: "Dune.2021.2160p.DV.HDR10.TrueHD.Atmos.mkv",
+            relativePath: "Movies/Dune.2021.2160p.DV.HDR10.TrueHD.Atmos.mkv",
+            isDirectory: false,
+            size: 1024
+        )
+        let title4K = GalleryTitle(
+            id: "t1",
+            sourceKey: "local:1",
+            title: "沙丘",
+            year: "2021",
+            genres: ["科幻"],
+            poster: nil,
+            backdrop: nil,
+            added: Date(),
+            seasons: [0: [entry4K]],
+            rating: 8.4,
+            contentRating: "PG-13"
+        )
+        let item4K = GalleryDisplayItem(title: title4K, season: nil)
+        XCTAssertEqual(title4K.releaseDecade, "2020s")
+        XCTAssertTrue(title4K.detectedResolutionTags.contains("4K"))
+        XCTAssertFalse(title4K.detectedHDRTags.isEmpty)
+        XCTAssertFalse(title4K.detectedAudioTags.isEmpty)
+        XCTAssertTrue(
+            filter.matches(item4K, watching: [:], unwatchedCounts: [:], watchedTitleIDs: [], watchedCardIDs: [])
+        )
+        XCTAssertFalse(
+            filter.matches(item4K, watching: [:], unwatchedCounts: [:], watchedTitleIDs: ["t1"], watchedCardIDs: ["t1"])
+        )
+    }
 }

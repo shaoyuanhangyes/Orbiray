@@ -133,24 +133,40 @@ public actor OfflineDownloadEngine {
         #endif
     }
 
+    private struct QueuedJob {
+        let id: String
+        let generation: UInt64
+        let expectedSize: UInt64
+        let sourceModifiedAt: Date?
+        let openHandle: @Sendable () async throws -> any VFSFileHandle
+        let onChange: (@Sendable () async -> Void)?
+        let previousTask: Task<Void, Never>?
+    }
+
     private let storageDirectory: URL
     private let filesDirectory: URL
+    private let subtitlesDirectory: URL
     private let manifestURL: URL
     private let downloadsAllowed: Bool
+    private let maxConcurrentDownloads: Int
     private var items: [String: OfflineDownloadItem] = [:]
     private var activeTasks: [String: Task<Void, Never>] = [:]
+    private var pendingQueue: [QueuedJob] = []
     private var taskGenerations: [String: UInt64] = [:]
     private var chunkSize: Int
 
     public init(
         storageDirectory: URL,
         chunkSize: Int = 512 * 1024,
+        maxConcurrentDownloads: Int = 2,
         allowDownloadsOverride: Bool? = nil
     ) {
         self.storageDirectory = storageDirectory
         self.filesDirectory = storageDirectory.appendingPathComponent("files", isDirectory: true)
+        self.subtitlesDirectory = storageDirectory.appendingPathComponent("subtitles", isDirectory: true)
         self.manifestURL = storageDirectory.appendingPathComponent("manifest.json")
         self.chunkSize = max(64 * 1024, chunkSize)
+        self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.downloadsAllowed = allowDownloadsOverride ?? Self.isPermanentDownloadSupported
         if let data = try? Data(contentsOf: manifestURL),
            let decoded = try? JSONDecoder().decode([String: OfflineDownloadItem].self, from: data) {
@@ -196,14 +212,90 @@ public actor OfflineDownloadEngine {
         return url
     }
 
+    public func saveCompanionSubtitle(
+        sourceKey: String,
+        relativePath: String,
+        filename: String,
+        data: Data,
+        requireExistingItem: Bool = false
+    ) {
+        guard downloadsAllowed, !data.isEmpty else { return }
+        let id = OfflineDownloadItem.stableId(sourceKey: sourceKey, relativePath: relativePath)
+        if requireExistingItem && items[id] == nil { return }
+        let trimmedName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty,
+              trimmedName != ".",
+              trimmedName != "..",
+              !trimmedName.contains("/"),
+              !trimmedName.contains("\\"),
+              !trimmedName.contains("\0") else { return }
+        let dir = subtitlesDirectory.appendingPathComponent(id, isDirectory: true).standardizedFileURL
+        let destination = dir.appendingPathComponent(trimmedName).standardizedFileURL
+        guard destination.deletingLastPathComponent() == dir else { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: destination, options: .atomic)
+    }
+
+    public func companionSubtitleURLs(sourceKey: String, relativePath: String) -> [URL] {
+        guard downloadsAllowed else { return [] }
+        let id = OfflineDownloadItem.stableId(sourceKey: sourceKey, relativePath: relativePath)
+        let dir = subtitlesDirectory.appendingPathComponent(id, isDirectory: true)
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        // VobSub (.idx + .sub) 配对过滤：有同名 .idx 时隐藏二进制 .sub；缺少同名 .sub 时隐藏孤立 .idx。
+        let idxStems = Set(urls.filter { $0.pathExtension.lowercased() == "idx" }
+            .map { $0.deletingPathExtension().lastPathComponent.lowercased() })
+        let subStems = Set(urls.filter { $0.pathExtension.lowercased() == "sub" }
+            .map { $0.deletingPathExtension().lastPathComponent.lowercased() })
+        let filtered = urls.filter { url in
+            let ext = url.pathExtension.lowercased()
+            let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+            if ext == "sub" && idxStems.contains(stem) { return false }
+            if ext == "idx" && !subStems.contains(stem) { return false }
+            return true
+        }
+        return filtered.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    public func cancelUnfinished(forSourceId sourceId: String, onChange: (@Sendable () async -> Void)? = nil) {
+        let targets = items.values.filter { $0.sourceId == sourceId && $0.state != .completed }.map(\.id)
+        for id in targets {
+            delete(id: id, onChange: nil)
+        }
+        if !targets.isEmpty, let onChange {
+            Task { await onChange() }
+        }
+    }
+
     public func totalStorageBytes() -> UInt64 {
-        guard let entries = try? FileManager.default.contentsOfDirectory(
+        var total: UInt64 = 0
+        if let entries = try? FileManager.default.contentsOfDirectory(
             at: filesDirectory,
             includingPropertiesForKeys: nil
-        ) else { return 0 }
-        var total: UInt64 = 0
-        for entry in entries {
-            total += currentFileSize(at: entry)
+        ) {
+            for entry in entries {
+                total += currentFileSize(at: entry)
+            }
+        }
+        if let subDirs = try? FileManager.default.contentsOfDirectory(
+            at: subtitlesDirectory,
+            includingPropertiesForKeys: nil
+        ) {
+            for subDir in subDirs {
+                if let subFiles = try? FileManager.default.contentsOfDirectory(
+                    at: subDir,
+                    includingPropertiesForKeys: nil
+                ) {
+                    for f in subFiles {
+                        total += currentFileSize(at: f)
+                    }
+                }
+            }
         }
         return total
     }
@@ -248,8 +340,13 @@ public actor OfflineDownloadEngine {
             }
         }
 
-        let previousTask = activeTasks[id]
+        let queuedPrev = pendingQueue.first(where: { $0.id == id })?.previousTask
+        let previousTask = activeTasks.removeValue(forKey: id) ?? queuedPrev ?? inFlightTasks[id]
         previousTask?.cancel()
+        if let handle = activeHandles.removeValue(forKey: id) {
+            Task { await handle.cancel() }
+        }
+        pendingQueue.removeAll { $0.id == id }
         let generation = bumpGeneration(for: id)
 
         let partURL = partFileURL(for: id)
@@ -294,70 +391,123 @@ public actor OfflineDownloadEngine {
         items[id] = record
         persistManifest()
 
-        let newTask = Task { [weak self] in
-            // 等待同一条目的旧任务安全关闭文件句柄后再开始，杜绝并发写同一个 .part 文件。
-            if let previousTask {
-                await previousTask.value
-            }
-            await self?.runDownload(
-                id: id,
-                generation: generation,
-                expectedSize: expectedSize,
-                sourceModifiedAt: sourceModifiedAt,
-                openHandle: openHandle,
-                onChange: onChange
-            )
-        }
-        activeTasks[id] = newTask
+        pendingQueue.removeAll { $0.id == id }
+        let job = QueuedJob(
+            id: id,
+            generation: generation,
+            expectedSize: expectedSize,
+            sourceModifiedAt: sourceModifiedAt,
+            openHandle: openHandle,
+            onChange: onChange,
+            previousTask: previousTask
+        )
+        pendingQueue.append(job)
+        drainPendingQueue()
         return record
     }
 
+    private var inFlightTasks: [String: Task<Void, Never>] = [:]
+    private var activeHandles: [String: any VFSFileHandle] = [:]
+
+    private func drainPendingQueue() {
+        while activeTasks.count < maxConcurrentDownloads, !pendingQueue.isEmpty {
+            let next = pendingQueue.removeFirst()
+            guard isCurrent(id: next.id, generation: next.generation) else { continue }
+            let task = Task { [weak self] in
+                if let prev = next.previousTask {
+                    await prev.value
+                }
+                await self?.runDownload(
+                    id: next.id,
+                    generation: next.generation,
+                    expectedSize: next.expectedSize,
+                    sourceModifiedAt: next.sourceModifiedAt,
+                    openHandle: next.openHandle,
+                    onChange: next.onChange
+                )
+            }
+            activeTasks[next.id] = task
+            inFlightTasks[next.id] = task
+        }
+    }
+
     public func pause(id: String, onChange: (@Sendable () async -> Void)? = nil) {
-        _ = bumpGeneration(for: id)
-        let oldTask = activeTasks.removeValue(forKey: id)
+        let newGen = bumpGeneration(for: id)
+        pendingQueue.removeAll { $0.id == id }
+        let oldTask = activeTasks.removeValue(forKey: id) ?? inFlightTasks[id]
         oldTask?.cancel()
+        if let handle = activeHandles.removeValue(forKey: id) {
+            Task { await handle.cancel() }
+        }
+        if let oldTask {
+            Task { [weak self] in
+                await oldTask.value
+                await self?.clearInFlightIfUnchanged(id: id, generation: newGen)
+            }
+        } else {
+            inFlightTasks[id] = nil
+        }
         guard var item = items[id], item.state != .completed else { return }
         item.downloadedBytes = currentFileSize(at: partFileURL(for: id))
         item.state = .paused
         item.updatedAt = Date()
         items[id] = item
         persistManifest()
+        drainPendingQueue()
         if let onChange {
             Task { await onChange() }
         }
     }
 
     public func delete(id: String, onChange: (@Sendable () async -> Void)? = nil) {
-        _ = bumpGeneration(for: id)
-        let oldTask = activeTasks.removeValue(forKey: id)
+        let newGen = bumpGeneration(for: id)
+        pendingQueue.removeAll { $0.id == id }
+        let oldTask = activeTasks.removeValue(forKey: id) ?? inFlightTasks[id]
         oldTask?.cancel()
+        if let handle = activeHandles.removeValue(forKey: id) {
+            Task { await handle.cancel() }
+        }
         let existing = items.removeValue(forKey: id)
         persistManifest()
-        if existing != nil {
-            let partURL = partFileURL(for: id)
-            let finalURL = existing?.localFileName.map { filesDirectory.appendingPathComponent($0) }
-            try? FileManager.default.removeItem(at: partURL)
-            if let finalURL {
-                try? FileManager.default.removeItem(at: finalURL)
-            }
-            // 若旧任务正在退出，等它释放句柄后再补删一次确保无残留 .part。
-            if let oldTask {
-                Task { [weak self] in
-                    await oldTask.value
-                    await self?.cleanupFilesIfDeleted(id: id, partURL: partURL, finalURL: finalURL)
-                }
-            }
+        let partURL = partFileURL(for: id)
+        let finalURL = existing?.localFileName.map { filesDirectory.appendingPathComponent($0) }
+        let subDir = subtitlesDirectory.appendingPathComponent(id, isDirectory: true)
+        try? FileManager.default.removeItem(at: partURL)
+        if let finalURL {
+            try? FileManager.default.removeItem(at: finalURL)
         }
+        try? FileManager.default.removeItem(at: subDir)
+        if let oldTask {
+            // 若旧任务正在退出，等它释放句柄后再补删文件并清理 inFlightTasks / taskGenerations 避免内存滞留。
+            Task { [weak self] in
+                await oldTask.value
+                await self?.cleanupFilesIfDeleted(id: id, generation: newGen, partURL: partURL, finalURL: finalURL)
+            }
+        } else {
+            inFlightTasks.removeValue(forKey: id)
+            taskGenerations.removeValue(forKey: id)
+        }
+        drainPendingQueue()
         if let onChange {
             Task { await onChange() }
         }
     }
 
-    private func cleanupFilesIfDeleted(id: String, partURL: URL, finalURL: URL?) {
+    private func clearInFlightIfUnchanged(id: String, generation: UInt64) {
+        if taskGenerations[id] == generation {
+            inFlightTasks.removeValue(forKey: id)
+        }
+    }
+
+    private func cleanupFilesIfDeleted(id: String, generation: UInt64, partURL: URL, finalURL: URL?) {
         guard items[id] == nil else { return }
         try? FileManager.default.removeItem(at: partURL)
         if let finalURL {
             try? FileManager.default.removeItem(at: finalURL)
+        }
+        if taskGenerations[id] == generation {
+            inFlightTasks.removeValue(forKey: id)
+            taskGenerations.removeValue(forKey: id)
         }
     }
 
@@ -372,7 +522,10 @@ public actor OfflineDownloadEngine {
         defer {
             if taskGenerations[id] == generation {
                 activeTasks[id] = nil
+                inFlightTasks[id] = nil
+                activeHandles[id] = nil
             }
+            drainPendingQueue()
         }
         guard !Task.isCancelled, isCurrent(id: id, generation: generation), var item = items[id] else { return }
         item.state = .downloading
@@ -398,6 +551,9 @@ public actor OfflineDownloadEngine {
             try FileManager.default.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
             let handle = try await openHandle()
             remoteHandle = handle
+            if isCurrent(id: id, generation: generation) {
+                activeHandles[id] = handle
+            }
             guard !Task.isCancelled, isCurrent(id: id, generation: generation) else { return }
 
             let total = handle.length
@@ -525,9 +681,34 @@ public actor OfflineDownloadEngine {
                 throw OfflineDownloadError.lengthMismatch(expected: total, actual: actualDiskSize)
             }
 
-            let ext = URL(fileURLWithPath: item.filename).pathExtension.lowercased()
-            let safeExt = ext.isEmpty ? "mkv" : ext
-            let finalName = "\(id).\(safeExt)"
+            func validatedExtension(_ candidate: String) -> String? {
+                let lower = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                switch lower {
+                case "matroska": return "mkv"
+                case "mpegts": return "ts"
+                default:
+                    guard !lower.isEmpty, lower.count <= 8,
+                          lower.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) else {
+                        return nil
+                    }
+                    return lower
+                }
+            }
+            var safeExt: String?
+            if item.relativePath.hasPrefix("item:") || item.relativePath.hasPrefix("part:") {
+                let parts = item.relativePath.split(separator: "|", maxSplits: 2).map(String.init)
+                if parts.count > 1, let candidate = validatedExtension(parts[1]) {
+                    safeExt = candidate
+                }
+            }
+            if safeExt == nil {
+                let fileExt = URL(fileURLWithPath: item.filename).pathExtension.lowercased()
+                if VFSMimeType.videoExtensions.contains(fileExt), let candidate = validatedExtension(fileExt) {
+                    safeExt = candidate
+                }
+            }
+            let finalExt = safeExt ?? "mkv"
+            let finalName = "\(id).\(finalExt)"
             let finalURL = filesDirectory.appendingPathComponent(finalName)
             guard isCurrent(id: id, generation: generation) else { return }
             if FileManager.default.fileExists(atPath: finalURL.path) {

@@ -68,6 +68,8 @@ private struct CachedTMDBRecord: Codable, Sendable {
     let cachedAt: Date
     var imdbId: String? = nil
     var originalTitle: String? = nil
+    var collectionId: Int? = nil
+    var collectionName: String? = nil
 
     struct CachedCastMember: Codable, Sendable {
         var profilePath: String? = nil
@@ -153,16 +155,24 @@ public actor TMDBMetadataCacheService {
         var key: String { "\(provider.rawValue)-\(isTV ? "tv" : "movie")-\(remoteId)" }
     }
 
-    /// 供主屏幕冷启动 `gallery(sources:)` 使用的轻量元数据摘要（跳过 `episodes`/`cast`/`overview` 巨量 JSON 反序列化）。
+    /// 供主屏幕冷启动 `gallery(sources:)` 使用的轻量元数据摘要（跳过 `episodes`/`overview` 巨量 JSON 反序列化）。
     private struct GalleryRecordSummary: Decodable, Sendable {
+        struct CastNameOnly: Decodable, Sendable {
+            let name: String
+        }
         let tmdbId: Int
         let mediaType: String
         let displayTitle: String
         let year: String?
+        let rating: String?
+        let contentRating: String?
         let genres: [String]
+        let cast: [CastNameOnly]?
         let cachedAt: Date
         let imdbId: String?
         let originalTitle: String?
+        let collectionId: Int?
+        let collectionName: String?
     }
 
     private struct GalleryLocalText: Decodable, Sendable {
@@ -207,7 +217,7 @@ public actor TMDBMetadataCacheService {
         "folder:" + sourceKey + ":" + fastSHA256Hex(path)
     }
 
-    private static func normalizedRelativeDirectory(of relativePath: String) -> String {
+    public static func normalizedRelativeDirectory(of relativePath: String) -> String {
         let normalized = relativePath
             .replacingOccurrences(of: "\\", with: "/")
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -1409,28 +1419,99 @@ public actor TMDBMetadataCacheService {
         try? FileManager.default.removeItem(at: cacheDirectory)
     }
 
-    /// 清除单个影片/文件夹的元数据缓存，便于重新刮削。
-    public func invalidateCache(for filename: String, sourceKey: String? = nil, relativePath: String? = nil) {
+    /// 清除单个影片/文件夹的元数据缓存，便于重新刮削；可选同时移除手动绑定以恢复自动识别。
+    public func invalidateCache(
+        for filename: String,
+        sourceKey: String? = nil,
+        relativePath: String? = nil,
+        clearManualBinding: Bool = false
+    ) {
         let query = Self.extractSearchQuery(from: filename)
-        guard !query.title.isEmpty else { return }
-        let key = storageKey(query, Self.extractSeasonNumber(from: filename), filename: filename,
-                             sourceKey: sourceKey, relativePath: relativePath)
-        let existingRecord = loadRecord(cacheKey: key)
+        let localSeason = Self.extractSeasonNumber(from: filename)
+        let hasValidTitle = !query.title.isEmpty
+        let ownKey = hasValidTitle ? Self.cacheKey(for: query) : ""
+        let key = hasValidTitle
+            ? storageKey(query, localSeason, filename: filename, sourceKey: sourceKey, relativePath: relativePath)
+            : ""
+        let existingRecord = hasValidTitle ? loadRecord(cacheKey: key) : nil
         let identity = existingRecord.map {
             $0.tmdbId > 0 ? "tmdb-tv-\($0.tmdbId)" : ($0.imdbId.map { "cinemeta-series-\($0)" } ?? key)
         } ?? key
-        repairs[key]?.cancel()
-        posterAttempts[key] = nil
+        var removedManualBinding = false
+        if clearManualBinding {
+            var updated = bindings
+            if let sourceKey, let relativePath {
+                if updated.removeValue(forKey: Self.itemBindingKey(sourceKey: sourceKey, relativePath: relativePath)) != nil {
+                    removedManualBinding = true
+                }
+                // 同步移除直接父目录及可穿透祖先目录的显式文件夹覆盖
+                var dir = Self.normalizedRelativeDirectory(of: relativePath)
+                var depth = 0
+                while !dir.isEmpty && depth <= 3 {
+                    if updated.removeValue(forKey: Self.folderKey(sourceKey: sourceKey, path: dir)) != nil {
+                        removedManualBinding = true
+                    }
+                    if updated.removeValue(forKey: Self.folderKey(sourceKey: sourceKey, path: "/" + dir)) != nil {
+                        removedManualBinding = true
+                    }
+                    let leaf = (dir as NSString).lastPathComponent
+                    let parent = (dir as NSString).deletingLastPathComponent
+                    guard !parent.isEmpty, parent != ".", parent != "/",
+                          Self.isTechnicalSubfolderName(leaf) || Self.explicitSeason(in: leaf) != nil else { break }
+                    dir = parent
+                    depth += 1
+                }
+            }
+            if updated.removeValue(forKey: Self.fileBindingKey(for: filename)) != nil {
+                removedManualBinding = true
+            }
+            if hasValidTitle {
+                if updated.removeValue(forKey: ownKey + "#s" + String(localSeason ?? 1)) != nil {
+                    removedManualBinding = true
+                }
+                if updated.removeValue(forKey: ownKey) != nil {
+                    removedManualBinding = true
+                }
+            }
+            if removedManualBinding {
+                bindings = updated
+                if let encoded = try? JSONEncoder().encode(updated) {
+                    try? encoded.write(to: bindingURL, options: .atomic)
+                }
+                if let sourceKey { parsedSources[sourceKey] = nil } else { parsedSources.removeAll() }
+            }
+        }
+        guard hasValidTitle else {
+            if removedManualBinding {
+                seasonResponses.removeAll()
+                invalidateDirectoryConsistency()
+                invalidateGallerySnapshot()
+            }
+            return
+        }
+        // 清除手动绑定且原存储键为共享 TMDB/Cinemeta 目录（key != ownKey，含 directoryConsistency 推导出的共享键）时，
+        // 绝不删除共享缓存目录，避免误删另一部在库影片的元数据；仅彻底失效本条目的 ownKey 缓存。
+        let lowerKey = key.lowercased()
+        let isSharedIdentityKey = (key != ownKey) && (lowerKey.hasPrefix("tmdb-") || lowerKey.hasPrefix("cinemeta-"))
+        let keysToPurge: [String] = ((clearManualBinding && isSharedIdentityKey) || (removedManualBinding && key != ownKey))
+            ? [ownKey]
+            : Array(Set([key, ownKey]))
+        for purgeKey in keysToPurge {
+            repairs[purgeKey]?.cancel()
+            posterAttempts[purgeKey] = nil
+            memoryCache.removeValue(forKey: purgeKey)
+            summaryCache.removeValue(forKey: purgeKey)
+            let dirPrefix = entryDirectory(for: purgeKey).path
+            seasonYearCache = seasonYearCache.filter { !$0.key.hasPrefix(dirPrefix) }
+            seasonMemoryCache = seasonMemoryCache.filter { !$0.key.hasPrefix("\(purgeKey)#") }
+            if !purgeKey.hasPrefix("手动填写-") {
+                try? FileManager.default.removeItem(at: entryDirectory(for: purgeKey))
+            }
+        }
         seasonResponses.removeAll()
-        memoryCache.removeValue(forKey: key)
-        summaryCache.removeValue(forKey: key)
-        let keyDirPrefix = entryDirectory(for: key).path
-        seasonYearCache = seasonYearCache.filter { !$0.key.hasPrefix(keyDirPrefix) }
         invalidateDirectoryConsistency()
         invalidateGallerySnapshot()
         invalidateEpisodeStills(for: identity)
-        seasonMemoryCache = seasonMemoryCache.filter { !$0.key.hasPrefix("\(key)#") }
-        if !key.hasPrefix("手动填写-") { try? FileManager.default.removeItem(at: entryDirectory(for: key)) }
     }
 
     private actor Issues {
@@ -1752,11 +1833,25 @@ public actor TMDBMetadataCacheService {
     private static let queryBracketRegex = try? NSRegularExpression(pattern: #"\[[^\]]*\]|\([^\)]*\)|【[^】]*】|\{[^\}]*\}"#)
     private static let queryCutoffRegex = try? NSRegularExpression(pattern: #"(?i)(?:(?:^|[\s._-])(?:S\d{1,2}E\d{1,4}|S\d{1,2}|Season[ ._-]*\d{1,2}|第\s*\d+\s*[集话話季]|EP?\d{1,4}|(?:19|20)\d{2}|4320p|2160p|1080[pi]|720p|480p|4k|uhd|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|(?:8|10|12)bit|av1|dts[ .-]?hd|ddp\d*|hdr10\+?|hdr|dovi|dv|hevc|x265|h\.?265|x264|h\.?264|imax|atmos|truehd|dts|aac|flac|multi|director'?s[ ._-]*cut|extended[ ._-]*(?:cut|edition)|theatrical[ ._-]*(?:cut|edition)|final[ ._-]*cut|ultimate[ ._-]*(?:edition|cut)|special[ ._-]*edition|unrated|uncut|remastered|open[ ._-]*matte|cd\d{1,2}|disc[ ._-]?\d{1,2}|disk[ ._-]?\d{1,2})\b.*|(?:导演剪辑版|导剪版|加长版|院线版|公映版|终极剪辑版|终极版|未删减版|未分级版|黑白版|重制版).*)"#)
 
+    private static let knownMediaExtensions: Set<String> = VFSMimeType.videoExtensions.union([
+        "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "sami", "nfo", "iso", "bdmv", "mpls"
+    ])
+
+    /// 仅当末尾扩展名属于已知媒体/字幕扩展名时才剥离，防止无扩展名的 Emby/Jellyfin/Plex 片名（如 `Dr. Strangelove (1964)`、`Mr. Nobody (2009)`）被 `deletingPathExtension` 误截断。
+    public static func strippingKnownMediaExtension(_ filename: String) -> String {
+        let lastComponent = (filename as NSString).lastPathComponent
+        let ext = (lastComponent as NSString).pathExtension.lowercased()
+        if !ext.isEmpty && knownMediaExtensions.contains(ext) {
+            return (lastComponent as NSString).deletingPathExtension
+        }
+        return lastComponent
+    }
+
     public static func extractSearchQuery(from filename: String) -> SearchQuery {
         if let arc = VideoFilenameMetadataParser.storyEpisode(filename) {
             return extractSearchQuery(from: arc.title + ".S01E01.mkv")
         }
-        let stem = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
+        let stem = strippingKnownMediaExtension(filename)
         let parsed = VideoFilenameMetadataParser.parse(filename: filename)
         let hasBracketEpisode = VideoFilenameMetadataParser.extractSeasonEpisode(from: stem) != nil
         let isTV = hasBracketEpisode || normalizedSeasonName(stem).range(
@@ -1893,10 +1988,15 @@ public actor TMDBMetadataCacheService {
             mediaType: record.mediaType,
             displayTitle: record.displayTitle,
             year: record.year,
+            rating: record.rating,
+            contentRating: record.contentRating,
             genres: record.genres,
+            cast: record.cast.map { .init(name: $0.name) },
             cachedAt: record.cachedAt,
             imdbId: record.imdbId,
-            originalTitle: record.originalTitle
+            originalTitle: record.originalTitle,
+            collectionId: record.collectionId,
+            collectionName: record.collectionName
         )
         invalidateDirectoryConsistency()
         invalidateGallerySnapshot()
@@ -2391,6 +2491,8 @@ public actor TMDBMetadataCacheService {
             cachedAt: Date()
         )
         record.originalTitle = detail.originalTitle
+        record.collectionId = detail.collectionId
+        record.collectionName = detail.collectionName
         saveToDisk(cacheKey: cacheKey, record: record, backdrop: bd, poster: ps, seedChinese: true)
         enqueueTranslation(cacheKey)
 
@@ -2542,6 +2644,8 @@ public actor TMDBMetadataCacheService {
         let cast: [VideoCastMember]
         let backdropPath: String?
         let posterPath: String?
+        let collectionId: Int?
+        let collectionName: String?
     }
 
     private func fetchTMDBDetail(id: Int, mediaType: String, apiKey: String) async -> FetchedDetail? {
@@ -2568,6 +2672,7 @@ public actor TMDBMetadataCacheService {
             struct ReleaseDatesWrap: Decodable { let results: [ReleaseDatesCountry]? }
             struct ContentRatingItem: Decodable { let iso_3166_1: String?; let rating: String? }
             struct ContentRatingsWrap: Decodable { let results: [ContentRatingItem]? }
+            struct BelongsToCollection: Decodable { let id: Int; let name: String? }
 
             let original_title: String?
             let original_name: String?
@@ -2585,6 +2690,7 @@ public actor TMDBMetadataCacheService {
             let credits: Credits?
             let release_dates: ReleaseDatesWrap?
             let content_ratings: ContentRatingsWrap?
+            let belongs_to_collection: BelongsToCollection?
         }
 
         guard let decoded = try? JSONDecoder().decode(DetailResp.self, from: data) else {
@@ -2614,15 +2720,26 @@ public actor TMDBMetadataCacheService {
         }
 
         var castList: [VideoCastMember] = []
+        var seenCastIndex: [String: Int] = [:]
+        func appendUniqueCast(_ member: VideoCastMember) {
+            if let idx = seenCastIndex[member.id] {
+                if castList[idx].profilePath == nil, member.profilePath != nil {
+                    castList[idx] = member
+                }
+                return
+            }
+            seenCastIndex[member.id] = castList.count
+            castList.append(member)
+        }
         for actor in (decoded.credits?.cast ?? []).prefix(15) {
-            castList.append(VideoCastMember(name: actor.name, role: actor.character ?? "演员", kind: .actor, profilePath: actor.profile_path))
+            appendUniqueCast(VideoCastMember(name: actor.name, role: actor.character ?? "演员", kind: .actor, profilePath: actor.profile_path))
         }
         for crew in (decoded.credits?.crew ?? []) {
             let job = crew.job?.lowercased() ?? ""
             if job == "director" {
-                castList.append(VideoCastMember(name: crew.name, role: "导演", kind: .director, profilePath: crew.profile_path))
+                appendUniqueCast(VideoCastMember(name: crew.name, role: "导演", kind: .director, profilePath: crew.profile_path))
             } else if job == "writer" || job == "screenplay" {
-                castList.append(VideoCastMember(name: crew.name, role: "编剧", kind: .writer, profilePath: crew.profile_path))
+                appendUniqueCast(VideoCastMember(name: crew.name, role: "编剧", kind: .writer, profilePath: crew.profile_path))
             }
         }
 
@@ -2637,7 +2754,9 @@ public actor TMDBMetadataCacheService {
             overview: decoded.overview?.isEmpty == true ? nil : decoded.overview,
             cast: castList,
             backdropPath: decoded.backdrop_path,
-            posterPath: decoded.poster_path
+            posterPath: decoded.poster_path,
+            collectionId: decoded.belongs_to_collection?.id,
+            collectionName: decoded.belongs_to_collection?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 
@@ -2695,6 +2814,10 @@ extension TMDBMetadataCacheService {
         let seasons: [Int: [VFSEntry]]
         let seasonInfos: [Int: SnapshotSeasonInfo]
         let seasonLogicalCounts: [Int: Int]
+        let rating: Double?
+        let castNames: [String]?
+        let collectionId: Int?
+        let collectionName: String?
     }
 
     private struct GallerySnapshot: Codable, Sendable {
@@ -2772,7 +2895,11 @@ extension TMDBMetadataCacheService {
                 added: item.added,
                 seasons: item.seasons,
                 seasonInfos: seasonInfos,
-                seasonLogicalCounts: item.seasonLogicalCounts
+                seasonLogicalCounts: item.seasonLogicalCounts,
+                rating: item.rating,
+                castNames: item.castNames ?? [],
+                collectionId: item.collectionId,
+                collectionName: item.collectionName
             ))
         }
         return rebuilt
@@ -2800,7 +2927,11 @@ extension TMDBMetadataCacheService {
                 added: item.added,
                 seasons: item.seasons,
                 seasonInfos: seasonInfos,
-                seasonLogicalCounts: item.seasonLogicalCounts
+                seasonLogicalCounts: item.seasonLogicalCounts,
+                rating: item.rating,
+                castNames: item.castNames,
+                collectionId: item.collectionId,
+                collectionName: item.collectionName
             )
         }
         let snapshot = GallerySnapshot(signature: signature, titles: snapshotTitles)
@@ -2811,22 +2942,40 @@ extension TMDBMetadataCacheService {
     }
 
     /// Merge only enumerated directories. This never connects to a share or initiates a scrape.
-    public func rememberGallery(source: NetworkMediaSourceConfig, files: [VFSEntry], replacingDirectory: String? = nil, replaceAll: Bool = false, preservingFolders: [String] = []) throws {
+    public func rememberGallery(source: NetworkMediaSourceConfig, files: [VFSEntry], replacingDirectory: String? = nil, replacingSubtree: String? = nil, replaceAll: Bool = false, preservingFolders: [String] = []) throws {
         try Task.checkCancellation()
         guard !source.id.hasPrefix("ephemeral-") else { return }
         let key = GalleryTitle.key(source)
         let videos = files.filter { !$0.isDirectory && $0.isPlayableVideo && !$0.name.hasPrefix(".") }
-        guard replaceAll || !videos.isEmpty || replacingDirectory != nil else { return }
+        guard replaceAll || !videos.isEmpty || replacingDirectory != nil || replacingSubtree != nil else { return }
         var index = try galleryIndex()
         var links = index[key] ?? [:]
+        let normalizedPreserved = preservingFolders.map {
+            $0.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }.filter { !$0.isEmpty }
         if replaceAll {
-            links = preservingFolders.isEmpty ? [:] : links.filter { path, _ in
-                preservingFolders.contains { path.hasPrefix($0 + "/") }
+            links = normalizedPreserved.isEmpty ? [:] : links.filter { path, _ in
+                let norm = path.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                return normalizedPreserved.contains { norm == $0 || norm.hasPrefix($0 + "/") }
+            }
+        }
+        if let replacingSubtree {
+            let root = replacingSubtree
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            links = links.filter { path, _ in
+                let norm = path.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let inSubtree = root.isEmpty || norm == root || norm.hasPrefix(root + "/")
+                guard inSubtree else { return true }
+                // 保留读取失败的子目录，仅清理已成功重扫子树内已被删除的旧条目。
+                return normalizedPreserved.contains { norm == $0 || norm.hasPrefix($0 + "/") }
             }
         }
         if let replacingDirectory {
-            let parent = replacingDirectory.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            links = links.filter { ($0.key as NSString).deletingLastPathComponent != parent }
+            let parent = replacingDirectory
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            links = links.filter { Self.normalizedRelativeDirectory(of: $0.key) != parent }
         }
         for video in videos { links[video.relativePath] = video }
         if links == index[key] { return }
@@ -2876,7 +3025,7 @@ extension TMDBMetadataCacheService {
         let sourceKeys = sources.map(GalleryTitle.key)
         let signature: GallerySnapshotSignature? = fileStamp(for: galleryURL).map { galleryStamp in
             GallerySnapshotSignature(
-                schemaVersion: 1,
+                schemaVersion: 2,
                 sourceKeys: sourceKeys,
                 metadataLang: choice,
                 artworkLang: artwork,
@@ -3032,8 +3181,14 @@ extension TMDBMetadataCacheService {
                         sorted[seasonNum] = ordered
                         logicalCounts[seasonNum] = logicalCount
                     }
+                    let minSaneDate = Date(timeIntervalSince1970: 946_684_800) // 2000-01-01
+                    let maxSaneDate = Date().addingTimeInterval(86_400)
+                    let pendingAdded = sorted.values.joined()
+                        .compactMap(\.modifiedAt)
+                        .filter { $0 >= minSaneDate && $0 <= maxSaneDate }
+                        .max() ?? source.createdAt
                     result.append(GalleryTitle(id: id, sourceKey: key, title: query.title, year: query.year, genres: [],
-                        poster: nil, backdrop: nil, added: source.createdAt, seasons: sorted, seasonLogicalCounts: logicalCounts))
+                        poster: nil, backdrop: nil, added: pendingAdded, seasons: sorted, seasonLogicalCounts: logicalCounts))
                     continue
                 }
                 guard let entries = allRecords[id], !entries.isEmpty else { continue }
@@ -3121,11 +3276,36 @@ extension TMDBMetadataCacheService {
                 }()
                 let poster = singleNonFirstSeasonPoster ?? showFallbackPoster
                 let backdrop = firstImage("backdrop.jpg")
-                let latestAdded = entries.map(\.0.cachedAt).max() ?? record.cachedAt
+                let minSaneDate = Date(timeIntervalSince1970: 946_684_800) // 2000-01-01
+                let maxSaneDate = Date().addingTimeInterval(86_400)
+                let latestFileModified = seasons.values.joined()
+                    .compactMap(\.modifiedAt)
+                    .filter { $0 >= minSaneDate && $0 <= maxSaneDate }
+                    .max()
+                let latestAdded = latestFileModified ?? entries.map(\.0.cachedAt).max() ?? record.cachedAt
                 let showYear = entries.compactMap { $0.0.year }.first { !$0.isEmpty } ?? record.year
+                let parsedRating = entries.compactMap { $0.0.rating.flatMap(Double.init) }.first { $0 > 0 }
+                let castNames: [String] = {
+                    var seen = Set<String>()
+                    var names: [String] = []
+                    for (rec, _) in [bestPair] + entries {
+                        for member in (rec.cast ?? []) {
+                            let trimmed = member.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty && seen.insert(trimmed.lowercased()).inserted {
+                                names.append(trimmed)
+                                if names.count >= 16 { return names }
+                            }
+                        }
+                    }
+                    return names
+                }()
+                let colId = entries.compactMap { $0.0.collectionId }.first
+                let colName = entries.compactMap { $0.0.collectionName }.first { !$0.isEmpty }
+                let cert = entries.compactMap { $0.0.contentRating }.first { !$0.isEmpty }
                 result.append(GalleryTitle(id: id, sourceKey: key, title: title, originalTitle: originalTitle, year: showYear,
                     genres: genres, poster: poster ?? backdrop, backdrop: backdrop, added: latestAdded, seasons: seasons,
-                    seasonInfos: seasonInfos, seasonLogicalCounts: logicalCounts))
+                    seasonInfos: seasonInfos, seasonLogicalCounts: logicalCounts,
+                    rating: parsedRating, contentRating: cert, castNames: castNames, collectionId: colId, collectionName: colName))
             }
         }
         let sorted = result.sorted { $0.added == $1.added ? $0.id < $1.id : $0.added > $1.added }

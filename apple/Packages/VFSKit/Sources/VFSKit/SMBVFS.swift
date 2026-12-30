@@ -1,17 +1,87 @@
 import Foundation
 
+/// SMB2/SMB3 协议方言版本偏好（对应 `libsmb2` `enum smb2_negotiate_version`）。
+/// 注：`libsmb2` 仅支持 SMB2/SMB3；较老 NAS 建议选择「SMB 2.0.2 兼容」。
+public enum SMBDialectVersion: String, CaseIterable, Identifiable, Sendable, Codable, Hashable {
+    case auto
+    case smb2
+    case smb3
+    case smb2_02
+    case smb2_10
+    case smb3_00
+    case smb3_02
+    case smb3_11
+
+    public var id: String { rawValue }
+
+    public var libsmb2Value: UInt32 {
+        switch self {
+        case .auto: return 0
+        case .smb2: return 2
+        case .smb3: return 3
+        case .smb2_02: return 0x0202
+        case .smb2_10: return 0x0210
+        case .smb3_00: return 0x0300
+        case .smb3_02: return 0x0302
+        case .smb3_11: return 0x0311
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动协商 (SMB2/3)"
+        case .smb2: return "仅 SMB 2.x"
+        case .smb3: return "仅 SMB 3.x"
+        case .smb2_02: return "SMB 2.0.2（老 NAS 兼容）"
+        case .smb2_10: return "SMB 2.1"
+        case .smb3_00: return "SMB 3.0"
+        case .smb3_02: return "SMB 3.0.2"
+        case .smb3_11: return "SMB 3.1.1"
+        }
+    }
+}
+
 /// SMB 端点配置（不含密码；凭据应仅保存在系统 Keychain）。
 public struct SMBEndpoint: Equatable, Hashable, Sendable, Codable {
     public let host: String
     public let port: Int
     public let share: String
     public let rootPath: String
+    public let dialectVersion: SMBDialectVersion
+    public let requireEncryption: Bool
+    public let requireSigning: Bool
 
-    public init(host: String, port: Int = 445, share: String, rootPath: String = "") {
+    public init(
+        host: String,
+        port: Int = 445,
+        share: String,
+        rootPath: String = "",
+        dialectVersion: SMBDialectVersion = .auto,
+        requireEncryption: Bool = false,
+        requireSigning: Bool = false
+    ) {
         self.host = host
         self.port = port
         self.share = share
         self.rootPath = rootPath
+        self.dialectVersion = dialectVersion
+        self.requireEncryption = requireEncryption
+        self.requireSigning = requireSigning
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case host, port, share, rootPath, dialectVersion, requireEncryption, requireSigning
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 445
+        share = try c.decode(String.self, forKey: .share)
+        rootPath = try c.decodeIfPresent(String.self, forKey: .rootPath) ?? ""
+        dialectVersion = try c.decodeIfPresent(SMBDialectVersion.self, forKey: .dialectVersion) ?? .auto
+        requireEncryption = try c.decodeIfPresent(Bool.self, forKey: .requireEncryption) ?? false
+        requireSigning = try c.decodeIfPresent(Bool.self, forKey: .requireSigning) ?? false
     }
 }
 
@@ -44,6 +114,18 @@ public protocol LibSMB2ClientProtocol: Sendable {
     func cancelInFlight(handle: SMBRemoteFileHandleID) async
     func close(handle: SMBRemoteFileHandleID) async
     func disconnect() async
+    func deleteFile(smbPath: String) async throws
+    func rename(from oldPath: String, to newPath: String) async throws
+}
+
+public extension LibSMB2ClientProtocol {
+    func deleteFile(smbPath: String) async throws {
+        throw VFSError.unsupported("SMB delete not supported by this client")
+    }
+
+    func rename(from oldPath: String, to newPath: String) async throws {
+        throw VFSError.unsupported("SMB rename not supported by this client")
+    }
 }
 
 /// 未链接动态 `libsmb2.xcframework` 时的明确占位实现。
@@ -257,5 +339,32 @@ public actor SMBVFS: VFSFileSystem {
             length: opened.size,
             contentType: entry.contentType
         )
+    }
+
+    public func deleteFile(at relativePath: String) async throws {
+        try await ensureConnected()
+        let path = try resolveSMBPath(for: relativePath)
+        guard !path.isEmpty else {
+            throw VFSError.invalidPath("Cannot delete SMB root path")
+        }
+        try await client.deleteFile(smbPath: path)
+    }
+
+    public func renameItem(at relativePath: String, to newName: String) async throws -> String {
+        let cleanedNewName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedNewName.isEmpty,
+              !cleanedNewName.contains("/"),
+              !cleanedNewName.contains("\\"),
+              cleanedNewName != ".", cleanedNewName != ".." else {
+            throw VFSError.invalidPath("Invalid destination filename: \(newName)")
+        }
+        try await ensureConnected()
+        let normalizedRel = try VFSPathNormalizer.normalize(relativePath)
+        let parentRel = (normalizedRel as NSString).deletingLastPathComponent
+        let newRel = (parentRel.isEmpty || parentRel == ".") ? cleanedNewName : "\(parentRel)/\(cleanedNewName)"
+        let oldSMB = try resolveSMBPath(for: normalizedRel)
+        let newSMB = try resolveSMBPath(for: newRel)
+        try await client.rename(from: oldSMB, to: newSMB)
+        return newRel
     }
 }

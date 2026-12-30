@@ -11,6 +11,9 @@
 		AA0100020000000000000001 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100020000000000000001 /* AppState.swift */; };
 		AA0100030000000000000001 /* PlayerWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100030000000000000001 /* PlayerWindowView.swift */; };
 		AA0100100000000000000001 /* PlaybackLaunchRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100070000000000000001 /* PlaybackLaunchRequest.swift */; };
+		AA0100110000000000000001 /* OpenURLAndPlaylistSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100080000000000000001 /* OpenURLAndPlaylistSheets.swift */; };
+		AA0100120000000000000001 /* PotPlayerToolSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100090000000000000001 /* PotPlayerToolSheets.swift */; };
+		AA0100130000000000000001 /* OrbirayEcosystemServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100100000000000000001 /* OrbirayEcosystemServices.swift */; };
 		AA0100040000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0100040000000000000001 /* Assets.xcassets */; };
 		AA0100050000000000000001 /* CorePlayer in Frameworks */ = {isa = PBXBuildFile; productRef = EE0100010000000000000001 /* CorePlayer */; };
 		AA0100060000000000000001 /* VFSKit in Frameworks */ = {isa = PBXBuildFile; productRef = EE0100020000000000000001 /* VFSKit */; };
@@ -22,6 +25,9 @@
 		AA0200020000000000000001 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100020000000000000001 /* AppState.swift */; };
 		AA0200030000000000000001 /* PlayerWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100030000000000000001 /* PlayerWindowView.swift */; };
 		AA0200100000000000000001 /* PlaybackLaunchRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100070000000000000001 /* PlaybackLaunchRequest.swift */; };
+		AA0200110000000000000001 /* OpenURLAndPlaylistSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100080000000000000001 /* OpenURLAndPlaylistSheets.swift */; };
+		AA0200120000000000000001 /* PotPlayerToolSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100090000000000000001 /* PotPlayerToolSheets.swift */; };
+		AA0200130000000000000001 /* OrbirayEcosystemServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100100000000000000001 /* OrbirayEcosystemServices.swift */; };
 		AA0200040000000000000001 /* TVAssets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0100050000000000000001 /* TVAssets.xcassets */; };
 		AA0200050000000000000001 /* CorePlayer in Frameworks */ = {isa = PBXBuildFile; productRef = EE0200010000000000000001 /* CorePlayer */; };
 		AA0200060000000000000001 /* VFSKit in Frameworks */ = {isa = PBXBuildFile; productRef = EE0200020000000000000001 /* VFSKit */; };
@@ -38,6 +44,9 @@
 		BB0100050000000000000001 /* TVAssets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = TVAssets.xcassets; sourceTree = "<group>"; };
 		BB0100060000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB0100070000000000000001 /* PlaybackLaunchRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackLaunchRequest.swift; sourceTree = "<group>"; };
+		BB0100080000000000000001 /* OpenURLAndPlaylistSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenURLAndPlaylistSheets.swift; sourceTree = "<group>"; };
+		BB0100090000000000000001 /* PotPlayerToolSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PotPlayerToolSheets.swift; sourceTree = "<group>"; };
+		BB0100100000000000000001 /* OrbirayEcosystemServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbirayEcosystemServices.swift; sourceTree = "<group>"; };
 		BB0200010000000000000001 /* Orbiray.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Orbiray.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0200020000000000000001 /* OrbirayTV.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OrbirayTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -96,6 +105,9 @@
 				BB0100020000000000000001 /* AppState.swift */,
 				BB0100030000000000000001 /* PlayerWindowView.swift */,
 				BB0100070000000000000001 /* PlaybackLaunchRequest.swift */,
+				BB0100080000000000000001 /* OpenURLAndPlaylistSheets.swift */,
+				BB0100090000000000000001 /* PotPlayerToolSheets.swift */,
+				BB0100100000000000000001 /* OrbirayEcosystemServices.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -118,6 +130,11 @@
             buildActionMask = 2147483647;
             files = ();
             name = "Embed iOS playback";
+            outputPaths = (
+                "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/LibmpvDynamic.framework/LibmpvDynamic",
+                "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/Libsmb2.framework/Libsmb2",
+                "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/SubtitleFonts/NotoSansCJKsc-Regular.otf",
+            );
             runOnlyForDeploymentPostprocessing = 0;
             shellPath = /bin/sh;
             shellScript = "sh Scripts/embed_ios_playback.sh";
@@ -128,6 +145,11 @@
             buildActionMask = 2147483647;
             files = ();
             name = "Embed tvOS playback";
+            outputPaths = (
+                "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/LibmpvDynamic.framework/LibmpvDynamic",
+                "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/Libsmb2.framework/Libsmb2",
+                "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/SubtitleFonts/NotoSansCJKsc-Regular.otf",
+            );
             runOnlyForDeploymentPostprocessing = 0;
             shellPath = /bin/sh;
             shellScript = "sh Scripts/embed_ios_playback.sh";
@@ -250,6 +272,9 @@
 				AA0100020000000000000001 /* AppState.swift in Sources */,
 				AA0100030000000000000001 /* PlayerWindowView.swift in Sources */,
 				AA0100100000000000000001 /* PlaybackLaunchRequest.swift in Sources */,
+				AA0100110000000000000001 /* OpenURLAndPlaylistSheets.swift in Sources */,
+				AA0100120000000000000001 /* PotPlayerToolSheets.swift in Sources */,
+				AA0100130000000000000001 /* OrbirayEcosystemServices.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -261,6 +286,9 @@
 				AA0200020000000000000001 /* AppState.swift in Sources */,
 				AA0200030000000000000001 /* PlayerWindowView.swift in Sources */,
 				AA0200100000000000000001 /* PlaybackLaunchRequest.swift in Sources */,
+				AA0200110000000000000001 /* OpenURLAndPlaylistSheets.swift in Sources */,
+				AA0200120000000000000001 /* PotPlayerToolSheets.swift in Sources */,
+				AA0200130000000000000001 /* OrbirayEcosystemServices.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -296,6 +324,8 @@
 		BC0100010000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				"ARCHS[sdk=macosx*]" = arm64;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "App/Orbiray-macOS.entitlements";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 2;
@@ -321,6 +351,8 @@
 		BC0100020000000000000001 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				"ARCHS[sdk=macosx*]" = arm64;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "App/Orbiray-macOS.entitlements";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 2;

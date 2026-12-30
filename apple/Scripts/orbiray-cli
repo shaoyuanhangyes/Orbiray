@@ -1,0 +1,114 @@
+#!/bin/sh
+# orbiray-cli — Open local media, playlists, or stream URLs in Orbiray (macOS)
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: orbiray-cli [options] <file-or-url>
+
+Options:
+  --start <seconds>   Start playback at the specified timestamp (seconds)
+  --music             Open in compact Music Mode
+  --new-window        Open in a separate standalone player window
+  --title <text>      Optional custom window title
+  -h, --help          Show this help message
+
+Examples:
+  orbiray-cli "/path/to/movie.mkv"
+  orbiray-cli --start 120 --new-window "https://example.com/stream.m3u8"
+  orbiray-cli --music "/path/to/album.flac"
+EOF
+}
+
+START=""
+MUSIC=""
+NEW_WINDOW=""
+TITLE=""
+TARGET=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --start)
+            shift
+            [ $# -gt 0 ] || { echo "orbiray-cli: --start requires a value" >&2; exit 2; }
+            START="$1"
+            ;;
+        --music)
+            MUSIC="1"
+            ;;
+        --new-window)
+            NEW_WINDOW="1"
+            ;;
+        --title)
+            shift
+            [ $# -gt 0 ] || { echo "orbiray-cli: --title requires a value" >&2; exit 2; }
+            TITLE="$1"
+            ;;
+        --)
+            shift
+            if [ $# -gt 0 ]; then TARGET="$1"; fi
+            break
+            ;;
+        -*)
+            echo "orbiray-cli: unknown option '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            TARGET="$1"
+            ;;
+    esac
+    shift
+done
+
+if [ -z "$TARGET" ]; then
+    usage >&2
+    exit 1
+fi
+
+# Convert relative local paths to absolute paths (case-insensitive URL scheme detection)
+LOWER_TARGET="$(printf '%s' "$TARGET" | tr '[:upper:]' '[:lower:]')"
+case "$LOWER_TARGET" in
+    http://*|https://*|rtsp://*|rtmp://*|rtmps://*|hls://*|mms://*|mmsh://*|file://*|orbiray://*)
+        RESOLVED="$TARGET"
+        ;;
+    /*)
+        RESOLVED="$TARGET"
+        ;;
+    *)
+        PARENT_DIR="$(dirname -- "$TARGET")"
+        BASE_NAME="$(basename -- "$TARGET")"
+        ABS_DIR="$(CDPATH= cd -- "$PARENT_DIR" 2>/dev/null && pwd -P)" || {
+            echo "orbiray-cli: directory not found: $PARENT_DIR" >&2
+            exit 1
+        }
+        RESOLVED="$ABS_DIR/$BASE_NAME"
+        ;;
+esac
+
+case "$LOWER_TARGET" in
+    orbiray://*)
+        exec /usr/bin/open "$RESOLVED"
+        ;;
+esac
+
+# Use guaranteed macOS built-in JavaScript for Automation (encodeURIComponent uses %20, never '+')
+DEEP_LINK="$(/usr/bin/osascript -l JavaScript - "$RESOLVED" "$START" "$MUSIC" "$NEW_WINDOW" "$TITLE" <<'JXA'
+function run(argv) {
+    var pairs = [["url", argv[0]]];
+    if (argv[1]) pairs.push(["start", argv[1]]);
+    if (argv[2]) pairs.push(["music", "1"]);
+    if (argv[3]) pairs.push(["new-window", "1"]);
+    if (argv[4]) pairs.push(["title", argv[4]]);
+    return "orbiray://open?" + pairs.map(function(p) {
+        return encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1]);
+    }).join("&");
+}
+JXA
+)"
+
+exec /usr/bin/open "$DEEP_LINK"

@@ -11,10 +11,8 @@ struct AudioTrackButtons: View {
         ForEach(controller.audioTracks) { track in
             Button { controller.selectAudioTrack(id: track.id) } label: {
                 HStack {
-                    let title = track.title.hasPrefix("Track ") ? uiText("音轨 \(track.id)", "Audio \(track.id)") : track.title
-                    let detail = [track.language, track.codec?.uppercased()].compactMap { $0 }
-                        .filter { !$0.isEmpty && $0 != title }
-                    Text(([title] + detail).joined(separator: " · "))
+                    Text(MediaTrackFormatter.displayTitle(for: track))
+                        .lineLimit(2)
                     Spacer()
                     if track.isSelected { Image(systemName: "checkmark") }
                 }.contentShape(Rectangle())
@@ -32,6 +30,7 @@ struct PlaybackRateButtons: View {
             Button { controller.setRate(rate) } label: {
                 HStack {
                     Text(PlaybackTimeFormatter.formatRate(rate))
+                        .monospacedDigit()
                     #if !os(macOS)
                     Spacer()
                     #endif
@@ -43,8 +42,34 @@ struct PlaybackRateButtons: View {
 
     var body: some View {
         #if os(macOS)
-        HStack(spacing: 6) { options }.controlSize(.small).buttonStyle(.borderless)
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) { options }.controlSize(.small).buttonStyle(.borderless)
+            }
+            HStack(spacing: 10) {
+                Button("-0.1x") { controller.setRate(max(0.25, controller.playbackRate - 0.1)) }
+                    .controlSize(.mini)
+                Text(PlaybackTimeFormatter.formatRate(controller.playbackRate))
+                    .font(.caption.monospacedDigit())
+                    .frame(minWidth: 42)
+                Button("+0.1x") { controller.setRate(min(8.0, controller.playbackRate + 0.1)) }
+                    .controlSize(.mini)
+                Spacer()
+                Toggle(uiText("变速不变调", "Keep Pitch"), isOn: Binding(
+                    get: { controller.tuning.audioPitchCorrection },
+                    set: { _ = controller.setAudioPitch(correction: $0) }
+                ))
+                .font(.caption)
+                .toggleStyle(.checkbox)
+            }
+        }
         #else
+        Section {
+            Toggle(uiText("变速不变调", "Keep Audio Pitch"), isOn: Binding(
+                get: { controller.tuning.audioPitchCorrection },
+                set: { _ = controller.setAudioPitch(correction: $0) }
+            ))
+        }
         options
         #endif
     }

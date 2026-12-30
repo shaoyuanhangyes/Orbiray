@@ -7,11 +7,19 @@ public struct FileBrowserView: View {
     public let title: String
     public let entries: [VFSEntry]
     public let currentPath: String
+    public let breadcrumbs: [(title: String, path: String)]?
     public let isLoading: Bool
     public let errorMessage: String?
     public let onOpenDirectory: (VFSEntry) -> Void
     public let onNavigateUp: () -> Void
+    public let onCloseRoot: (() -> Void)?
+    public let onRefresh: (() -> Void)?
+    public let onSelectBreadcrumb: ((String) -> Void)?
+    public let onSelectBreadcrumbIndex: ((Int) -> Void)?
+    public let onRescanFolder: ((VFSEntry) -> Void)?
+    public let onReloadForLayoutChange: (() -> Void)?
     public let onPlayFile: (VFSEntry) -> Void
+    public let onPlayFromBeginning: ((VFSEntry) -> Void)?
     public let onPickLocalFolder: (() -> Void)?
     public let onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)?
     public let onLoadSiblingPoster: ((VFSEntry) async -> Data?)?
@@ -20,33 +28,56 @@ public struct FileBrowserView: View {
     public let onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)?
     public let onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)?
     public let onInvalidateMetadata: ((VFSEntry) async -> Void)?
+    public let entryProgress: ((VFSEntry) -> EpisodeProgressSnapshot?)?
     public let isEntryWatched: ((VFSEntry) -> Bool)?
     public let onToggleWatched: ((VFSEntry, Bool) -> Void)?
     public let isEntryBookmarked: ((VFSEntry) -> Bool)?
     public let onToggleBookmarked: ((VFSEntry, Bool) -> Void)?
     public let isEntryFavorited: ((VFSEntry) -> Bool)?
     public let onToggleFavorited: ((VFSEntry, Bool) -> Void)?
+    public let onSelectCastMember: ((String) -> Void)?
+    public let sourceKey: String?
+    public let onRenameEntry: ((VFSEntry, String) async -> String?)?
+    public let onDeleteEntry: ((VFSEntry) async -> String?)?
 
     @State private var selectedEntry: VFSEntry?
     @State private var selectedMergedVersions: [VFSEntry]?
     @State private var isAutoEnteredDetail: Bool = false
+    @State private var renamingEntry: VFSEntry?
+    @State private var renameDraft: String = ""
+    @State private var deletingEntry: VFSEntry?
+    @State private var fileActionError: String?
     @AppStorage("files.listMode") private var listMode = false
+    @AppStorage("files.sort") private var fileSort = 0
+    @AppStorage("files.unwatchedOnly") private var unwatchedOnly = false
+    @AppStorage(MediaLanguage.metadata.key) private var metadataLanguage = "auto"
+    @AppStorage(MediaLanguage.artwork.key) private var artworkLanguage = "auto"
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @Environment(\.scanningArtwork) private var scanningArtwork
+    @Environment(\.directoryCacheVersion) private var directoryCacheVersion
     @State private var entryCardInfos: [String: FolderPosterCardInfo] = [:]
     @State private var editingMetadataEntry: VFSEntry?
+    @State private var refreshToken = 0
 
     public init(
         title: String = uiText("文件直连"),
         entries: [VFSEntry],
         currentPath: String,
+        breadcrumbs: [(title: String, path: String)]? = nil,
         isLoading: Bool = false,
         errorMessage: String? = nil,
         onOpenDirectory: @escaping (VFSEntry) -> Void,
         onNavigateUp: @escaping () -> Void,
+        onCloseRoot: (() -> Void)? = nil,
+        onRefresh: (() -> Void)? = nil,
+        onSelectBreadcrumb: ((String) -> Void)? = nil,
+        onSelectBreadcrumbIndex: ((Int) -> Void)? = nil,
+        onRescanFolder: ((VFSEntry) -> Void)? = nil,
+        onReloadForLayoutChange: (() -> Void)? = nil,
         onPlayFile: @escaping (VFSEntry) -> Void,
+        onPlayFromBeginning: ((VFSEntry) -> Void)? = nil,
         onPickLocalFolder: (() -> Void)? = nil,
         onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)? = nil,
         onLoadSiblingPoster: ((VFSEntry) async -> Data?)? = nil,
@@ -55,21 +86,34 @@ public struct FileBrowserView: View {
         onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)? = nil,
         onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)? = nil,
         onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil,
+        entryProgress: ((VFSEntry) -> EpisodeProgressSnapshot?)? = nil,
         isEntryWatched: ((VFSEntry) -> Bool)? = nil,
         onToggleWatched: ((VFSEntry, Bool) -> Void)? = nil,
         isEntryBookmarked: ((VFSEntry) -> Bool)? = nil,
         onToggleBookmarked: ((VFSEntry, Bool) -> Void)? = nil,
         isEntryFavorited: ((VFSEntry) -> Bool)? = nil,
-        onToggleFavorited: ((VFSEntry, Bool) -> Void)? = nil
+        onToggleFavorited: ((VFSEntry, Bool) -> Void)? = nil,
+        onSelectCastMember: ((String) -> Void)? = nil,
+        sourceKey: String? = nil,
+        onRenameEntry: ((VFSEntry, String) async -> String?)? = nil,
+        onDeleteEntry: ((VFSEntry) async -> String?)? = nil
     ) {
         self.title = title
         self.entries = entries
         self.currentPath = currentPath
+        self.breadcrumbs = breadcrumbs
         self.isLoading = isLoading
         self.errorMessage = errorMessage
         self.onOpenDirectory = onOpenDirectory
         self.onNavigateUp = onNavigateUp
+        self.onCloseRoot = onCloseRoot
+        self.onRefresh = onRefresh
+        self.onSelectBreadcrumb = onSelectBreadcrumb
+        self.onSelectBreadcrumbIndex = onSelectBreadcrumbIndex
+        self.onRescanFolder = onRescanFolder
+        self.onReloadForLayoutChange = onReloadForLayoutChange
         self.onPlayFile = onPlayFile
+        self.onPlayFromBeginning = onPlayFromBeginning
         self.onPickLocalFolder = onPickLocalFolder
         self.onLoadEntryMetadata = onLoadEntryMetadata
         self.onLoadSiblingPoster = onLoadSiblingPoster
@@ -78,20 +122,56 @@ public struct FileBrowserView: View {
         self.onSearchMetadataCandidates = onSearchMetadataCandidates
         self.onApplyMetadataCandidate = onApplyMetadataCandidate
         self.onInvalidateMetadata = onInvalidateMetadata
+        self.entryProgress = entryProgress
         self.isEntryWatched = isEntryWatched
         self.onToggleWatched = onToggleWatched
         self.isEntryBookmarked = isEntryBookmarked
         self.onToggleBookmarked = onToggleBookmarked
         self.isEntryFavorited = isEntryFavorited
         self.onToggleFavorited = onToggleFavorited
+        self.onSelectCastMember = onSelectCastMember
+        self.sourceKey = sourceKey
+        self.onRenameEntry = onRenameEntry
+        self.onDeleteEntry = onDeleteEntry
+    }
+
+    private func invalidateEntryCardCaches(for target: VFSEntry, relatedEntries: [VFSEntry] = []) {
+        var keysToDrop = Set<String>([target.relativePath])
+        let parentDir = (target.relativePath as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty && parentDir != "." && parentDir != "/" {
+            keysToDrop.insert(parentDir)
+        }
+        for rel in relatedEntries { keysToDrop.insert(rel.relativePath) }
+        if let merged = selectedMergedVersions {
+            for m in merged { keysToDrop.insert(m.relativePath) }
+        }
+        for (k, info) in entryCardInfos {
+            if info.resolvedVideo?.relativePath == target.relativePath {
+                keysToDrop.insert(k)
+            }
+        }
+        for key in keysToDrop {
+            entryCardInfos.removeValue(forKey: key)
+        }
+        refreshToken &+= 1
+    }
+
+    private func closeSelectedDetail() {
+        let shouldPopDir = isAutoEnteredDetail
+        if shouldPopDir && (!currentPath.isEmpty || resolvedBreadcrumbs.count > 1) {
+            onNavigateUp()
+        }
+        selectedEntry = nil
+        selectedMergedVersions = nil
+        isAutoEnteredDetail = false
     }
 
     public var body: some View {
-        DetailSlide(visible: selectedEntry != nil) {
+        DetailSlide(visible: selectedEntry != nil, onExit: closeSelectedDetail) {
             directoryListView
         } detail: {
             if let entry = selectedEntry {
-                let folderName = currentPath.split(separator: "/").last.map(String.init) ?? title
+                let folderName = resolvedBreadcrumbs.last?.title ?? (currentPath.split(separator: "/").last.map(String.init) ?? title)
                 let merged = selectedMergedVersions
                 let isMergedMovie = (merged?.count ?? 0) > 1
                 VideoEntryDetailView(
@@ -99,32 +179,44 @@ public struct FileBrowserView: View {
                     siblingEntries: isMergedMovie ? (merged ?? entries) : entries,
                     sourceLabel: uiText("本机"),
                     folderTitle: folderName,
-                    onBack: {
-                        let shouldPopDir = isAutoEnteredDetail
-                        if shouldPopDir && !currentPath.isEmpty {
-                            onNavigateUp()
-                        }
-                        selectedEntry = nil
-                        selectedMergedVersions = nil
-                        isAutoEnteredDetail = false
-                    },
+                    onBack: closeSelectedDetail,
                     onPlay: { chosen in
                         onPlayFile(chosen)
                     },
+                    onPlayFromBeginning: onPlayFromBeginning,
                     onLoadMetadata: onLoadEntryMetadata,
                     onLoadSiblingPoster: onLoadSiblingPoster,
                     onLoadEpisodeStill: onLoadEpisodeStill,
                     onSearchMetadataCandidates: onSearchMetadataCandidates,
-                    onApplyMetadataCandidate: onApplyMetadataCandidate,
-                    onInvalidateMetadata: onInvalidateMetadata,
+                    onApplyMetadataCandidate: onApplyMetadataCandidate.map { handler in
+                        { candidate, target in
+                            let updated = await handler(candidate, target)
+                            if updated != nil {
+                                invalidateEntryCardCaches(for: target)
+                            }
+                            return updated
+                        }
+                    },
+                    onInvalidateMetadata: onInvalidateMetadata.map { handler in
+                        { target in
+                            await handler(target)
+                            invalidateEntryCardCaches(for: target)
+                        }
+                    },
+                    entryProgress: entryProgress,
                     isEntryWatched: isEntryWatched,
                     onToggleWatched: onToggleWatched,
                     initialBookmarked: isEntryBookmarked?(entry) ?? false,
                     onToggleBookmarked: onToggleBookmarked.map { handler in { value in handler(entry, value) } },
                     initialFavorited: isEntryFavorited?(entry) ?? false,
                     onToggleFavorited: onToggleFavorited.map { handler in { value in handler(entry, value) } },
+                    isEntryBookmarked: isEntryBookmarked,
+                    onToggleEntryBookmarked: onToggleBookmarked,
+                    isEntryFavorited: isEntryFavorited,
+                    onToggleEntryFavorited: onToggleFavorited,
                     isSameTitleCollection: isMergedMovie,
-                    forcedMediaType: isMergedMovie ? "movie" : nil
+                    forcedMediaType: isMergedMovie ? "movie" : nil,
+                    onSelectCastMember: onSelectCastMember
                 )
             }
         }
@@ -136,12 +228,8 @@ public struct FileBrowserView: View {
                 },
                 onSelectCandidate: { candidate in
                     let updated = await onApplyMetadataCandidate?(candidate, targetEntry)
-                    if let updated {
-                        entryCardInfos[targetEntry.relativePath] = FolderPosterCardInfo(
-                            posterData: updated.posterData ?? updated.backdropData,
-                            year: updated.year,
-                            displayTitle: updated.displayTitle, originalTitle: updated.originalTitle
-                        )
+                    if updated != nil {
+                        invalidateEntryCardCaches(for: targetEntry)
                     }
                     guard updated != nil else { return false }
                     editingMetadataEntry = nil
@@ -151,6 +239,10 @@ public struct FileBrowserView: View {
                     editingMetadataEntry = nil
                 }
             )
+        }
+        .onChange(of: [metadataLanguage, artworkLanguage]) { _, _ in
+            entryCardInfos.removeAll()
+            refreshToken &+= 1
         }
         .onChange(of: currentPath) { _, _ in
             selectedEntry = nil
@@ -164,13 +256,60 @@ public struct FileBrowserView: View {
         .onChange(of: isLoading) { _, loading in
             if !loading { autoEnterDetailIfSingleItemFolder(entries) }
         }
+        .onChange(of: listMode) { _, _ in
+            onReloadForLayoutChange?()
+        }
         .onAppear {
             autoEnterDetailIfSingleItemFolder(entries)
+        }
+        .alert(uiText("重命名文件", "Rename File"), isPresented: Binding(
+            get: { renamingEntry != nil },
+            set: { if !$0 { renamingEntry = nil } }
+        )) {
+            TextField(uiText("新名称", "New Name"), text: $renameDraft)
+            Button(uiText("取消", "Cancel"), role: .cancel) { renamingEntry = nil }
+            Button(uiText("确定", "Rename")) {
+                guard let target = renamingEntry, let handler = onRenameEntry else { return }
+                let draft = renameDraft
+                renamingEntry = nil
+                Task {
+                    if let err = await handler(target, draft) {
+                        fileActionError = err
+                    }
+                }
+            }
+        } message: {
+            Text(renamingEntry?.name ?? "")
+        }
+        .alert(uiText("确认删除？", "Delete Permanently?"), isPresented: Binding(
+            get: { deletingEntry != nil },
+            set: { if !$0 { deletingEntry = nil } }
+        )) {
+            Button(uiText("取消", "Cancel"), role: .cancel) { deletingEntry = nil }
+            Button(uiText("删除", "Delete"), role: .destructive) {
+                guard let target = deletingEntry, let handler = onDeleteEntry else { return }
+                deletingEntry = nil
+                Task {
+                    if let err = await handler(target) {
+                        fileActionError = err
+                    }
+                }
+            }
+        } message: {
+            Text(uiText("将删除「\(deletingEntry?.name ?? "")」，此操作不可撤销。", "Delete \"\(deletingEntry?.name ?? "")\"? This cannot be undone."))
+        }
+        .alert(uiText("文件操作失败", "File Action Failed"), isPresented: Binding(
+            get: { fileActionError != nil },
+            set: { if !$0 { fileActionError = nil } }
+        )) {
+            Button(uiText("好", "OK"), role: .cancel) { fileActionError = nil }
+        } message: {
+            Text(fileActionError ?? "")
         }
     }
 
     private func autoEnterDetailIfSingleItemFolder(_ list: [VFSEntry]) {
-        guard !isLoading, selectedEntry == nil, !currentPath.isEmpty else { return }
+        guard !listMode, !isLoading, selectedEntry == nil, !currentPath.isEmpty else { return }
         if let primaryVideo = FolderPosterGridHelper.autoDetailPrimaryVideo(in: list) {
             isAutoEnteredDetail = true
             selectedEntry = primaryVideo
@@ -183,12 +322,124 @@ public struct FileBrowserView: View {
     }
 
     private func openFolder(_ entry: VFSEntry) {
-        positions.leave(viewportKey, item: entry.id, entries: listMode ? entries : displayEntries)
+        let gridEntries = FolderPosterGridHelper.groupedPosterGridItems(entries: displayEntries, cardInfos: entryCardInfos).map(\.primaryEntry)
+        positions.leave(viewportKey, item: entry.id, entries: listMode ? sortedListEntries : gridEntries)
         onOpenDirectory(entry)
     }
 
     private var displayEntries: [VFSEntry] {
-        entries.filter { $0.isDirectory || $0.isPlayableVideo }
+        FileBrowserSorting.apply(
+            entries: entries.filter { $0.isDirectory || $0.isPlayableVideo },
+            sort: fileSort,
+            unwatchedOnly: unwatchedOnly,
+            isWatched: isEntryWatched,
+            cardInfos: entryCardInfos
+        )
+    }
+
+    private var sortedListEntries: [VFSEntry] {
+        FileBrowserSorting.apply(
+            entries: entries,
+            sort: fileSort,
+            unwatchedOnly: unwatchedOnly,
+            isWatched: isEntryWatched,
+            cardInfos: entryCardInfos
+        )
+    }
+
+    private var resolvedBreadcrumbs: [(title: String, path: String)] {
+        if let breadcrumbs, !breadcrumbs.isEmpty { return breadcrumbs }
+        return localBreadcrumbs
+    }
+
+    private var localBreadcrumbs: [(title: String, path: String)] {
+        var crumbs: [(title: String, path: String)] = [(title, "")]
+        let parts = currentPath.split(separator: "/").map(String.init)
+        var acc = ""
+        for part in parts {
+            acc = acc.isEmpty ? part : "\(acc)/\(part)"
+            crumbs.append((part, acc))
+        }
+        return crumbs
+    }
+
+    @ViewBuilder private func entryContextMenu(_ entry: VFSEntry, memberEntries: [VFSEntry], resolvedVideo: VFSEntry? = nil) -> some View {
+        let isCollection = entryCardInfos[entry.relativePath]?.isCollectionFolder == true
+        if entry.isDirectory, let onRescanFolder {
+            Button {
+                onRescanFolder(entry)
+            } label: {
+                Label(uiText("扫描此文件夹", "Scan This Folder"), systemImage: "folder.badge.gearshape")
+            }
+        }
+        let watchTarget = resolvedVideo ?? (entry.isPlayableVideo ? entry : nil)
+        if let watchTarget, let onToggleWatched {
+            let watched = isEntryWatched?(watchTarget) ?? false
+            Button {
+                onToggleWatched(watchTarget, !watched)
+            } label: {
+                Label(
+                    watched ? uiText("标记为未看", "Mark as Unwatched") : uiText("标记为已看", "Mark as Watched"),
+                    systemImage: watched ? "eye.slash" : "checkmark.circle"
+                )
+            }
+        }
+        if entry.isDirectory || entry.isPlayableVideo,
+           onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
+            Button {
+                editingMetadataEntry = entry
+            } label: {
+                Label(uiText("修改元数据 / 重新匹配…"), systemImage: "magnifyingglass")
+            }
+        }
+        if !isCollection, entry.isDirectory || entry.isPlayableVideo, let onInvalidateMetadata {
+            Button {
+                Task {
+                    for target in memberEntries {
+                        await onInvalidateMetadata(target)
+                        entryCardInfos.removeValue(forKey: target.relativePath)
+                        if let infoLoader = onLoadCardInfo {
+                            entryCardInfos[target.relativePath] = await infoLoader(target)
+                        } else if let loader = onLoadSiblingPoster,
+                                  let data = await loader(target) {
+                            entryCardInfos[target.relativePath] = FolderPosterCardInfo(posterData: data)
+                        }
+                    }
+                }
+            } label: {
+                Label(uiText("清除缓存并重新刮削"), systemImage: "arrow.clockwise")
+            }
+        }
+        if entry.isDirectory, let sourceKey {
+            let pinned = HomeCustomizationStore.shared.isFolderPinned(sourceKey: sourceKey, relativePath: entry.relativePath)
+            Button {
+                if pinned {
+                    HomeCustomizationStore.shared.unpinShortcut(id: "folder:\(sourceKey):\(entry.relativePath)")
+                } else {
+                    HomeCustomizationStore.shared.pinFolder(name: entry.name, sourceKey: sourceKey, relativePath: entry.relativePath)
+                }
+            } label: {
+                Label(
+                    pinned ? uiText("从主屏幕取消固定", "Unpin from Home") : uiText("固定此目录到主屏幕", "Pin Folder to Home"),
+                    systemImage: pinned ? "pin.slash" : "pin"
+                )
+            }
+        }
+        if onRenameEntry != nil {
+            Button {
+                renameDraft = entry.name
+                renamingEntry = entry
+            } label: {
+                Label(uiText("重命名…", "Rename…"), systemImage: "pencil")
+            }
+        }
+        if onDeleteEntry != nil {
+            Button(role: .destructive) {
+                deletingEntry = entry
+            } label: {
+                Label(uiText("删除…", "Delete…"), systemImage: "trash")
+            }
+        }
     }
 
     private var directoryListView: some View {
@@ -201,10 +452,23 @@ public struct FileBrowserView: View {
                     .padding(.top, 12)
             }
 
-            if isLoading && displayEntries.isEmpty {
+            let activeEmpty = listMode ? sortedListEntries.isEmpty : displayEntries.isEmpty
+            let filteredAllOut = activeEmpty && unwatchedOnly && (listMode ? !entries.isEmpty : entries.contains { $0.isDirectory || $0.isPlayableVideo })
+            if isLoading && activeEmpty {
                 ProgressView(uiText("加载目录中…"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if displayEntries.isEmpty {
+            } else if filteredAllOut && errorMessage == nil {
+                ContentUnavailableView {
+                    Label(uiText("全部条目均已观看", "All Items Watched"), systemImage: "checkmark.circle")
+                } description: {
+                    Text(uiText("当前已开启「仅显示未观看」筛选。", "Unwatched Only filter is active."))
+                } actions: {
+                    Button(uiText("显示全部", "Show All")) {
+                        unwatchedOnly = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else if activeEmpty && errorMessage == nil {
                 ContentUnavailableView(
                     uiText("空目录"),
                     systemImage: "folder",
@@ -227,10 +491,20 @@ public struct FileBrowserView: View {
                     ) {
                         ForEach(gridItems) { item in
                             let entry = item.primaryEntry
+                            let resolvedVideo: VFSEntry? = item.mergedVideos.first
+                                ?? (item.cardInfo?.isCollectionFolder == true ? nil : item.cardInfo?.resolvedVideo)
+                                ?? (entry.isPlayableVideo ? entry : nil)
+                            let progressSnap = resolvedVideo.flatMap { entryProgress?($0) }
+                            let progressFrac: Double? = {
+                                guard let s = progressSnap, s.duration > 0, !s.isCompleted(threshold: 0.90), s.seconds > 5 else { return nil }
+                                return min(max(s.seconds / s.duration, 0), 1)
+                            }()
                             FolderPosterCard(
                                 entry: entry,
                                 cardInfo: item.cardInfo,
-                                versionCount: item.mergedVideos.count
+                                versionCount: item.mergedVideos.count,
+                                isWatched: resolvedVideo.map { isEntryWatched?($0) ?? false } ?? false,
+                                progressFraction: progressFrac
                             )
                             .fileAction {
                                 if item.isMergedMultiVersion, let primaryVideo = item.mergedVideos.first {
@@ -245,39 +519,13 @@ public struct FileBrowserView: View {
                                     selectedEntry = entry
                                 }
                             }
-                            .contextMenu {
-                                let isCollection = entryCardInfos[entry.relativePath]?.isCollectionFolder == true
-                                if !isCollection, onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
-                                    Button {
-                                        editingMetadataEntry = entry
-                                    } label: {
-                                        Label(uiText("修改元数据 / 重新匹配…"), systemImage: "magnifyingglass")
-                                    }
-                                }
-                                if !isCollection, let onInvalidateMetadata {
-                                    Button {
-                                        Task {
-                                            for target in item.memberEntries {
-                                                await onInvalidateMetadata(target)
-                                                entryCardInfos.removeValue(forKey: target.relativePath)
-                                                if let infoLoader = onLoadCardInfo {
-                                                    entryCardInfos[target.relativePath] = await infoLoader(target)
-                                                } else if let loader = onLoadSiblingPoster,
-                                                          let data = await loader(target) {
-                                                    entryCardInfos[target.relativePath] = FolderPosterCardInfo(posterData: data)
-                                                }
-                                            }
-                                        }
-                                    } label: {
-                                        Label(uiText("清除缓存并重新刮削"), systemImage: "arrow.clockwise")
-                                    }
-                                }
-                            }
-                            .task(id: "\(entry.relativePath)#\(scanningArtwork ? "scan" : "ready")#\(selectedEntry == nil ? "grid" : "detail")") {
+                            .contextMenu { entryContextMenu(entry, memberEntries: item.memberEntries, resolvedVideo: resolvedVideo) }
+                            .task(id: "\(entry.relativePath)#\(scanningArtwork ? "scan" : "ready")#\(directoryCacheVersion)#\(refreshToken)#\(selectedEntry == nil ? "grid" : "detail")") {
                                 guard selectedEntry == nil, entryCardInfos[entry.relativePath]?.posterData == nil else { return }
                                 if let infoLoader = onLoadCardInfo {
+                                    let previous = entryCardInfos[entry.relativePath]
                                     let info = await infoLoader(entry)
-                                    guard !Task.isCancelled, selectedEntry == nil else { return }
+                                    guard !Task.isCancelled, selectedEntry == nil, entryCardInfos[entry.relativePath] == previous else { return }
                                     entryCardInfos[entry.relativePath] = info
                                 } else if let loader = onLoadSiblingPoster,
                                           let data = await loader(entry) {
@@ -292,7 +540,14 @@ public struct FileBrowserView: View {
                 }
                 .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: gridItems.map(\.primaryEntry)))
             } else {
-                List(entries) { entry in
+                let listItems = sortedListEntries
+                List(listItems) { entry in
+                    let watched = entry.isPlayableVideo ? (isEntryWatched?(entry) ?? false) : false
+                    let progressSnap = entry.isPlayableVideo ? entryProgress?(entry) : nil
+                    let progressFrac: Double? = {
+                        guard let s = progressSnap, s.duration > 0, !watched, s.seconds > 5 else { return nil }
+                        return min(max(s.seconds / s.duration, 0), 1)
+                    }()
                     Button {
                         if entry.isDirectory {
                             openFolder(entry)
@@ -307,12 +562,24 @@ public struct FileBrowserView: View {
                                 Text(entry.name)
                                     .lineLimit(1)
                                 if !entry.isDirectory {
-                                    Text(ByteCountFormatter.string(fromByteCount: Int64(entry.size), countStyle: .file))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 8) {
+                                        Text(ByteCountFormatter.string(fromByteCount: Int64(min(entry.size, UInt64(Int64.max))), countStyle: .file))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        if let frac = progressFrac {
+                                            Text("\(Int((frac * 100).rounded()))%")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(Color.orbirayAccent)
+                                        }
+                                    }
                                 }
                             }
                             Spacer()
+                            if watched {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.callout)
+                                    .foregroundStyle(Color.orbirayAccent)
+                            }
                             if entry.isDirectory || entry.isPlayableVideo {
                                 Image(systemName: "chevron.right")
                                     .font(.caption)
@@ -320,18 +587,40 @@ public struct FileBrowserView: View {
                             }
                         }
                     }
+                    #if !os(tvOS)
                     .buttonStyle(.plain)
+                    #endif
+                    .contextMenu { entryContextMenu(entry, memberEntries: [entry]) }
                     .listRowBackground(Color.black)
                 }
                 .listStyle(.plain)
                 #if !os(tvOS)
                 .scrollContentBackground(.hidden)
                 #endif
-                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: entries))
+                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: listItems))
             }
         }
-        .modifier(DirectoryStyle(title: currentPath.split(separator: "/").last.map(String.init) ?? title,
-                                 back: currentPath.isEmpty ? nil : onNavigateUp, pick: onPickLocalFolder))
+        .modifier(DirectoryStyle(title: resolvedBreadcrumbs.last?.title ?? (currentPath.split(separator: "/").last.map(String.init) ?? title),
+                                 back: (currentPath.isEmpty && resolvedBreadcrumbs.count <= 1) ? onCloseRoot : onNavigateUp,
+                                 root: (currentPath.isEmpty && resolvedBreadcrumbs.count <= 1) ? nil : onCloseRoot,
+                                 refresh: onRefresh.map { action in
+                                     {
+                                         entryCardInfos.removeAll()
+                                         refreshToken &+= 1
+                                         action()
+                                     }
+                                 },
+                                 pick: onPickLocalFolder,
+                                 breadcrumbs: resolvedBreadcrumbs,
+                                 onSelectBreadcrumb: (onSelectBreadcrumbIndex != nil || onSelectBreadcrumb != nil) ? { idx in
+                                     if let onSelectBreadcrumbIndex {
+                                         onSelectBreadcrumbIndex(idx)
+                                     } else if let onSelectBreadcrumb {
+                                         let crumbs = resolvedBreadcrumbs
+                                         guard crumbs.indices.contains(idx) else { return }
+                                         onSelectBreadcrumb(crumbs[idx].path)
+                                     }
+                                 } : nil))
     }
 }
 
@@ -351,6 +640,8 @@ public struct SettingsView: View {
     public let hasSavedOpenSubtitlesKey: Bool
     public let onSaveOpenSubtitlesKey: (String) -> Void
     public let onClearOpenSubtitlesKey: () -> Void
+    public let onlineSubtitleCacheSummary: String
+    public let onClearOnlineSubtitleCache: (() -> Void)?
     public let offlineDownloads: [OfflineDownloadItem]
     public let offlineStorageSummary: String
     public let onPauseOfflineDownload: (String) -> Void
@@ -362,6 +653,8 @@ public struct SettingsView: View {
     @Binding public var mediaServerSyncEnabled: Bool
     public let syncStatusMessage: String
     public let onSyncNow: (() -> Void)?
+    public let onOpenNetworkStreamURL: (() -> Void)?
+    public let onPlayHistoryItem: ((PlaybackHistoryItem) -> Void)?
 
     @State private var tmdbAPIKeyInput: String = ""
     @State private var openSubtitlesKeyInput: String = ""
@@ -379,6 +672,8 @@ public struct SettingsView: View {
         hasSavedOpenSubtitlesKey: Bool = false,
         onSaveOpenSubtitlesKey: @escaping (String) -> Void = { _ in },
         onClearOpenSubtitlesKey: @escaping () -> Void = {},
+        onlineSubtitleCacheSummary: String = "",
+        onClearOnlineSubtitleCache: (() -> Void)? = nil,
         offlineDownloads: [OfflineDownloadItem] = [],
         offlineStorageSummary: String = "",
         onPauseOfflineDownload: @escaping (String) -> Void = { _ in },
@@ -389,7 +684,9 @@ public struct SettingsView: View {
         iCloudAvailability: ICloudAvailability = .available,
         mediaServerSyncEnabled: Binding<Bool> = .constant(false),
         syncStatusMessage: String = "",
-        onSyncNow: (() -> Void)? = nil
+        onSyncNow: (() -> Void)? = nil,
+        onOpenNetworkStreamURL: (() -> Void)? = nil,
+        onPlayHistoryItem: ((PlaybackHistoryItem) -> Void)? = nil
     ) {
         self._preferNativeDolbyMode = preferNativeDolbyMode
         self.mpvAvailable = mpvAvailable
@@ -403,6 +700,8 @@ public struct SettingsView: View {
         self.hasSavedOpenSubtitlesKey = hasSavedOpenSubtitlesKey
         self.onSaveOpenSubtitlesKey = onSaveOpenSubtitlesKey
         self.onClearOpenSubtitlesKey = onClearOpenSubtitlesKey
+        self.onlineSubtitleCacheSummary = onlineSubtitleCacheSummary
+        self.onClearOnlineSubtitleCache = onClearOnlineSubtitleCache
         self.offlineDownloads = offlineDownloads
         self.offlineStorageSummary = offlineStorageSummary
         self.onPauseOfflineDownload = onPauseOfflineDownload
@@ -414,6 +713,8 @@ public struct SettingsView: View {
         self._mediaServerSyncEnabled = mediaServerSyncEnabled
         self.syncStatusMessage = syncStatusMessage
         self.onSyncNow = onSyncNow
+        self.onOpenNetworkStreamURL = onOpenNetworkStreamURL
+        self.onPlayHistoryItem = onPlayHistoryItem
     }
 
     public var body: some View {
@@ -491,7 +792,9 @@ public struct SettingsView: View {
                         hasSavedKey: hasSavedOpenSubtitlesKey,
                         keyInput: $openSubtitlesKeyInput,
                         onSave: onSaveOpenSubtitlesKey,
-                        onClear: onClearOpenSubtitlesKey
+                        onClear: onClearOpenSubtitlesKey,
+                        cacheSummary: onlineSubtitleCacheSummary,
+                        onClearCache: onClearOnlineSubtitleCache
                     )
                 } label: {
                     HStack {
@@ -540,6 +843,71 @@ public struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+            }
+
+            Section(uiText("高级播控与扩展", "Advanced Playback & Extensions")) {
+                #if !os(tvOS)
+                NavigationLink {
+                    ScreenshotAndAppearanceSettingsView()
+                } label: {
+                    Label(uiText("截屏、播控栏外观与手势", "Screenshots, OSC & Gestures"), systemImage: "camera.viewfinder")
+                }
+                #endif
+
+                NavigationLink {
+                    PlaybackControlAndWindowSettingsView()
+                } label: {
+                    Label(uiText("跳转步长、片头跳过、OSD 与窗口控制", "Seek Steps, Skip Rules, OSD & Window"), systemImage: "slider.horizontal.below.rectangle")
+                }
+
+                NavigationLink {
+                    AutoProfileAndTranslationSettingsView()
+                } label: {
+                    Label(uiText("自动配置方案与字幕翻译接口", "Auto-Profiles & Subtitle Translation"), systemImage: "sparkles.rectangle.stack")
+                }
+
+                #if os(macOS)
+                NavigationLink {
+                    KeyBindingsSettingsView()
+                } label: {
+                    Label(uiText("快捷键与方案预设", "Key Bindings & Presets"), systemImage: "keyboard")
+                }
+                #endif
+
+                #if !os(tvOS)
+                NavigationLink {
+                    ShadersAndMPVConfSettingsView()
+                } label: {
+                    Label(uiText("GLSL 着色器与 mpv.conf", "GLSL Shaders & mpv.conf"), systemImage: "wand.and.stars")
+                }
+                #endif
+
+                NavigationLink {
+                    PluginsSettingsView()
+                } label: {
+                    Label(uiText("JavaScript 插件", "JavaScript Plugins"), systemImage: "puzzlepiece.extension")
+                }
+
+                NavigationLink {
+                    IntegrationsAndHistorySettingsView(
+                        onOpenNetworkStreamURL: onOpenNetworkStreamURL,
+                        onPlayHistoryItem: onPlayHistoryItem
+                    )
+                } label: {
+                    Label(uiText("网络流、CLI、默认关联与历史", "Streams, CLI, Default App & History"), systemImage: "link.badge.plus")
+                }
+            }
+
+            Section(uiText("关于", "About")) {
+                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
+                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+                HStack {
+                    Label("Orbiray", systemImage: "film.stack")
+                    Spacer()
+                    Text("v\(version) (\(build))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -603,7 +971,9 @@ private struct ThemeColorSettingsView: View {
                                 .frame(width: 26, height: 26)
                                 .overlay(Circle().stroke(.white.opacity(0.6), lineWidth: 1.5))
                         }
+                        #if !os(tvOS)
                         .buttonStyle(.plain)
+                        #endif
                         .accessibilityLabel(preset.0)
                     }
                     Spacer()
@@ -708,10 +1078,22 @@ private struct TMDBMetadataSettingsView: View {
 private struct PlaybackEngineSettingsView: View {
     @Binding var preferNativeDolbyMode: Bool
     let mpvAvailable: Bool
+    @AppStorage("Orbiray.playback.skipSeconds") private var skipSeconds = 10
+    @AppStorage("Orbiray.playback.autoPlayNext") private var autoPlayNext = true
+    #if os(iOS)
+    @AppStorage("Orbiray.playback.autoBackgroundPiP") private var autoBackgroundPiP = true
+    @AppStorage(ExternalDisplayCoordinator.enabledKey) private var externalDisplayOutput = true
+    #endif
+    #if os(tvOS)
+    @AppStorage(TVDisplayMatchSettings.enabledKey) private var tvMatchDisplayCriteria = true
+    #endif
+    @State private var channelLayout: AudioOutputChannelLayout = AudioOutputChannelLayout.saved
+    @ObservedObject private var audioRoute = AudioRouteLatencyManager.shared
+    @State private var showHomeCustomization = false
 
     var body: some View {
         Form {
-            Section {
+            Section(uiText("解码内核与杜比生态", "Playback Engine & Dolby")) {
                 HStack {
                     Text(uiText("LGPL 动态 libmpv"))
                     Spacer()
@@ -719,11 +1101,83 @@ private struct PlaybackEngineSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Toggle(uiText("原生杜比模式（MP4/MOV 优先 AVPlayer）"), isOn: $preferNativeDolbyMode)
+                Toggle(
+                    uiText("原生杜比与空间音频模式（MP4/MOV 及 MKV 杜比视界/全景声）", "Native Dolby Vision, Atmos & Spatial Audio (MP4/MOV/MKV)"),
+                    isOn: $preferNativeDolbyMode
+                )
+                Text(uiText("开启后，包含杜比视界（含 Profile 7→8.1 实时转换）或 E-AC-3 杜比全景声的 MKV/M2TS 将通过零转码 CMAF 管线直连系统 AVPlayer，解锁原生杜比视界、杜比全景声与 AirPods 空间音频/头部追踪。", "Routes compatible Dolby Vision (incl. Profile 7→8.1 RPU) and E-AC-3 Atmos MKV/M2TS through a zero-transcode CMAF pipeline to AVPlayer for native DV, Atmos, and AirPods Spatial Audio."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section(uiText("音频输出与蓝牙补偿", "Audio Output & Bluetooth Sync")) {
+                Picker(uiText("多声道 LPCM 输出布局", "Multichannel LPCM Output"), selection: $channelLayout) {
+                    ForEach(AudioOutputChannelLayout.allCases) { layout in
+                        Text(layout.displayName).tag(layout)
+                    }
+                }
+                .onChange(of: channelLayout) { _, next in
+                    AudioOutputChannelLayout.saved = next
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(uiText("蓝牙耳机 A/V 延迟自动补偿", "Bluetooth A/V Delay Offset"))
+                        Spacer()
+                        Text(String(format: "%+.2fs", audioRoute.bluetoothDelayOffset))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Button("-0.1s") { audioRoute.bluetoothDelayOffset -= 0.1 }
+                            .buttonStyle(.bordered)
+                        Button("-0.05s") { audioRoute.bluetoothDelayOffset -= 0.05 }
+                            .buttonStyle(.bordered)
+                        Button(uiText("归零", "0s")) { audioRoute.bluetoothDelayOffset = 0 }
+                            .buttonStyle(.bordered)
+                        Button("+0.05s") { audioRoute.bluetoothDelayOffset += 0.05 }
+                            .buttonStyle(.bordered)
+                        Button("+0.1s") { audioRoute.bluetoothDelayOffset += 0.1 }
+                            .buttonStyle(.bordered)
+                    }
+                    Text(
+                        audioRoute.isBluetoothOutputActive
+                            ? uiText("当前已连接蓝牙输出「\(audioRoute.currentOutputName)」，偏移将自动生效并在切回扬声器时归零。", "Bluetooth output \"\(audioRoute.currentOutputName)\" active; offset applies automatically.")
+                            : uiText("仅在检测到蓝牙音频路由时自动叠加到播放器音频延迟，切回本机扬声器或 HDMI 自动取消。", "Applied automatically only while a Bluetooth audio route is active.")
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            Section(uiText("播放行为与显示匹配", "Playback & Display Matching")) {
+                Picker(uiText("快进 / 快退间隔", "Skip Interval"), selection: $skipSeconds) {
+                    Text(uiText("10 秒", "10s")).tag(10)
+                    Text(uiText("15 秒", "15s")).tag(15)
+                    Text(uiText("30 秒", "30s")).tag(30)
+                }
+                #if os(iOS)
+                Toggle(uiText("切后台自动小窗播放（画中画）", "Auto Picture-in-Picture on Background"), isOn: $autoBackgroundPiP)
+                Toggle(uiText("外接 USB-C / HDMI 显示器独立全屏播放", "External USB-C / HDMI Full-Screen Output"), isOn: $externalDisplayOutput)
+                Text(uiText("接入外接显示器或电视时将纯画面路由到大屏，手机/iPad 保留触控播控界面。", "Routes video cleanly to connected external displays while keeping HUD controls on device."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                #endif
+                #if os(tvOS)
+                Toggle(uiText("自动匹配帧率与动态范围 (HDMI)", "Match Frame Rate & Dynamic Range (HDMI)"), isOn: $tvMatchDisplayCriteria)
+                Text(uiText("播放时通过 Apple TV AVDisplayCriteria 自动切换 23.976/24/50/60Hz 与 SDR/HDR10/HLG/杜比视界，停止播放自动恢复。", "Automatically matches HDMI refresh rate and dynamic range via AVDisplayCriteria during playback."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                #endif
+                Toggle(uiText("自动连播下一集", "Auto-Play Next Episode"), isOn: $autoPlayNext)
+                Button(uiText("自定义主屏幕与合集…", "Customize Home & Collections…")) {
+                    showHomeCustomization = true
+                }
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(uiText("播放内核", "Playback Engine"))
+        .navigationTitle(uiText("播放内核与行为", "Playback"))
+        .sheet(isPresented: $showHomeCustomization) {
+            HomeCustomizationSheet(onClose: { showHomeCustomization = false })
+        }
     }
 }
 
@@ -732,12 +1186,16 @@ private struct OnlineSubtitleSettingsView: View {
     @Binding var keyInput: String
     let onSave: (String) -> Void
     let onClear: () -> Void
+    var cacheSummary: String = ""
+    var onClearCache: (() -> Void)? = nil
 
     var body: some View {
         Form {
             Section(uiText("OpenSubtitles API Key", "OpenSubtitles API Key")) {
                 SecureField(
-                    hasSavedKey ? uiText("已保存在 Keychain（输入新 Key 可覆盖）") : uiText("输入 OpenSubtitles API Key"),
+                    hasSavedKey
+                        ? uiText("已保存在 Keychain（输入新 Key 可覆盖）", "Saved in Keychain (enter a new key to replace)")
+                        : uiText("输入 OpenSubtitles API Key", "Enter OpenSubtitles API Key"),
                     text: $keyInput
                 )
                 .adaptiveTextFieldStyle()
@@ -762,6 +1220,21 @@ private struct OnlineSubtitleSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            if !cacheSummary.isEmpty || onClearCache != nil {
+                Section(uiText("已下载字幕缓存", "Downloaded Subtitle Cache")) {
+                    HStack {
+                        Text(cacheSummary.isEmpty ? uiText("暂无已缓存的在线字幕", "No cached online subtitles") : cacheSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let onClearCache {
+                            Button(uiText("清理缓存", "Clear Cache"), role: .destructive, action: onClearCache)
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
         .navigationTitle(uiText("在线字幕", "Online Subtitles"))
@@ -776,6 +1249,7 @@ private struct OfflineDownloadsSettingsView: View {
     let onResume: (OfflineDownloadItem) -> Void
     let onDelete: (String) -> Void
     let onPlay: (OfflineDownloadItem) -> Void
+    @State private var pendingDeleteItem: OfflineDownloadItem?
 
     var body: some View {
         Form {
@@ -804,6 +1278,11 @@ private struct OfflineDownloadsSettingsView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            if item.totalBytes > 0 || item.downloadedBytes > 0 {
+                                Text(sizeProgressText(for: item))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
                             if item.state == .downloading || item.state == .paused || item.state == .queued {
                                 ProgressView(value: item.progress)
                             }
@@ -824,8 +1303,14 @@ private struct OfflineDownloadsSettingsView: View {
                                         .buttonStyle(.borderedProminent)
                                 }
                                 Spacer()
-                                Button(uiText("删除", "Delete"), role: .destructive) { onDelete(item.id) }
-                                    .buttonStyle(.bordered)
+                                Button(uiText("删除", "Delete"), role: .destructive) {
+                                    if item.state == .completed {
+                                        pendingDeleteItem = item
+                                    } else {
+                                        onDelete(item.id)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
                             }
                             .font(.caption)
                         }
@@ -836,6 +1321,29 @@ private struct OfflineDownloadsSettingsView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(uiText("离线下载", "Offline Downloads"))
+        .confirmationDialog(
+            uiText("删除已下载的离线文件？", "Delete downloaded offline file?"),
+            isPresented: Binding(get: { pendingDeleteItem != nil }, set: { if !$0 { pendingDeleteItem = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDeleteItem
+        ) { target in
+            Button(uiText("删除离线文件", "Delete Offline File"), role: .destructive) {
+                onDelete(target.id)
+                pendingDeleteItem = nil
+            }
+            Button(uiText("取消", "Cancel"), role: .cancel) {
+                pendingDeleteItem = nil
+            }
+        }
+    }
+
+    private func sizeProgressText(for item: OfflineDownloadItem) -> String {
+        let dl = ByteCountFormatter.string(fromByteCount: Int64(min(item.downloadedBytes, UInt64(Int64.max))), countStyle: .file)
+        if item.totalBytes > 0 {
+            let total = ByteCountFormatter.string(fromByteCount: Int64(min(item.totalBytes, UInt64(Int64.max))), countStyle: .file)
+            return item.state == .completed ? total : "\(dl) / \(total)"
+        }
+        return dl
     }
 
     private func statusText(for item: OfflineDownloadItem) -> String {
@@ -902,7 +1410,7 @@ private struct SyncSettingsView: View {
     }
 }
 
-extension View {
+public extension View {
     @ViewBuilder
     func adaptiveTextFieldStyle() -> some View {
         #if os(tvOS)
@@ -985,8 +1493,8 @@ private struct MediaLanguageSettings: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         choices(category == .subtitles ? ["auto","off"] : category == .audio ? ["auto"] : ["auto","original"])
-                        choices(["zh-CN","en-CN","el-CN"])
-                        choices("da uk nb ru hr ca hu id tr ja ko en-US en-GB fr de es it pt pt-BR zh-TW zh-HK nl sv fi pl cs ar he hi th vi ro bg sk sl ms fa ta te bn et lv lt sr is fil ur".components(separatedBy: " "))
+                        choices(["zh-CN","zh-TW","zh-HK","en-US"])
+                        choices("ja ko en-GB fr de es it pt pt-BR ru da uk nb hr ca hu id tr nl sv fi pl cs ar he hi th vi ro bg sk sl ms fa ta te bn et lv lt sr is fil ur".components(separatedBy: " "))
                     }
                 }
             }

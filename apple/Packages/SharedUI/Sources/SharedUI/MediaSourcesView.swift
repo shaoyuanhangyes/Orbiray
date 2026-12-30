@@ -55,9 +55,11 @@ public struct MediaSourcesView: View {
     public let onScanNetworkSource: (String) -> Void
     public let onOpenRemoteDirectory: (VFSEntry) -> Void
     public let onPlayRemoteEntry: (VFSEntry) -> Void
+    public let onPlayRemoteFromBeginning: ((VFSEntry) -> Void)?
     public let onNavigateRemoteUp: () -> Void
     public let onSelectRemoteBreadcrumb: (Int) -> Void
     public let onRefreshRemoteDirectory: () -> Void
+    public let onReloadRemoteForLayoutChange: (() -> Void)?
     public let onCloseRemoteBrowser: () -> Void
     public let onLoadRemoteEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)?
     public let onLoadSiblingPoster: ((VFSEntry) async -> Data?)?
@@ -74,6 +76,11 @@ public struct MediaSourcesView: View {
     public let onToggleRemoteFavorited: ((VFSEntry, Bool) -> Void)?
     public let remoteOfflineStatus: ((VFSEntry) -> OfflineBadgeState?)?
     public let onToggleRemoteOfflineDownload: ((VFSEntry) -> Void)?
+    public let remoteEntryProgress: ((VFSEntry) -> EpisodeProgressSnapshot?)?
+    public let onRescanRemoteFolder: ((VFSEntry) -> Void)?
+    public let onSelectCastMember: ((String) -> Void)?
+    public let onRenameRemoteEntry: ((VFSEntry, String) async -> String?)?
+    public let onDeleteRemoteEntry: ((VFSEntry) async -> String?)?
 
     @State private var isPresentingEditor = false
     @State private var editingNetworkSource: NetworkMediaSourceConfig?
@@ -103,9 +110,11 @@ public struct MediaSourcesView: View {
         onScanNetworkSource: @escaping (String) -> Void = { _ in },
         onOpenRemoteDirectory: @escaping (VFSEntry) -> Void = { _ in },
         onPlayRemoteEntry: @escaping (VFSEntry) -> Void = { _ in },
+        onPlayRemoteFromBeginning: ((VFSEntry) -> Void)? = nil,
         onNavigateRemoteUp: @escaping () -> Void = {},
         onSelectRemoteBreadcrumb: @escaping (Int) -> Void = { _ in },
         onRefreshRemoteDirectory: @escaping () -> Void = {},
+        onReloadRemoteForLayoutChange: (() -> Void)? = nil,
         onCloseRemoteBrowser: @escaping () -> Void = {},
         onLoadRemoteEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)? = nil,
         onLoadSiblingPoster: ((VFSEntry) async -> Data?)? = nil,
@@ -121,7 +130,12 @@ public struct MediaSourcesView: View {
         isRemoteEntryFavorited: ((VFSEntry) -> Bool)? = nil,
         onToggleRemoteFavorited: ((VFSEntry, Bool) -> Void)? = nil,
         remoteOfflineStatus: ((VFSEntry) -> OfflineBadgeState?)? = nil,
-        onToggleRemoteOfflineDownload: ((VFSEntry) -> Void)? = nil
+        onToggleRemoteOfflineDownload: ((VFSEntry) -> Void)? = nil,
+        remoteEntryProgress: ((VFSEntry) -> EpisodeProgressSnapshot?)? = nil,
+        onRescanRemoteFolder: ((VFSEntry) -> Void)? = nil,
+        onSelectCastMember: ((String) -> Void)? = nil,
+        onRenameRemoteEntry: ((VFSEntry, String) async -> String?)? = nil,
+        onDeleteRemoteEntry: ((VFSEntry) async -> String?)? = nil
     ) {
         self.sources = sources
         self.networkSources = networkSources
@@ -147,9 +161,11 @@ public struct MediaSourcesView: View {
         self.onScanNetworkSource = onScanNetworkSource
         self.onOpenRemoteDirectory = onOpenRemoteDirectory
         self.onPlayRemoteEntry = onPlayRemoteEntry
+        self.onPlayRemoteFromBeginning = onPlayRemoteFromBeginning
         self.onNavigateRemoteUp = onNavigateRemoteUp
         self.onSelectRemoteBreadcrumb = onSelectRemoteBreadcrumb
         self.onRefreshRemoteDirectory = onRefreshRemoteDirectory
+        self.onReloadRemoteForLayoutChange = onReloadRemoteForLayoutChange
         self.onCloseRemoteBrowser = onCloseRemoteBrowser
         self.onLoadRemoteEntryMetadata = onLoadRemoteEntryMetadata
         self.onLoadSiblingPoster = onLoadSiblingPoster
@@ -166,6 +182,11 @@ public struct MediaSourcesView: View {
         self.onToggleRemoteFavorited = onToggleRemoteFavorited
         self.remoteOfflineStatus = remoteOfflineStatus
         self.onToggleRemoteOfflineDownload = onToggleRemoteOfflineDownload
+        self.remoteEntryProgress = remoteEntryProgress
+        self.onRescanRemoteFolder = onRescanRemoteFolder
+        self.onSelectCastMember = onSelectCastMember
+        self.onRenameRemoteEntry = onRenameRemoteEntry
+        self.onDeleteRemoteEntry = onDeleteRemoteEntry
     }
 
     private func connect(_ source: NetworkMediaSourceConfig) {
@@ -188,9 +209,11 @@ public struct MediaSourcesView: View {
                     errorMessage: remoteErrorMessage,
                     onOpenDirectory: onOpenRemoteDirectory,
                     onPlayEntry: onPlayRemoteEntry,
+                    onPlayFromBeginning: onPlayRemoteFromBeginning,
                     onNavigateUp: onNavigateRemoteUp,
                     onSelectBreadcrumb: onSelectRemoteBreadcrumb,
                     onRefresh: onRefreshRemoteDirectory,
+                    onReloadForLayoutChange: onReloadRemoteForLayoutChange,
                     onClose: onCloseRemoteBrowser,
                     onEditCredentials: {
                         editingNetworkSource = activeNetworkSource
@@ -210,7 +233,12 @@ public struct MediaSourcesView: View {
                     isEntryFavorited: isRemoteEntryFavorited,
                     onToggleFavorited: onToggleRemoteFavorited,
                     offlineStatus: remoteOfflineStatus,
-                    onToggleOfflineDownload: onToggleRemoteOfflineDownload
+                    onToggleOfflineDownload: onToggleRemoteOfflineDownload,
+                    entryProgress: remoteEntryProgress,
+                    onRescanFolder: onRescanRemoteFolder,
+                    onSelectCastMember: onSelectCastMember,
+                    onRenameEntry: onRenameRemoteEntry,
+                    onDeleteEntry: onDeleteRemoteEntry
                 )
             } else {
                 sourceManagementList
@@ -283,10 +311,11 @@ public struct MediaSourcesView: View {
     }
 
     private func tile(_ source: Source) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let iconSymbol = source.network.map { Self.iconName(for: $0.protocolKind) } ?? "folder.fill"
+        return VStack(alignment: .leading, spacing: 6) {
             Button { open(source) } label: {
                 HStack {
-                    FileStyle.cover(source.network == nil ? "folder" : "star", compact: listMode)
+                    FileStyle.cover(iconSymbol, compact: listMode)
                     if listMode {
                         VStack(alignment: .leading) {
                             Text(source.name).lineLimit(1)
@@ -307,9 +336,11 @@ public struct MediaSourcesView: View {
             HStack {
                 if !listMode { Text(source.name).font(.subheadline).lineLimit(1) }
                 Spacer(minLength: 0)
+                #if !os(tvOS)
                 Menu { actions(source) } label: {
                     Image(systemName: "ellipsis").frame(minWidth: 32, minHeight: 28)
                 }.fixedSize().accessibilityLabel(uiText("管理") + source.name)
+                #endif
             }
             if scanningNetworkSourceIDs.contains(source.id) {
                 Text(uiText("后台更新媒体库中")).font(.caption).foregroundStyle(Color.orbirayAccent)
@@ -529,15 +560,68 @@ struct DirectoryStyle: ViewModifier {
     var root: (() -> Void)? = nil
     var refresh: (() -> Void)? = nil
     var pick: (() -> Void)? = nil
+    var breadcrumbs: [(title: String, path: String)] = []
+    var onSelectBreadcrumb: ((Int) -> Void)? = nil
     @AppStorage("files.listMode") private var listMode = false
+    @AppStorage("files.sort") private var fileSort = 0
+    @AppStorage("files.unwatchedOnly") private var unwatchedOnly = false
 
     @ViewBuilder private var actions: some View {
+        Menu {
+            Picker(uiText("排序", "Sort"), selection: $fileSort) {
+                Text(uiText("名称 (A-Z)", "Name (A-Z)")).tag(0)
+                Text(uiText("名称 (Z-A)", "Name (Z-A)")).tag(1)
+                Text(uiText("修改日期", "Date Modified")).tag(2)
+                Text(uiText("文件大小", "File Size")).tag(3)
+            }
+            Divider()
+            Toggle(uiText("仅显示未观看", "Unwatched Only"), isOn: $unwatchedOnly)
+        } label: {
+            Label(uiText("排序与筛选", "Sort & Filter"), systemImage: unwatchedOnly ? "line.3.horizontal.decrease.circle.fill" : "arrow.up.arrow.down")
+        }
         Button { listMode.toggle() } label: {
             Label(uiText("切换布局"), systemImage: listMode ? "list.bullet" : "square.grid.2x2")
         }
         if let refresh { Button(uiText("刷新目录"), systemImage: "arrow.clockwise", action: refresh) }
         if let root { Button(uiText("返回文件"), systemImage: "folder", action: root) }
         if let pick { Button(uiText("选择目录"), systemImage: "plus", action: pick) }
+    }
+
+    @ViewBuilder private var breadcrumbBar: some View {
+        if breadcrumbs.count > 1, let onSelectBreadcrumb {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(breadcrumbs.enumerated()), id: \.offset) { idx, crumb in
+                        if idx > 0 {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.35))
+                        }
+                        let isCurrent = idx == breadcrumbs.count - 1
+                        if isCurrent {
+                            Text(crumb.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        } else {
+                            Button(crumb.title) {
+                                onSelectBreadcrumb(idx)
+                            }
+                            .font(.caption)
+                            .foregroundStyle(Color.orbirayAccent)
+                            .lineLimit(1)
+                            #if !os(tvOS)
+                            .buttonStyle(.plain)
+                            #endif
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+            }
+            .background(Color.white.opacity(0.04))
+            Divider().overlay(Color.white.opacity(0.08))
+        }
     }
 
     func body(content: Content) -> some View {
@@ -550,6 +634,7 @@ struct DirectoryStyle: ViewModifier {
                 actions
             }.padding()
             #endif
+            breadcrumbBar
             content
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -567,6 +652,52 @@ struct DirectoryStyle: ViewModifier {
             ToolbarItemGroup(placement: .primaryAction) { actions }
         }
         #endif
+    }
+}
+
+enum FileBrowserSorting {
+    static func apply(
+        entries: [VFSEntry],
+        sort: Int,
+        unwatchedOnly: Bool,
+        isWatched: ((VFSEntry) -> Bool)?,
+        cardInfos: [String: FolderPosterCardInfo] = [:]
+    ) -> [VFSEntry] {
+        let filtered: [VFSEntry]
+        if unwatchedOnly, let isWatched {
+            filtered = entries.filter { entry in
+                if entry.isDirectory {
+                    // 单影片目录（非合集目录）解析出唯一主视频后同步响应「仅显示未观看」筛选。
+                    if let info = cardInfos[entry.relativePath],
+                       !info.isCollectionFolder,
+                       let resolved = info.resolvedVideo {
+                        return !isWatched(resolved)
+                    }
+                    return true
+                }
+                return !isWatched(entry)
+            }
+        } else {
+            filtered = entries
+        }
+        // 文件夹始终排在视频文件前面，组内按用户选定排序规则排列。
+        return filtered.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            switch sort {
+            case 1:
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedDescending
+            case 2:
+                let ld = lhs.modifiedAt ?? .distantPast
+                let rd = rhs.modifiedAt ?? .distantPast
+                if ld != rd { return ld > rd }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            case 3:
+                if lhs.size != rhs.size { return lhs.size > rhs.size }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            default:
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        }
     }
 }
 

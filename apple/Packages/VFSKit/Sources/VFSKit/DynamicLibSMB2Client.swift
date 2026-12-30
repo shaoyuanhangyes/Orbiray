@@ -41,6 +41,10 @@ private final class LibSMB2DynamicSymbols: @unchecked Sendable {
     typealias FnOpen = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?, Int32) -> OpaquePointer?
     typealias FnPread = @convention(c) (OpaquePointer?, OpaquePointer?, UnsafeMutablePointer<UInt8>?, UInt32, UInt64) -> Int32
     typealias FnClose = @convention(c) (OpaquePointer?, OpaquePointer?) -> Int32
+    typealias FnSetVersion = @convention(c) (OpaquePointer?, UInt32) -> Void
+    typealias FnSetIntOption = @convention(c) (OpaquePointer?, Int32) -> Void
+    typealias FnUnlink = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?) -> Int32
+    typealias FnRename = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Int32
 
     let dylibPath: String
     fileprivate let handle: UnsafeMutableRawPointer
@@ -60,6 +64,11 @@ private final class LibSMB2DynamicSymbols: @unchecked Sendable {
     let open: FnOpen
     let pread: FnPread
     let close: FnClose
+    let setVersion: FnSetVersion?
+    let setSeal: FnSetIntOption?
+    let setSign: FnSetIntOption?
+    let unlink: FnUnlink?
+    let rename: FnRename?
 
     init?(candidatePaths: [String]) {
         var opened: (String, UnsafeMutableRawPointer)?
@@ -114,6 +123,11 @@ private final class LibSMB2DynamicSymbols: @unchecked Sendable {
         self.open = fnOpen
         self.pread = fnPread
         self.close = fnClose
+        self.setVersion = load("smb2_set_version")
+        self.setSeal = load("smb2_set_seal")
+        self.setSign = load("smb2_set_sign")
+        self.unlink = load("smb2_unlink")
+        self.rename = load("smb2_rename")
     }
 
     deinit {
@@ -202,6 +216,15 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
             if let domain = creds.domain, !domain.isEmpty {
                 domain.withCString { sym.setDomain(ctx, $0) }
             }
+        }
+        if endpoint.dialectVersion != .auto {
+            sym.setVersion?(ctx, endpoint.dialectVersion.libsmb2Value)
+        }
+        if endpoint.requireEncryption {
+            sym.setSeal?(ctx, 1)
+        }
+        if endpoint.requireSigning {
+            sym.setSign?(ctx, 1)
         }
 
         let serverSpec = endpoint.port == 445 ? endpoint.host : "\(endpoint.host):\(endpoint.port)"
@@ -363,6 +386,37 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
         _ = sym.disconnectShare(ctx)
         sym.destroyContext(ctx)
         context = nil
+    }
+
+    public func deleteFile(smbPath: String) async throws {
+        guard let sym = symbols, let ctx = context else {
+            throw VFSError.connectionFailed("SMB2 context not connected")
+        }
+        guard let fnUnlink = sym.unlink else {
+            throw VFSError.unsupported("libsmb2 binary does not export smb2_unlink")
+        }
+        let normalized = smbPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let rc = normalized.withCString { fnUnlink(ctx, $0) }
+        guard rc == 0 else {
+            throw VFSError.permissionDenied("smb2_unlink(\(normalized)) failed (\(rc)): \(errorText(ctx, sym: sym))")
+        }
+    }
+
+    public func rename(from oldPath: String, to newPath: String) async throws {
+        guard let sym = symbols, let ctx = context else {
+            throw VFSError.connectionFailed("SMB2 context not connected")
+        }
+        guard let fnRename = sym.rename else {
+            throw VFSError.unsupported("libsmb2 binary does not export smb2_rename")
+        }
+        let oldNorm = oldPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let newNorm = newPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let rc = oldNorm.withCString { o in
+            newNorm.withCString { n in fnRename(ctx, o, n) }
+        }
+        guard rc == 0 else {
+            throw VFSError.permissionDenied("smb2_rename(\(oldNorm) -> \(newNorm)) failed (\(rc)): \(errorText(ctx, sym: sym))")
+        }
     }
 
     private func errorText(_ ctx: OpaquePointer, sym: LibSMB2DynamicSymbols) -> String {

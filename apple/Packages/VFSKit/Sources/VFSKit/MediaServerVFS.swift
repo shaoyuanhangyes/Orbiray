@@ -162,7 +162,7 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
             }
             comps?.queryItems = [
                 URLQueryItem(name: "ParentId", value: parentId),
-                URLQueryItem(name: "Fields", value: "MediaSources,Path,Container"),
+                URLQueryItem(name: "Fields", value: "MediaSources,Path,Container,SeriesName,ParentIndexNumber,IndexNumber,ProductionYear,DateCreated"),
                 URLQueryItem(name: "SortBy", value: "IsFolder,SortName")
             ]
             guard let built = comps?.url else {
@@ -189,6 +189,11 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
                 let isFolder: Bool?
                 let type: String?
                 let container: String?
+                let seriesName: String?
+                let parentIndexNumber: Int?
+                let indexNumber: Int?
+                let productionYear: Int?
+                let dateCreated: String?
                 let mediaSources: [MediaSource]?
 
                 enum CodingKeys: String, CodingKey {
@@ -197,6 +202,11 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
                     case isFolder = "IsFolder"
                     case type = "Type"
                     case container = "Container"
+                    case seriesName = "SeriesName"
+                    case parentIndexNumber = "ParentIndexNumber"
+                    case indexNumber = "IndexNumber"
+                    case productionYear = "ProductionYear"
+                    case dateCreated = "DateCreated"
                     case mediaSources = "MediaSources"
                 }
             }
@@ -204,31 +214,87 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
             enum CodingKeys: String, CodingKey { case items = "Items" }
         }
 
+        let isoFracFormatter = ISO8601DateFormatter()
+        isoFracFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoFormatter = ISO8601DateFormatter()
         let decoded = try JSONDecoder().decode(ItemsEnvelope.self, from: data)
         return decoded.items.map { item in
             let folderTypes: Set<String> = ["CollectionFolder", "Folder", "Series", "Season", "BoxSet", "UserView"]
             let isDir = item.isFolder ?? folderTypes.contains(item.type ?? "")
+            let createdDate: Date? = item.dateCreated.flatMap {
+                isoFracFormatter.date(from: $0) ?? isoFormatter.date(from: $0)
+            }
             if isDir {
                 return VFSEntry(
                     name: item.name,
                     relativePath: "folder:\(item.id)",
                     isDirectory: true,
                     size: 0,
+                    modifiedAt: createdDate,
                     contentType: "inode/directory"
                 )
             }
-            let container = (item.container ?? item.mediaSources?.first?.container ?? "mp4")
-                .split(separator: ",").first.map(String.init)?.lowercased() ?? "mp4"
+            let rawContainer = (item.container ?? item.mediaSources?.first?.container ?? "mp4")
+                .split(separator: ",").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "mp4"
+            let container = Self.sanitizeContainer(rawContainer)
             let size = item.mediaSources?.first?.size ?? 0
             let mime = VFSMimeType.forFilename("media.\(container)")
+            let cleanTitle = Self.sanitizeFilenameComponent(item.name)
+            // Preserve TV show / season / episode structure so TMDB scraper groups episodes properly instead of mis-scraping each episode as a movie.
+            let displayName: String
+            if item.type == "Episode",
+               let rawSeries = item.seriesName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSeries.isEmpty {
+                let series = Self.sanitizeFilenameComponent(rawSeries)
+                if let ep = item.indexNumber, ep > 0 {
+                    let seasonNum = max(0, item.parentIndexNumber ?? 1)
+                    let epTag = String(format: "S%02dE%02d", seasonNum, ep)
+                    displayName = Self.appendContainer("\(series) \(epTag) - \(cleanTitle)", container: container)
+                } else {
+                    displayName = Self.appendContainer("\(series) - \(cleanTitle)", container: container)
+                }
+            } else if let year = item.productionYear, year > 1800,
+                      !cleanTitle.contains(String(year)) {
+                displayName = "\(cleanTitle) (\(year))"
+            } else {
+                displayName = cleanTitle
+            }
             return VFSEntry(
-                name: item.name,
+                name: displayName,
                 relativePath: "item:\(item.id)|\(container)",
                 isDirectory: false,
                 size: size,
+                modifiedAt: createdDate,
                 contentType: mime == "application/octet-stream" ? "video/\(container)" : mime
             )
         }
+    }
+
+    private static func sanitizeFilenameComponent(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "/", with: " - ")
+            .replacingOccurrences(of: "\\", with: " - ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Untitled" : cleaned
+    }
+
+    fileprivate static func sanitizeContainer(_ raw: String) -> String {
+        let allowed = raw.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        let ext = String(String.UnicodeScalarView(allowed)).lowercased()
+        switch ext {
+        case "matroska": return "mkv"
+        case "mpegts": return "ts"
+        default:
+            return (!ext.isEmpty && ext.count <= 8) ? ext : "mp4"
+        }
+    }
+
+    private static func appendContainer(_ stem: String, container: String) -> String {
+        let suffix = ".\(container)"
+        if stem.lowercased().hasSuffix(suffix) {
+            return stem
+        }
+        return stem + suffix
     }
 
     public func stat(at relativePath: String) async throws -> VFSEntry {
@@ -256,8 +322,62 @@ public actor EmbyJellyfinVFS: VFSFileSystem {
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         req.setValue(token, forHTTPHeaderField: "X-Emby-Token")
         let (_, resp) = try await session.data(for: req)
-        let size = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) ?? 0
+        guard let headHTTP = resp as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid Emby/Jellyfin HEAD response")
+        }
+        let headCode = headHTTP.statusCode
+        if headCode == 401 || headCode == 403 {
+            throw VFSError.permissionDenied("\(protocolKind.rawValue.capitalized) 认证失败（HTTP \(headCode)）")
+        }
+        if headCode == 404 {
+            throw VFSError.notFound(relativePath)
+        }
+        let headAllowed = (200...299).contains(headCode)
+        if !headAllowed && headCode != 405 && headCode != 501 {
+            throw VFSError.connectionFailed("\(protocolKind.rawValue.capitalized) HEAD failed (HTTP \(headCode))")
+        }
+        var size = headAllowed ? (headHTTP.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) ?? 0) : 0
+        if size == 0 {
+            size = try await Self.probeRangeTotalLength(
+                url: url,
+                headers: headers.merging(["X-Emby-Token": token]) { _, r in r },
+                session: session
+            )
+        }
         return WebDAVFileHandle(url: url, length: size, contentType: "video/mp4", headers: headers, session: session)
+    }
+
+    fileprivate static func probeRangeTotalLength(url: URL, headers: [String: String], session: URLSession) async throws -> UInt64 {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (bytes, resp) = try await session.bytes(for: req)
+        defer { bytes.task.cancel() }
+        guard let http = resp as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid Range probe response")
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw VFSError.permissionDenied("媒体服务器认证失败（HTTP \(http.statusCode)）")
+        }
+        if http.statusCode == 404 {
+            throw VFSError.notFound(url.lastPathComponent)
+        }
+        if (http.statusCode == 206 || http.statusCode == 416),
+           let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+           rangeHeader.lowercased().hasPrefix("bytes "),
+           let slash = rangeHeader.lastIndex(of: "/") {
+            let tail = rangeHeader[rangeHeader.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+            return tail == "*" ? 0 : (UInt64(tail) ?? 0)
+        }
+        if http.statusCode == 200,
+           let cl = http.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) {
+            return cl
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw VFSError.connectionFailed("Range probe failed (HTTP \(http.statusCode))")
+        }
+        return 0
     }
 
     public func directPlaybackTarget(for entry: VFSEntry) async throws -> RemotePlaybackTarget {
@@ -682,9 +802,14 @@ public actor PlexVFS: VFSFileSystem {
                     let ratingKey: String
                     let title: String
                     let type: String?
+                    let grandparentTitle: String?
+                    let parentIndex: Int?
+                    let index: Int?
+                    let year: Int?
+                    let addedAt: TimeInterval?
                     let media: [Media]?
                     enum CodingKeys: String, CodingKey {
-                        case ratingKey, title, type
+                        case ratingKey, title, type, grandparentTitle, parentIndex, index, year, addedAt
                         case media = "Media"
                     }
                 }
@@ -697,14 +822,45 @@ public actor PlexVFS: VFSFileSystem {
 
         let decoded = try JSONDecoder().decode(MetadataResp.self, from: data)
         return (decoded.mediaContainer.metadata ?? []).compactMap { item in
+            let addedDate: Date? = item.addedAt.flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
             if let part = item.media?.first?.part?.first {
-                let container = (part.container ?? item.media?.first?.container ?? "mp4").lowercased()
+                let rawContainer = (part.container ?? item.media?.first?.container ?? "mp4").lowercased()
+                let container = EmbyJellyfinVFS.sanitizeContainer(rawContainer)
                 let mime = VFSMimeType.forFilename("media.\(container)")
+                let cleanTitle = item.title
+                    .replacingOccurrences(of: "\0", with: "")
+                    .replacingOccurrences(of: "/", with: " - ")
+                    .replacingOccurrences(of: "\\", with: " - ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let safeTitle = cleanTitle.isEmpty ? "Untitled" : cleanTitle
+                let suffix = ".\(container)"
+                let withExt: (String) -> String = { stem in
+                    stem.lowercased().hasSuffix(suffix) ? stem : stem + suffix
+                }
+                let displayName: String
+                if item.type == "episode",
+                   let rawShow = item.grandparentTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !rawShow.isEmpty {
+                    let show = rawShow
+                        .replacingOccurrences(of: "\0", with: "")
+                        .replacingOccurrences(of: "/", with: " - ")
+                        .replacingOccurrences(of: "\\", with: " - ")
+                    if let ep = item.index, ep > 0 {
+                        let seasonNum = max(0, item.parentIndex ?? 1)
+                        displayName = withExt("\(show) \(String(format: "S%02dE%02d", seasonNum, ep)) - \(safeTitle)")
+                    } else {
+                        displayName = withExt("\(show) - \(safeTitle)")
+                    }
+                } else if let year = item.year, year > 1800, !safeTitle.contains(String(year)) {
+                    displayName = "\(safeTitle) (\(year))"
+                } else {
+                    displayName = safeTitle
+                }
                 return VFSEntry(
-                    name: item.title,
+                    name: displayName,
                     relativePath: "part:\(part.key)|\(container)|\(item.ratingKey)",
                     isDirectory: false,
                     size: part.size ?? 0,
+                    modifiedAt: addedDate,
                     contentType: mime == "application/octet-stream" ? "video/\(container)" : mime
                 )
             }
@@ -713,6 +869,7 @@ public actor PlexVFS: VFSFileSystem {
                 relativePath: "children:\(item.ratingKey)",
                 isDirectory: true,
                 size: 0,
+                modifiedAt: addedDate,
                 contentType: "inode/directory"
             )
         }
@@ -738,7 +895,24 @@ public actor PlexVFS: VFSFileSystem {
         req.httpMethod = "HEAD"
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let (_, resp) = try await session.data(for: req)
-        let size = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) ?? 0
+        guard let headHTTP = resp as? HTTPURLResponse else {
+            throw VFSError.connectionFailed("Invalid Plex HEAD response")
+        }
+        let headCode = headHTTP.statusCode
+        if headCode == 401 || headCode == 403 {
+            throw VFSError.permissionDenied("Plex 认证失败（HTTP \(headCode)）")
+        }
+        if headCode == 404 {
+            throw VFSError.notFound(relativePath)
+        }
+        let headAllowed = (200...299).contains(headCode)
+        if !headAllowed && headCode != 405 && headCode != 501 {
+            throw VFSError.connectionFailed("Plex HEAD failed (HTTP \(headCode))")
+        }
+        var size = headAllowed ? (headHTTP.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) ?? 0) : 0
+        if size == 0 {
+            size = try await EmbyJellyfinVFS.probeRangeTotalLength(url: url, headers: headers, session: session)
+        }
         return WebDAVFileHandle(url: url, length: size, contentType: "video/mp4", headers: headers, session: session)
     }
 
@@ -1045,6 +1219,32 @@ public actor NetworkSourceSession {
         }
     }
 
+    public func deleteItem(at relativePath: String, isDirectory: Bool = false) async throws {
+        switch config.protocolKind {
+        case .smb:
+            let vfs = try getOrCreateSMBVFS()
+            try await vfs.deleteFile(at: relativePath)
+        case .webdav:
+            let vfs = try getOrCreateWebDAVVFS()
+            try await vfs.deleteItem(at: relativePath, isDirectory: isDirectory)
+        default:
+            throw VFSError.unsupported("此媒体源协议不支持远端删除")
+        }
+    }
+
+    public func renameItem(at relativePath: String, to newName: String, isDirectory: Bool = false) async throws -> String {
+        switch config.protocolKind {
+        case .smb:
+            let vfs = try getOrCreateSMBVFS()
+            return try await vfs.renameItem(at: relativePath, to: newName)
+        case .webdav:
+            let vfs = try getOrCreateWebDAVVFS()
+            return try await vfs.renameItem(at: relativePath, to: newName, isDirectory: isDirectory)
+        default:
+            throw VFSError.unsupported("此媒体源协议不支持远端重命名")
+        }
+    }
+
     /// 递归扫描当前网络源内的可播视频、同目录 `.nfo` 与本地海报相对路径（用于海报墙入库）。
     public func scan(maxDepth: Int = 6) async throws -> [ScannedVFSFile] {
         let vfs: any VFSFileSystem
@@ -1161,7 +1361,13 @@ public actor NetworkSourceSession {
             let endpoint = try config.resolvedSMBEndpoint()
             let creds = makeSMBCredentials()
             let playbackVFS = SMBVFS(endpoint: endpoint, credentials: creds)
-            let handle = try await playbackVFS.openFile(at: entry.relativePath)
+            let handle: any VFSFileHandle
+            do {
+                handle = try await playbackVFS.openFile(at: entry.relativePath)
+            } catch {
+                await playbackVFS.disconnect()
+                throw error
+            }
             let ext = URL(fileURLWithPath: entry.name).pathExtension.lowercased()
             return .proxiedFile(
                 handle: handle,
@@ -1217,22 +1423,29 @@ public actor NetworkSourceSession {
     /// 关闭返回的句柄时会自动释放底层网络会话连接，避免 SMB 等长连接泄漏。
     public func openFileForDownload(relativePath: String) async throws -> any VFSFileHandle {
         let underlying: any VFSFileHandle
-        switch config.protocolKind {
-        case .smb:
-            underlying = try await getOrCreateSMBVFS().openFile(at: relativePath)
-        case .webdav:
-            underlying = try await getOrCreateWebDAVVFS().openFile(at: relativePath)
-        case .http:
-            underlying = try await getOrCreateHTTPVFS().openFile(at: relativePath)
-        case .emby, .jellyfin:
-            underlying = try await getOrCreateEmbyVFS().openFile(at: relativePath)
-        case .plex:
-            underlying = try await getOrCreatePlexVFS().openFile(at: relativePath)
-        case .local:
-            throw VFSError.unsupported("Local source does not require network download session")
+        do {
+            switch config.protocolKind {
+            case .smb:
+                underlying = try await getOrCreateSMBVFS().openFile(at: relativePath)
+            case .webdav:
+                underlying = try await getOrCreateWebDAVVFS().openFile(at: relativePath)
+            case .http:
+                underlying = try await getOrCreateHTTPVFS().openFile(at: relativePath)
+            case .emby, .jellyfin:
+                underlying = try await getOrCreateEmbyVFS().openFile(at: relativePath)
+            case .plex:
+                underlying = try await getOrCreatePlexVFS().openFile(at: relativePath)
+            case .local:
+                throw VFSError.unsupported("Local source does not require network download session")
+            }
+        } catch {
+            await disconnect()
+            throw error
         }
-        return SessionReleasingFileHandle(underlying: underlying, onClose: { [weak self] in
-            await self?.disconnect()
+        // 强捕获 self（SessionReleasingFileHandle.close() 内部执行后立即置空 onClose，无循环引用），
+        // 防止临时 session 提前析构导致 SMB smb2_context 与 TCP 连接永久泄漏。
+        return SessionReleasingFileHandle(underlying: underlying, onClose: {
+            await self.disconnect()
         })
     }
 

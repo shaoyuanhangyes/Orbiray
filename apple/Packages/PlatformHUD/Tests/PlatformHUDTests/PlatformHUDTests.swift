@@ -23,7 +23,7 @@ final class PlatformHUDTests: XCTestCase {
 
     @MainActor
     func testFullScreenIdleDelayResetsWithoutChangingWindowedDelay() async throws {
-        let controller = HUDVisibilityController(autoHideDelay: 2.5)
+        let controller = HUDVisibilityController(autoHideDelay: 2.5, fullScreenAutoHideDelay: 0.5)
         controller.reveal(isPlaying: true, isFullScreen: true)
         try await Task.sleep(for: .milliseconds(300))
         controller.reveal(isPlaying: true, isFullScreen: true)
@@ -32,6 +32,10 @@ final class PlatformHUDTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(250))
         XCTAssertFalse(controller.isVisible)
         controller.reveal(isPlaying: true)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(controller.isVisible)
+        // Paused fullscreen should never auto-hide HUD out from under the user.
+        controller.reveal(isPlaying: false, isFullScreen: true)
         try await Task.sleep(for: .milliseconds(600))
         XCTAssertTrue(controller.isVisible)
         controller.hide()
@@ -57,6 +61,27 @@ final class PlatformHUDTests: XCTestCase {
         controller.hide()
         XCTAssertTrue(controller.isVisible)
         controller.isInteractionLocked = false
+        controller.hide()
+        XCTAssertFalse(controller.isVisible)
+    }
+
+    @MainActor
+    func testHUDVisibilityReasonScopedInteractionLockDoesNotStompAcrossReasons() {
+        let controller = HUDVisibilityController(autoHideDelay: 0.5)
+        controller.reveal(isPlaying: true, isFullScreen: true)
+        controller.setInteractionLocked(true, reason: "macHUD")
+        controller.setInteractionLocked(true, reason: "signalPanel")
+        XCTAssertTrue(controller.isInteractionLocked)
+
+        // Unlocking one reason must NOT clear the lock held by another panel
+        controller.setInteractionLocked(false, reason: "signalPanel")
+        XCTAssertTrue(controller.isInteractionLocked)
+        controller.hide()
+        XCTAssertTrue(controller.isVisible)
+
+        // Unlocking the final reason allows hiding again
+        controller.setInteractionLocked(false, reason: "macHUD")
+        XCTAssertFalse(controller.isInteractionLocked)
         controller.hide()
         XCTAssertFalse(controller.isVisible)
     }

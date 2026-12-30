@@ -1,5 +1,9 @@
+import AVFoundation
 import Foundation
 import QuartzCore
+#if os(iOS) || os(tvOS)
+import UIKit
+#endif
 
 /// libmpv 渲染与硬解配置（对齐 design.md Metal + MoltenVK + VideoToolbox 规范）
 public struct MPVConfiguration: Equatable, Sendable {
@@ -212,6 +216,11 @@ public protocol MPVEngineDriver: AnyObject {
     func queryDuration() -> Double?
     func queryDidReachEnd() -> Bool
     func queryTerminalState() -> MPVPlaybackTerminalState
+    func queryIsBuffering() -> Bool
+    func queryChapters() -> [MediaChapter]
+    func setVideoAspectMode(_ mode: VideoAspectMode)
+    func frameStep()
+    func frameBackStep()
 }
 
 public extension MPVEngineDriver {
@@ -225,6 +234,11 @@ public extension MPVEngineDriver {
     func queryTerminalState() -> MPVPlaybackTerminalState {
         queryDidReachEnd() ? .ended : .active
     }
+    func queryIsBuffering() -> Bool { false }
+    func queryChapters() -> [MediaChapter] { [] }
+    func setVideoAspectMode(_ mode: VideoAspectMode) {}
+    func frameStep() {}
+    func frameBackStep() {}
 }
 
 public struct MPVLoadedMetadata: Equatable, Sendable {
@@ -288,10 +302,59 @@ public final class MPVBackend: PlayerProtocol {
     public private(set) var subtitleDelay: Double = 0
     public private(set) var audioDelay: Double = 0
     public private(set) var externalSubtitleURLs: [URL] = []
+    public private(set) var chapters: [MediaChapter] = []
+    public var desiredTuning: PlaybackTuning = .loadPersisted()
+    public var desiredAspectMode: VideoAspectMode = .fit
+    public var desiredSingleFileLoop: Bool = false
+    public var desiredABLoop: (a: Double?, b: Double?) = (nil, nil)
+    private var desiredBackgroundVideoSuspended: Bool = false
 
     public var onStateChange: ((PlayerState) -> Void)?
     public var onTimeUpdate: ((Double, Double) -> Void)?
     public var onTracksChange: (([MediaTrack], [MediaTrack]) -> Void)?
+    public var onChaptersChange: (([MediaChapter]) -> Void)?
+    public var onTuningChange: ((PlaybackTuning) -> Void)?
+    public var onPiPDisplayLayerChange: (() -> Void)?
+    public var onVideoAspectChange: ((CGFloat) -> Void)?
+
+    public var isPiPRenderModeActive: Bool {
+        (driver as? DynamicLibMPVDriver)?.isPiPRenderModeActive ?? false
+    }
+
+    public var sourceAspectRatio: CGFloat? {
+        (driver as? DynamicLibMPVDriver)?.sourceAspectRatio
+    }
+
+    public var sourceColorSpace: MPVPiPColorSpace {
+        (driver as? DynamicLibMPVDriver)?.sourceColorSpace ?? .sdr709
+    }
+
+    #if os(iOS) || os(tvOS)
+    public var pipDisplayLayer: AVSampleBufferDisplayLayer? {
+        (driver as? DynamicLibMPVDriver)?.attachedPiPDisplayLayer
+    }
+
+    public func attachPiPDisplayLayer(_ layer: AVSampleBufferDisplayLayer?) {
+        (driver as? DynamicLibMPVDriver)?.attachPiPDisplayLayer(layer)
+    }
+
+    public func ensureMetalStoppedForBackgroundSync() {
+        (driver as? DynamicLibMPVDriver)?.ensureMetalStoppedForBackgroundSync()
+    }
+
+    @discardableResult
+    public func enterPiPSoftwareRenderMode() -> Bool {
+        (driver as? DynamicLibMPVDriver)?.enterPiPSoftwareRenderMode() ?? false
+    }
+
+    public func exitPiPSoftwareRenderMode(isAppInBackground: Bool) {
+        (driver as? DynamicLibMPVDriver)?.exitPiPSoftwareRenderMode(isAppInBackground: isAppInBackground)
+    }
+
+    public func kickPiPRenderFrame() {
+        (driver as? DynamicLibMPVDriver)?.kickPiPRenderFrame()
+    }
+    #endif
 
     private var loadRevision: UInt64 = 0
     private var clockPollingTask: Task<Void, Never>?
@@ -311,6 +374,19 @@ public final class MPVBackend: PlayerProtocol {
             let dynamic = DynamicLibMPVDriver()
             self.driver = dynamic.isDynamicLibraryAvailable ? dynamic : UnlinkedLGPLMPVDriver()
         }
+        if let dynamic = self.driver as? DynamicLibMPVDriver {
+            dynamic.onTuningChange = { [weak self] updated in
+                guard let self else { return }
+                self.desiredTuning = updated
+                self.onTuningChange?(updated)
+            }
+            dynamic.onPiPDisplayLayerChange = { [weak self] in
+                self?.onPiPDisplayLayerChange?()
+            }
+            dynamic.onVideoAspectChange = { [weak self] aspect in
+                self?.onVideoAspectChange?(aspect)
+            }
+        }
     }
 
     deinit {
@@ -322,6 +398,10 @@ public final class MPVBackend: PlayerProtocol {
         layer.wantsExtendedDynamicRangeContent = configuration.enableHDR
         #endif
         driver.attachMetalLayer(layer)
+    }
+
+    public func detachMetalLayer(_ layer: CAMetalLayer) {
+        (driver as? DynamicLibMPVDriver)?.detachMetalLayer(layer)
     }
 
     public func load(url: URL, startPosition: Double = 0, headers: [String: String]? = nil) async throws {
@@ -347,21 +427,58 @@ public final class MPVBackend: PlayerProtocol {
             if matroska && url.lastPathComponent.range(of: high10, options: .regularExpression) != nil {
                 options.hwdec = "no"
             }
+            #if os(iOS) || os(tvOS)
+            let wasInPiPSWMode = (driver as? DynamicLibMPVDriver)?.isPiPRenderModeActive == true
+            #endif
+            if let dynDriver = driver as? DynamicLibMPVDriver {
+                #if os(iOS) || os(tvOS)
+                let suspendForBg = desiredBackgroundVideoSuspended || UIApplication.shared.applicationState == .background
+                dynDriver.setVideoOutputSuspended(suspendForBg)
+                #else
+                dynDriver.setVideoOutputSuspended(desiredBackgroundVideoSuspended)
+                #endif
+            }
             try driver.configure(options)
+            // Reapply volume, mute, persisted subtitle/audio tuning, loop, and aspect mode to the fresh mpv handle.
+            driver.setVolume(volume)
+            driver.setMuted(isMuted)
+            if let dynDriver = driver as? DynamicLibMPVDriver {
+                var freshTuning = desiredTuning
+                freshTuning.secondary = -1
+                _ = dynDriver.apply(freshTuning, bestEffort: true)
+                dynDriver.setSingleFileLoop(desiredSingleFileLoop)
+                dynDriver.setABLoop(a: desiredABLoop.a, b: desiredABLoop.b)
+            }
+            driver.setVideoAspectMode(desiredAspectMode)
             // libmpv handles hardware decode errors within this stream. Reopening
             // on a generic load failure would replay network and authorization errors.
             let metadata = try await driver.load(url: url, startPosition: startPosition, headers: headers)
             guard revision == loadRevision else { throw CancellationError() }
+            #if os(iOS) || os(tvOS)
+            if wasInPiPSWMode, let dynDriver = driver as? DynamicLibMPVDriver {
+                _ = dynDriver.enterPiPSoftwareRenderMode()
+            }
+            #endif
+            #if os(macOS)
+            if let dynDriver = driver as? DynamicLibMPVDriver, desiredTuning.passthroughCodec != .none {
+                if !dynDriver.requestPassthrough(desiredTuning.passthroughCodec) {
+                    desiredTuning.passthroughCodec = .none
+                    onTuningChange?(desiredTuning)
+                }
+            }
+            #endif
             duration = metadata.duration
             if let liveTime = driver.queryCurrentTime(), liveTime.isFinite, liveTime >= 0 {
                 currentTime = liveTime
             }
             audioTracks = metadata.audioTracks
             subtitleTracks = metadata.subtitleTracks
+            chapters = driver.queryChapters()
             if let id = MediaLanguage.audio.preferred(audioTracks) { selectAudioTrack(id: id) }
             if let id = MediaLanguage.subtitles.preferred(subtitleTracks) { selectSubtitleTrack(id: id) }
             state = .ready
             onTracksChange?(audioTracks, subtitleTracks)
+            onChaptersChange?(chapters)
             onTimeUpdate?(currentTime, duration)
         } catch {
             guard revision == loadRevision else { throw CancellationError() }
@@ -373,6 +490,9 @@ public final class MPVBackend: PlayerProtocol {
 
     public func play() {
         guard isAvailable else { return }
+        if state == .ended {
+            seek(to: 0, exact: true)
+        }
         PlaybackAudioSession.activateForMoviePlayback()
         driver.setPaused(false)
         state = .playing
@@ -381,16 +501,21 @@ public final class MPVBackend: PlayerProtocol {
 
     public func pause() {
         stopClockPolling()
-        // 暂停前先读取 driver 最新实际 time-pos，避免暂停保存进度时拿到旧时钟
-        refreshClockFromDriver()
+        // 暂停前先读取 driver 最新实际 time-pos，避免暂停保存进度时拿到旧时钟；切暂停期间禁止把 buffering 误切回 playing。
+        refreshClockFromDriver(allowBufferingResume: false)
         driver.setPaused(true)
-        refreshClockFromDriver()
+        refreshClockFromDriver(allowBufferingResume: false)
         switch state {
-        case .idle, .ended, .failed:
-            break
-        default:
+        case .playing, .buffering, .ready:
             state = .paused
+        default:
+            break
         }
+    }
+
+    public func setBackgroundVideoSuspended(_ suspended: Bool) {
+        desiredBackgroundVideoSuspended = suspended
+        (driver as? DynamicLibMPVDriver)?.setVideoOutputSuspended(suspended)
     }
 
     public func seek(to seconds: Double, exact: Bool = false) {
@@ -404,7 +529,7 @@ public final class MPVBackend: PlayerProtocol {
     }
 
     public func setRate(_ rate: Float) {
-        let clamped = max(0.25, min(rate, 4.0))
+        let clamped = max(0.25, min(rate, 8.0))
         playbackRate = clamped
         driver.setRate(clamped)
     }
@@ -450,9 +575,9 @@ public final class MPVBackend: PlayerProtocol {
         driver.setAudioDelay(seconds)
     }
 
-    public func appendExternalTrack(_ url: URL, audio: Bool) -> Bool {
+    public func appendExternalTrack(_ url: URL, audio: Bool, displayTitle: String? = nil) -> Bool {
         guard let driver = driver as? DynamicLibMPVDriver,
-              let tracks = driver.addTrack(url, audio: audio) else { return false }
+              let tracks = driver.addTrack(url, audio: audio, displayTitle: displayTitle) else { return false }
         audioTracks = tracks.0
         subtitleTracks = tracks.1
         if !audio { externalSubtitleURLs.append(url) }
@@ -461,10 +586,112 @@ public final class MPVBackend: PlayerProtocol {
     }
 
     public func loadExternalSubtitle(url: URL) {
-        let result = driver.replaceExternalSubtitle(url: url)
+        loadExternalSubtitle(url: url, displayTitle: nil)
+    }
+
+    public func loadExternalSubtitle(url: URL, displayTitle: String?) {
+        let result: (tracks: [MediaTrack], loaded: Bool)
+        if let dyn = driver as? DynamicLibMPVDriver {
+            result = dyn.replaceExternalSubtitle(url: url, displayTitle: displayTitle)
+        } else {
+            result = driver.replaceExternalSubtitle(url: url)
+        }
         if result.loaded { externalSubtitleURLs = [url] }
         subtitleTracks = result.tracks
         onTracksChange?(audioTracks, subtitleTracks)
+    }
+
+    public func setVideoAspectMode(_ mode: VideoAspectMode) {
+        desiredAspectMode = mode
+        driver.setVideoAspectMode(mode)
+    }
+
+    public func frameStep() {
+        driver.frameStep()
+        refreshClockFromDriver()
+    }
+
+    public func frameBackStep() {
+        driver.frameBackStep()
+        refreshClockFromDriver()
+    }
+
+    public var lastScreenshotError: String? {
+        (driver as? DynamicLibMPVDriver)?.lastScreenshotError
+    }
+
+    public var lastCapturedScreenshotInfo: ScreenshotImageInfo? {
+        (driver as? DynamicLibMPVDriver)?.lastCapturedScreenshotInfo
+    }
+
+    @discardableResult
+    public func saveScreenshot(to url: URL, includeSubtitles: Bool, format: ScreenshotFormat) -> Bool {
+        (driver as? DynamicLibMPVDriver)?.saveScreenshot(to: url, includeSubtitles: includeSubtitles, format: format) ?? false
+    }
+
+    public func setABLoop(a: Double?, b: Double?) {
+        desiredABLoop = (a, b)
+        (driver as? DynamicLibMPVDriver)?.setABLoop(a: a, b: b)
+    }
+
+    public func reloadSubtitles() {
+        (driver as? DynamicLibMPVDriver)?.reloadSubtitles()
+    }
+
+    public func setSingleFileLoop(_ enabled: Bool) {
+        desiredSingleFileLoop = enabled
+        (driver as? DynamicLibMPVDriver)?.setSingleFileLoop(enabled)
+    }
+
+    @discardableResult
+    public func applyGLSLShaders(_ paths: [String]) -> Bool {
+        (driver as? DynamicLibMPVDriver)?.applyGLSLShaders(paths) ?? false
+    }
+
+    @discardableResult
+    public func seekSubtitle(delta: Int) -> Bool {
+        guard let dyn = driver as? DynamicLibMPVDriver, dyn.seekSubtitle(delta: delta) else { return false }
+        refreshClockFromDriver(allowBufferingResume: false)
+        return true
+    }
+
+    public func queryCurrentSubtitleWindow() -> (text: String, start: Double, end: Double)? {
+        (driver as? DynamicLibMPVDriver)?.queryCurrentSubtitleWindow()
+    }
+
+    public func queryDiscTitles() -> [DiscTitleItem] {
+        (driver as? DynamicLibMPVDriver)?.queryDiscTitles() ?? []
+    }
+
+    @discardableResult
+    public func selectDiscTitle(index: Int) -> Bool {
+        guard let dyn = driver as? DynamicLibMPVDriver, dyn.selectDiscTitle(index: index) else { return false }
+        let refreshedTracks = dyn.queryTracks()
+        audioTracks = refreshedTracks.audio
+        subtitleTracks = refreshedTracks.subtitles
+        chapters = dyn.queryChapters()
+        onTracksChange?(audioTracks, subtitleTracks)
+        onChaptersChange?(chapters)
+        refreshClockFromDriver(allowBufferingResume: false)
+        return true
+    }
+
+    public func queryMediaContext(url: URL) -> PlaybackMediaContext? {
+        (driver as? DynamicLibMPVDriver)?.queryMediaContext(url: url)
+    }
+
+    @discardableResult
+    public func executeMPVCommand(_ args: [String]) -> Bool {
+        (driver as? DynamicLibMPVDriver)?.executeMPVCommand(args) ?? false
+    }
+
+    @discardableResult
+    public func setMPVStringProperty(_ key: String, value: String) -> Bool {
+        (driver as? DynamicLibMPVDriver)?.setMPVStringProperty(key, value: value) ?? false
+    }
+
+    public func queryMPVStringProperty(_ key: String) -> String? {
+        (driver as? DynamicLibMPVDriver)?.queryStringProperty(key)
     }
 
     public func stop() {
@@ -476,6 +703,8 @@ public final class MPVBackend: PlayerProtocol {
         audioTracks = []
         subtitleTracks = []
         externalSubtitleURLs = []
+        chapters = []
+        onChaptersChange?([])
         state = .idle
     }
 
@@ -487,7 +716,7 @@ public final class MPVBackend: PlayerProtocol {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled, let self else { break }
-                guard self.state == .playing else { break }
+                guard self.state == .playing || self.state == .buffering else { break }
                 self.refreshClockFromDriver()
             }
         }
@@ -499,7 +728,7 @@ public final class MPVBackend: PlayerProtocol {
     }
 
     @discardableResult
-    public func refreshClockFromDriver() -> Double {
+    public func refreshClockFromDriver(allowBufferingResume: Bool = true) -> Double {
         if let latestDuration = driver.queryDuration(), latestDuration.isFinite, latestDuration > 0 {
             duration = latestDuration
         }
@@ -509,7 +738,19 @@ public final class MPVBackend: PlayerProtocol {
         }
         switch driver.queryTerminalState() {
         case .active:
-            break
+            let buffering = driver.queryIsBuffering()
+            if buffering && state == .playing {
+                state = .buffering
+            } else if allowBufferingResume && !buffering && state == .buffering {
+                state = .playing
+            }
+            if chapters.isEmpty {
+                let latestChapters = driver.queryChapters()
+                if !latestChapters.isEmpty {
+                    chapters = latestChapters
+                    onChaptersChange?(latestChapters)
+                }
+            }
         case .ended:
             if duration > 0 {
                 currentTime = max(currentTime, duration)

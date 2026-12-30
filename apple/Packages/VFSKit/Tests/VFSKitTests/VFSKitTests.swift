@@ -941,4 +941,326 @@ final class VFSKitTests: XCTestCase {
 
         await netSession.disconnect()
     }
+
+    func testOfflineDownloadCompanionSubtitlesAndServerExtensionExtraction() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-offline-sub-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let engine = OfflineDownloadEngine(storageDirectory: dir)
+        let srt = Data("1\n00:00:01,000 --> 00:00:02,000\nOffline Subtitle\n".utf8)
+        let srcKey = "src-offline"
+        let relPath = "Shows/Ep01.mkv"
+        await engine.saveCompanionSubtitle(sourceKey: srcKey, relativePath: relPath, filename: "Episode.zh.srt", data: srt)
+
+        let found = await engine.companionSubtitleURLs(sourceKey: srcKey, relativePath: relPath)
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.lastPathComponent, "Episode.zh.srt")
+
+        // Delete removes companion subtitles directory too
+        let itemId = OfflineDownloadItem.stableId(sourceKey: srcKey, relativePath: relPath)
+        await engine.delete(id: itemId)
+        let afterDelete = await engine.companionSubtitleURLs(sourceKey: srcKey, relativePath: relPath)
+        XCTAssertTrue(afterDelete.isEmpty)
+    }
+
+    func testOfflineDownloadCompanionPathTraversalGuardStorageAndReEnqueueNoDeadlock() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-offline-audit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let engine = OfflineDownloadEngine(storageDirectory: dir, maxConcurrentDownloads: 1)
+        let srt = Data("1\n00:00:01,000 --> 00:00:02,000\nSafe Sub\n".utf8)
+        let srcKey = "src-guard"
+        let relPath = "Movie.mkv"
+
+        // Traversal filenames must be rejected
+        await engine.saveCompanionSubtitle(sourceKey: srcKey, relativePath: relPath, filename: "../escape.srt", data: srt)
+        await engine.saveCompanionSubtitle(sourceKey: srcKey, relativePath: relPath, filename: "..", data: srt)
+        await engine.saveCompanionSubtitle(sourceKey: srcKey, relativePath: relPath, filename: ".", data: srt)
+        let afterTraversal = await engine.companionSubtitleURLs(sourceKey: srcKey, relativePath: relPath)
+        XCTAssertTrue(afterTraversal.isEmpty)
+
+        // requireExistingItem: true must not recreate subtitle dir for non-existent/deleted item
+        await engine.saveCompanionSubtitle(
+            sourceKey: srcKey,
+            relativePath: relPath,
+            filename: "Movie.zh.srt",
+            data: srt,
+            requireExistingItem: true
+        )
+        let afterMissing = await engine.companionSubtitleURLs(sourceKey: srcKey, relativePath: relPath)
+        XCTAssertTrue(afterMissing.isEmpty)
+
+        // Normal companion subtitle counts toward totalStorageBytes()
+        await engine.saveCompanionSubtitle(
+            sourceKey: srcKey,
+            relativePath: relPath,
+            filename: "Movie.zh.srt",
+            data: srt,
+            requireExistingItem: false
+        )
+        let storageWithSub = await engine.totalStorageBytes()
+        XCTAssertGreaterThanOrEqual(storageWithSub, UInt64(srt.count))
+
+        // Re-enqueuing an active download at maxConcurrentDownloads == 1 must not deadlock
+        let payload = Data(repeating: 0x5A, count: 8192)
+        final class SlowHandle: VFSFileHandle, @unchecked Sendable {
+            let length: UInt64
+            let contentType = "video/x-matroska"
+            let payload: Data
+            init(payload: Data) { self.payload = payload; self.length = UInt64(payload.count) }
+            func read(at offset: UInt64, length readLen: Int) async throws -> Data {
+                try await Task.sleep(for: .milliseconds(40))
+                let start = Int(min(offset, self.length))
+                let end = min(start + readLen, payload.count)
+                return start < end ? payload[start..<end] : Data()
+            }
+            func cancel() async {}
+            func close() async {}
+        }
+
+        _ = try await engine.enqueueOrResume(
+            sourceId: "src-1",
+            sourceKey: srcKey,
+            relativePath: "A.mkv",
+            filename: "A.mkv",
+            title: "Movie A",
+            expectedSize: UInt64(payload.count),
+            openHandle: { SlowHandle(payload: payload) }
+        )
+        // Immediately re-enqueue the same active item (previously left stale activeTasks entry and deadlocked)
+        _ = try await engine.enqueueOrResume(
+            sourceId: "src-1",
+            sourceKey: srcKey,
+            relativePath: "A.mkv",
+            filename: "A.mkv",
+            title: "Movie A",
+            expectedSize: UInt64(payload.count),
+            openHandle: { SlowHandle(payload: payload) }
+        )
+        // Queue a second item right behind it to prove queue advances cleanly
+        _ = try await engine.enqueueOrResume(
+            sourceId: "src-1",
+            sourceKey: srcKey,
+            relativePath: "B.mkv",
+            filename: "B.mkv",
+            title: "Movie B",
+            expectedSize: UInt64(payload.count),
+            openHandle: { SlowHandle(payload: payload) }
+        )
+
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            let items = await engine.allItems()
+            if items.count == 2 && items.allSatisfy({ $0.state == .completed }) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let finalItems = await engine.allItems()
+        XCTAssertEqual(finalItems.count, 2)
+        XCTAssertTrue(finalItems.allSatisfy { $0.state == .completed }, "Re-enqueuing active download must not deadlock subsequent queue items")
+    }
+
+    func testHTTPMediaVFSHead405FallsBackToRangeProbeWithoutFullBodyDownload() async throws {
+        final class AuditHTTPProtocol: URLProtocol {
+            nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let h = Self.handler else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    let (resp, data) = try h(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [AuditHTTPProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { AuditHTTPProtocol.handler = nil }
+
+        // HEAD returns 405 -> falls back to Range bytes=0-0 and parses Content-Range total length
+        AuditHTTPProtocol.handler = { req in
+            let url = req.url!
+            if req.httpMethod == "HEAD" {
+                return (HTTPURLResponse(url: url, statusCode: 405, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Range"), "bytes=0-0")
+            return (
+                HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: ["Content-Range": "bytes 0-0/123456789"])!,
+                Data([0x00])
+            )
+        }
+        let http = HTTPMediaVFS(baseURL: URL(string: "http://stream.example.local")!, session: session)
+        let entry = try await http.stat(at: "video.mkv")
+        XCTAssertEqual(entry.size, 123_456_789)
+
+        // HEAD 405 + GET Range 403 must throw permissionDenied (never succeed with error page Content-Type)
+        AuditHTTPProtocol.handler = { req in
+            let url = req.url!
+            if req.httpMethod == "HEAD" {
+                return (HTTPURLResponse(url: url, statusCode: 405, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "text/html"])!, Data("Forbidden".utf8))
+        }
+        do {
+            _ = try await http.stat(at: "secret.mkv")
+            XCTFail("Expected permissionDenied when HEAD 405 falls back to 403 Range probe")
+        } catch VFSError.permissionDenied {}
+    }
+
+    func testMediaServerOpenFileRejectsHead401AndCompanionSubtitlesFilterVobSubPairs() async throws {
+        final class ServerHead401Protocol: URLProtocol {
+            nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let h = Self.handler else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    let (resp, data) = try h(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ServerHead401Protocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { ServerHead401Protocol.handler = nil }
+
+        ServerHead401Protocol.handler = { req in
+            let url = req.url!
+            if url.path.hasSuffix("/Users/Me") {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"Id":"u1"}"#.utf8))
+            }
+            // Return 401 with non-zero Content-Length on HEAD to ensure status code is validated first
+            return (HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: ["Content-Length": "4096"])!, Data())
+        }
+        let emby = EmbyJellyfinVFS(
+            kind: .jellyfin,
+            baseURL: URL(string: "http://jellyfin.example.local:8096")!,
+            apiToken: "expired-tok",
+            userId: "u1",
+            session: session
+        )
+        do {
+            _ = try await emby.openFile(at: "item:99")
+            XCTFail("Expected permissionDenied on HEAD 401 even when Content-Length > 0")
+        } catch VFSError.permissionDenied {}
+
+        // VobSub pair filtering in OfflineDownloadEngine.companionSubtitleURLs
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbiray-vobsub-filter-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = OfflineDownloadEngine(storageDirectory: dir)
+        await engine.saveCompanionSubtitle(sourceKey: "src", relativePath: "Film.mkv", filename: "Film.idx", data: Data("idx".utf8))
+        await engine.saveCompanionSubtitle(sourceKey: "src", relativePath: "Film.mkv", filename: "Film.sub", data: Data("sub".utf8))
+        await engine.saveCompanionSubtitle(sourceKey: "src", relativePath: "Film.mkv", filename: "Orphan.idx", data: Data("idx".utf8))
+        await engine.saveCompanionSubtitle(sourceKey: "src", relativePath: "Film.mkv", filename: "Film.srt", data: Data("1\n00:00:01,000 --> 00:00:02,000\nHi\n".utf8))
+
+        let companions = await engine.companionSubtitleURLs(sourceKey: "src", relativePath: "Film.mkv")
+        let names = Set(companions.map(\.lastPathComponent))
+        XCTAssertTrue(names.contains("Film.idx"), "Paired .idx should be returned")
+        XCTAssertFalse(names.contains("Film.sub"), "Binary .sub paired with .idx must be hidden from subtitle list")
+        XCTAssertFalse(names.contains("Orphan.idx"), "Orphan .idx without .sub must be hidden")
+        XCTAssertTrue(names.contains("Film.srt"))
+    }
+
+    func testHTTPMediaVFSResolveURLPreservesQueryAndStreamsHeadersWithoutBufferingVideo() async throws {
+        final class StreamStubProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url!
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "video/mp4", "Content-Length": "4294967296"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data([0x00, 0x00, 0x00, 0x18]))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StreamStubProtocol.self]
+        let session = URLSession(configuration: cfg)
+        let baseWithQuery = URL(string: "https://media.example.local/stream/12345?token=abc")!
+        let vfs = HTTPMediaVFS(baseURL: baseWithQuery, rootPath: "", session: session)
+
+        let dirURL = try await vfs.resolveURL(for: "", isDirectory: true)
+        XCTAssertEqual(dirURL.absoluteString, "https://media.example.local/stream/12345/?token=abc", "Query string must stay intact after trailing slash")
+
+        let entries = try await vfs.listDirectory(at: "")
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].size, 4_294_967_296, "Extensionless HTTP video must report Content-Length from headers without full-body RAM buffering")
+    }
+
+    func testSMBDialectAndSecurityOptionsRoundTripAndDefaults() throws {
+        XCTAssertEqual(SMBDialectVersion.auto.libsmb2Value, 0)
+        XCTAssertEqual(SMBDialectVersion.smb2.libsmb2Value, 2)
+        XCTAssertEqual(SMBDialectVersion.smb3.libsmb2Value, 3)
+        XCTAssertEqual(SMBDialectVersion.smb3_11.libsmb2Value, 0x0311)
+
+        // 旧版配置缺省 smbDialectVersion / smbRequireEncryption / smbRequireSigning 必须平滑反序列化为安全默认值
+        let legacyJSON = """
+        {
+          "id": "smb-legacy-1",
+          "name": "NAS",
+          "protocolKind": "smb",
+          "host": "192.168.1.20",
+          "useHTTPS": false,
+          "shareName": "Media",
+          "rootPath": "",
+          "username": "",
+          "isSyncedWithBackend": false,
+          "createdAt": 0
+        }
+        """
+        let legacy = try JSONDecoder().decode(NetworkMediaSourceConfig.self, from: Data(legacyJSON.utf8))
+        let legacyEp = try legacy.resolvedSMBEndpoint()
+        XCTAssertEqual(legacyEp.dialectVersion, .auto)
+        XCTAssertFalse(legacyEp.requireEncryption)
+        XCTAssertFalse(legacyEp.requireSigning)
+
+        // 显式开启 SMB 3.1.1 + 强制加密 + 强制签名后应完整持久化往返
+        let secured = NetworkMediaSourceConfig(
+            id: "smb-sec-1",
+            name: "Secure NAS",
+            protocolKind: .smb,
+            host: "192.168.1.20",
+            shareName: "Media",
+            smbDialectVersion: .smb3_11,
+            smbRequireEncryption: true,
+            smbRequireSigning: true
+        )
+        let data = try JSONEncoder().encode(secured)
+        let decoded = try JSONDecoder().decode(NetworkMediaSourceConfig.self, from: data)
+        let securedEp = try decoded.resolvedSMBEndpoint()
+        XCTAssertEqual(securedEp.dialectVersion, .smb3_11)
+        XCTAssertTrue(securedEp.requireEncryption)
+        XCTAssertTrue(securedEp.requireSigning)
+    }
 }

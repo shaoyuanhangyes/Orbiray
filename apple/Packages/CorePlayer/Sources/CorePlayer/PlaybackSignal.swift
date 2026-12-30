@@ -8,6 +8,12 @@ public struct PlaybackSignal: Equatable, Sendable {
     public var audio = "未检测到音轨"
     public var output = "未检测到输出"
     public var subtitle = "关闭"
+    public var resolution = ""
+    public var videoCodec = ""
+    public var fps = ""
+    public var droppedFrames = 0
+    public var cacheSeconds: Double? = nil
+    public var engine = ""
 
     public init() {}
 
@@ -41,6 +47,24 @@ public struct PlaybackSignal: Equatable, Sendable {
         if controller.activeBackendType == .mpv,
            let driver = controller.mpvBackend.driver as? DynamicLibMPVDriver {
             func get(_ key: String) -> String? { driver.queryStringProperty(key) }
+            signal.engine = "libmpv"
+            if let size = driver.queryPresentationSize() {
+                signal.resolution = "\(Int(size.width)) × \(Int(size.height))"
+            } else if driver.lastLoadedWidth > 0 && driver.lastLoadedHeight > 0 {
+                signal.resolution = "\(driver.lastLoadedWidth) × \(driver.lastLoadedHeight)"
+            }
+            if let vCodec = get("video-format") ?? driver.lastLoadedVideoCodec, !vCodec.isEmpty {
+                signal.videoCodec = vCodec.uppercased()
+            }
+            if let fpsVal = get("container-fps").flatMap(Double.init), fpsVal.isFinite, fpsVal > 0 {
+                signal.fps = String(format: "%.2f fps", fpsVal)
+            }
+            signal.droppedFrames = ["decoder-frame-drop-count", "frame-drop-count"].reduce(0) {
+                $0 + (get($1).flatMap(Int.init) ?? 0)
+            }
+            if let cacheDur = get("demuxer-cache-duration").flatMap(Double.init), cacheDur.isFinite, cacheDur >= 0 {
+                signal.cacheSeconds = cacheDur
+            }
             let profile = get("current-tracks/video/dolby-vision-profile").flatMap(Int.init)
             signal.source = range(gamma: get("video-params/gamma"), primaries: get("video-params/primaries"),
                                   dolby: profile.flatMap { $0 > 0 ? "Profile " + String($0) : nil })
@@ -76,6 +100,7 @@ public struct PlaybackSignal: Equatable, Sendable {
             if let sub = get("current-tracks/sub/codec") { signal.subtitle = codec(sub) }
             return signal
         }
+        signal.engine = "AVFoundation"
         signal.decoding = "AVPlayer · 系统管理"
         signal.target = AVPlayer.eligibleForHDRPlayback ? "系统允许 HDR" : "系统 SDR"
         signal.output = "系统管理，实际声道未知"
@@ -105,6 +130,13 @@ public struct PlaybackSignal: Equatable, Sendable {
                 let count = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee.mChannelsPerFrame
                 signal.audio = codec(fourCC) + (count.map { " · \($0) 声道" } ?? "")
             } else if asset.mediaType == .video {
+                if let size = try? await asset.load(.naturalSize), size.width > 0, size.height > 0 {
+                    signal.resolution = "\(Int(abs(size.width))) × \(Int(abs(size.height)))"
+                }
+                if let rate = try? await asset.load(.nominalFrameRate), rate.isFinite, rate > 0 {
+                    signal.fps = String(format: "%.2f fps", rate)
+                }
+                signal.videoCodec = fourCC.uppercased()
                 guard let ext = CMFormatDescriptionGetExtensions(desc) as NSDictionary? else { continue }
                 if ["dvh1","dvhe","dva1","dvav"].contains(fourCC) {
                     signal.source = "Dolby Vision"

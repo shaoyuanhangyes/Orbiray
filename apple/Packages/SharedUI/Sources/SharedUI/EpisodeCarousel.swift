@@ -3,8 +3,13 @@ import SwiftUI
 import VFSKit
 
 struct EpisodePaging {
+    #if os(tvOS)
+    static let card: CGFloat = 320
+    static let gap: CGFloat = 28
+    #else
     static let card: CGFloat = 184
     static let gap: CGFloat = 14
+    #endif
 
     let count: Int
     let width: CGFloat
@@ -30,13 +35,98 @@ struct EpisodeCarousel<Card: View>: View {
     let season: Int
     let episodes: [VFSEntry]
     let selected: String
+    var availableSeasons: [Int] = []
+    var onSelectSeason: ((Int) -> Void)? = nil
+    var onToggleSeasonWatched: ((Bool) -> Void)? = nil
+    var allEpisodesWatched: Bool = false
+    var inset: CGFloat = 24
     @ViewBuilder let card: (VFSEntry) -> Card
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    private func seasonTitle(_ s: Int) -> String {
+        s == 0 ? uiText("特别篇", "Specials") : uiText("第 \(s) 季", "Season \(s)")
+    }
 
     var body: some View {
         PagedShelf(ids: episodes.map(\.relativePath), cardWidth: EpisodePaging.card,
-                   spacing: EpisodePaging.gap, inset: 24, selected: selected, label: uiText("分集")) {
-            Text(uiText("第 \(season) 季", "Season \(season)")).font(.system(size: 15, weight: .semibold))
-            Text(uiText("共 \(episodes.count) 集", "\(episodes.count) episodes")).font(.caption).foregroundStyle(.secondary)
+                   spacing: EpisodePaging.gap, inset: inset, selected: selected, label: uiText("分集")) {
+            HStack(spacing: 10) {
+                if availableSeasons.count > 1, let onSelectSeason {
+                    Menu {
+                        ForEach(availableSeasons, id: \.self) { n in
+                            Button {
+                                onSelectSeason(n)
+                            } label: {
+                                HStack {
+                                    Text(seasonTitle(n))
+                                    if n == season {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(seasonTitle(season))
+                                #if os(tvOS)
+                                .font(.title3.weight(.semibold))
+                                #else
+                                .font(.system(size: 15, weight: .semibold))
+                                #endif
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                        #if !os(tvOS)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                        #endif
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    #endif
+                } else {
+                    Text(seasonTitle(season))
+                        #if os(tvOS)
+                        .font(.title3.weight(.semibold))
+                        #else
+                        .font(.system(size: 15, weight: .semibold))
+                        #endif
+                        .lineLimit(1)
+                }
+                Text(uiText("共 \(episodes.count) 集", "\(episodes.count) episodes"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                let showInlineSeasonWatched: Bool = {
+                    #if os(iOS)
+                    return horizontalSizeClass == .regular
+                    #else
+                    return true
+                    #endif
+                }()
+                if showInlineSeasonWatched, let onToggleSeasonWatched {
+                    Button {
+                        onToggleSeasonWatched(!allEpisodesWatched)
+                    } label: {
+                        Label(
+                            allEpisodesWatched ? uiText("整季标未看", "Mark Season Unwatched") : uiText("整季标已看", "Mark Season Watched"),
+                            systemImage: allEpisodesWatched ? "eye.slash" : "checkmark.circle"
+                        )
+                        .font(.caption)
+                        .lineLimit(1)
+                        .foregroundStyle(.white.opacity(0.78))
+                    }
+                    #if !os(tvOS)
+                    .buttonStyle(.plain)
+                    #endif
+                }
+            }
         } content: {
             ForEach(episodes) { item in card(item).id(item.relativePath) }
         }

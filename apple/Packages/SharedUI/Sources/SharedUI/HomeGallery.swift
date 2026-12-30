@@ -31,6 +31,11 @@ public struct GalleryTitle: Identifiable, Sendable, Hashable {
     public let seasonInfos: [Int: GallerySeasonInfo]
     /// 预计算的每季逻辑集数（已折叠同集多版本），供首页角标与进度统计 O(1) 读取，避免主线程重复正则解析。
     public let seasonLogicalCounts: [Int: Int]
+    public let rating: Double?
+    public let contentRating: String?
+    public let castNames: [String]
+    public let collectionId: Int?
+    public let collectionName: String?
 
     public init(
         id: String,
@@ -44,7 +49,12 @@ public struct GalleryTitle: Identifiable, Sendable, Hashable {
         added: Date,
         seasons: [Int: [VFSEntry]],
         seasonInfos: [Int: GallerySeasonInfo] = [:],
-        seasonLogicalCounts: [Int: Int] = [:]
+        seasonLogicalCounts: [Int: Int] = [:],
+        rating: Double? = nil,
+        contentRating: String? = nil,
+        castNames: [String] = [],
+        collectionId: Int? = nil,
+        collectionName: String? = nil
     ) {
         self.id = id
         self.sourceKey = sourceKey
@@ -58,6 +68,63 @@ public struct GalleryTitle: Identifiable, Sendable, Hashable {
         self.seasons = seasons
         self.seasonInfos = seasonInfos
         self.seasonLogicalCounts = seasonLogicalCounts
+        self.rating = rating
+        self.contentRating = contentRating
+        self.castNames = castNames
+        self.collectionId = collectionId
+        self.collectionName = collectionName
+    }
+
+    public var numericYear: Int? {
+        guard let raw = year?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.count >= 4, let y = Int(raw.prefix(4)), (1880...2199).contains(y) else { return nil }
+        return y
+    }
+
+    public var releaseDecade: String? {
+        guard let y = numericYear else { return nil }
+        return "\((y / 10) * 10)s"
+    }
+
+    public var allVideoEntries: [VFSEntry] {
+        seasons.values.flatMap { $0 }
+    }
+
+    public var detectedResolutionTags: Set<String> {
+        var tags = Set<String>()
+        for entry in allVideoEntries {
+            if let res = VideoFilenameMetadataParser.parse(filename: entry.name).resolution {
+                tags.insert(res.uppercased())
+            }
+        }
+        return tags
+    }
+
+    public var detectedHDRTags: Set<String> {
+        var tags = Set<String>()
+        for entry in allVideoEntries {
+            if let hdr = VideoFilenameMetadataParser.parse(filename: entry.name).hdrTag {
+                tags.insert(hdr.uppercased())
+            }
+        }
+        return tags
+    }
+
+    public var detectedAudioTags: Set<String> {
+        var tags = Set<String>()
+        for entry in allVideoEntries {
+            let lower = entry.name.lowercased()
+            if lower.contains("atmos") { tags.insert("Atmos") }
+            if lower.contains("truehd") { tags.insert("TrueHD") }
+            if lower.contains("dts-hd") || lower.contains("dtshd") || lower.contains("dts.hd") || lower.contains("dts-x") || lower.contains("dts:x") {
+                tags.insert("DTS-HD")
+            } else if lower.range(of: #"(?:^|[^a-z0-9])dts(?:[^a-z0-9]|$)"#, options: .regularExpression) != nil {
+                tags.insert("DTS")
+            }
+            if lower.contains("7.1") || lower.contains("8ch") { tags.insert("7.1") }
+            else if lower.contains("5.1") || lower.contains("6ch") { tags.insert("5.1") }
+        }
+        return tags
     }
 
     public var seasonNumbers: [Int] { seasons.keys.sorted() }
@@ -216,7 +283,7 @@ public struct GalleryDisplayItem: Identifiable, Sendable, Hashable {
             }
             return label
         }
-        return title.year ?? uiText("电影")
+        return title.year ?? uiText("电影", "Movie")
     }
 
     public var episodes: [VFSEntry] {
@@ -244,7 +311,7 @@ public struct GalleryDisplayItem: Identifiable, Sendable, Hashable {
         }
     }
 
-    /// 供三端搜索页共用的过滤与排序逻辑：搜索剧集片名/原名/类型时返回该剧集全部季度的海报卡片。
+    /// 供三端搜索页共用的过滤与排序逻辑：搜索剧集片名/原名/类型/演职员/文件名（含未刮削条目），剧集返回全部季度海报卡片。
     public static func search(in titles: [GalleryTitle], query rawQuery: String, sort: Int) -> [GalleryDisplayItem] {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let expanded = expand(titles)
@@ -253,11 +320,12 @@ public struct GalleryDisplayItem: Identifiable, Sendable, Hashable {
             return query.range(of: #"(?i)(?:s\d{1,2}\s*e\d{1,3}|s\d{1,2}\b|season\s*\d{1,2}|第\s*\d{1,2}\s*季)"#, options: .regularExpression) != nil
         }()
         let filtered = expanded.filter { item in
-            guard item.poster != nil else { return false }
-            if query.isEmpty { return true }
+            if query.isEmpty { return item.poster != nil }
             let titleMatches = item.title.title.localizedStandardContains(query)
                 || item.title.originalTitle?.localizedStandardContains(query) == true
                 || item.title.genres.contains { $0.localizedStandardContains(query) }
+                || item.title.castNames.contains { $0.localizedStandardContains(query) }
+                || item.title.collectionName?.localizedStandardContains(query) == true
             if titleMatches { return true }
             if item.caption.localizedStandardContains(query) { return true }
             if item.episodes.contains(where: { $0.name.localizedStandardContains(query) }) { return true }
@@ -272,6 +340,9 @@ public struct GalleryDisplayItem: Identifiable, Sendable, Hashable {
             return y
         }
         let tieBreak: (GalleryDisplayItem, GalleryDisplayItem) -> Bool = { lhs, rhs in
+            if (lhs.poster != nil) != (rhs.poster != nil) {
+                return lhs.poster != nil
+            }
             let cmp = lhs.title.title.localizedStandardCompare(rhs.title.title)
             if cmp != .orderedSame { return cmp == .orderedAscending }
             return (lhs.season ?? -1) < (rhs.season ?? -1)
@@ -295,8 +366,20 @@ public struct GalleryDisplayItem: Identifiable, Sendable, Hashable {
                 default: return tieBreak(lhs, rhs)
                 }
             }
+        case 3:
+            return filtered.sorted { lhs, rhs in
+                let lr = lhs.title.rating ?? -1
+                let rr = rhs.title.rating ?? -1
+                if abs(lr - rr) > 0.01 { return lr > rr }
+                return tieBreak(lhs, rhs)
+            }
         default:
-            return filtered
+            return filtered.sorted { lhs, rhs in
+                if (lhs.poster != nil) != (rhs.poster != nil) {
+                    return lhs.poster != nil
+                }
+                return lhs.title.added > rhs.title.added
+            }
         }
     }
 }
@@ -305,17 +388,25 @@ public struct GalleryDetail: View {
     public let item: GalleryTitle
     let onBack: (() -> Void)?
     let play: (VFSEntry) async -> Bool
+    let playFromBeginning: ((VFSEntry) async -> Bool)?
     let load: (VFSEntry) async -> VideoEntryDetailMetadata?
     let still: (VFSEntry, Int, Int, String?, String?) async -> Data?
     let initialEntry: VFSEntry?
+    let entryForSeason: ((Int) -> VFSEntry?)?
+    let entryProgress: ((VFSEntry) -> EpisodeProgressSnapshot?)?
     let isEntryWatched: ((VFSEntry) -> Bool)?
     let onToggleWatched: ((VFSEntry, Bool) -> Void)?
+    let onSetSeasonWatched: ((Int, Bool) -> Void)?
     let isBookmarked: Bool
     let onToggleBookmarked: ((Bool) -> Void)?
     let isFavorited: Bool
     let onToggleFavorited: ((Bool) -> Void)?
     let offlineStatus: ((VFSEntry) -> OfflineBadgeState?)?
     let onToggleOfflineDownload: ((VFSEntry) -> Void)?
+    let onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)?
+    let onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)?
+    let onInvalidateMetadata: ((VFSEntry) async -> Void)?
+    let onSelectCastMember: ((String) -> Void)?
     @State private var season: Int
     @State private var connecting = false
     @State private var failed = false
@@ -326,32 +417,48 @@ public struct GalleryDetail: View {
         onBack: (() -> Void)? = nil,
         initialSeason: Int? = nil,
         initialEntry: VFSEntry? = nil,
+        entryForSeason: ((Int) -> VFSEntry?)? = nil,
         play: @escaping (VFSEntry) async -> Bool,
+        playFromBeginning: ((VFSEntry) async -> Bool)? = nil,
         load: @escaping (VFSEntry) async -> VideoEntryDetailMetadata?,
         still: @escaping (VFSEntry, Int, Int, String?, String?) async -> Data?,
+        entryProgress: ((VFSEntry) -> EpisodeProgressSnapshot?)? = nil,
         isEntryWatched: ((VFSEntry) -> Bool)? = nil,
         onToggleWatched: ((VFSEntry, Bool) -> Void)? = nil,
+        onSetSeasonWatched: ((Int, Bool) -> Void)? = nil,
         isBookmarked: Bool = false,
         onToggleBookmarked: ((Bool) -> Void)? = nil,
         isFavorited: Bool = false,
         onToggleFavorited: ((Bool) -> Void)? = nil,
         offlineStatus: ((VFSEntry) -> OfflineBadgeState?)? = nil,
-        onToggleOfflineDownload: ((VFSEntry) -> Void)? = nil
+        onToggleOfflineDownload: ((VFSEntry) -> Void)? = nil,
+        onSearchMetadataCandidates: ((String, String) async -> MetadataSearchReport)? = nil,
+        onApplyMetadataCandidate: ((MetadataSearchCandidate, VFSEntry) async -> VideoEntryDetailMetadata?)? = nil,
+        onInvalidateMetadata: ((VFSEntry) async -> Void)? = nil,
+        onSelectCastMember: ((String) -> Void)? = nil
     ) {
         self.item = item
         self.onBack = onBack
         self.initialEntry = initialEntry
+        self.entryForSeason = entryForSeason
         self.play = play
+        self.playFromBeginning = playFromBeginning
         self.load = load
         self.still = still
+        self.entryProgress = entryProgress
         self.isEntryWatched = isEntryWatched
         self.onToggleWatched = onToggleWatched
+        self.onSetSeasonWatched = onSetSeasonWatched
         self.isBookmarked = isBookmarked
         self.onToggleBookmarked = onToggleBookmarked
         self.isFavorited = isFavorited
         self.onToggleFavorited = onToggleFavorited
         self.offlineStatus = offlineStatus
         self.onToggleOfflineDownload = onToggleOfflineDownload
+        self.onSearchMetadataCandidates = onSearchMetadataCandidates
+        self.onApplyMetadataCandidate = onApplyMetadataCandidate
+        self.onInvalidateMetadata = onInvalidateMetadata
+        self.onSelectCastMember = onSelectCastMember
         let resolvedSeason = (initialSeason.flatMap { item.seasons[$0] != nil ? $0 : nil })
             ?? item.seasonNumbers.first
             ?? 1
@@ -359,12 +466,15 @@ public struct GalleryDetail: View {
     }
 
     public var body: some View {
-        if let files = item.seasons[season], let first = files.first {
-            let entry = (initialEntry.flatMap { target in
+        let activeSeason = item.seasons[season] != nil ? season : (item.seasonNumbers.first ?? season)
+        if let files = item.seasons[activeSeason], let first = files.first {
+            let resolvedEntry = (entryForSeason?(activeSeason).flatMap { target in
+                files.first(where: { $0.id == target.id || $0.relativePath == target.relativePath })
+            }) ?? (initialEntry.flatMap { target in
                 files.first(where: { $0.id == target.id || $0.relativePath == target.relativePath })
             }) ?? first
             VideoEntryDetailView(
-                entry: entry,
+                entry: resolvedEntry,
                 siblingEntries: files,
                 sourceLabel: uiText("媒体库"),
                 folderTitle: item.title,
@@ -377,10 +487,25 @@ public struct GalleryDetail: View {
                         connecting = false
                     }
                 },
+                onPlayFromBeginning: playFromBeginning.map { starter in
+                    { file in
+                        guard !connecting else { return }
+                        connecting = true
+                        Task {
+                            failed = !(await starter(file))
+                            connecting = false
+                        }
+                    }
+                },
                 onLoadMetadata: { file, _ in await load(file) },
                 onLoadEpisodeStill: still,
+                onSearchMetadataCandidates: onSearchMetadataCandidates,
+                onApplyMetadataCandidate: onApplyMetadataCandidate,
+                onInvalidateMetadata: onInvalidateMetadata,
+                entryProgress: entryProgress,
                 isEntryWatched: isEntryWatched,
                 onToggleWatched: onToggleWatched,
+                onSetSeasonWatched: onSetSeasonWatched,
                 initialBookmarked: isBookmarked,
                 onToggleBookmarked: onToggleBookmarked,
                 initialFavorited: isFavorited,
@@ -388,23 +513,13 @@ public struct GalleryDetail: View {
                 offlineStatus: offlineStatus,
                 onToggleOfflineDownload: onToggleOfflineDownload,
                 isSameTitleCollection: true,
-                forcedMediaType: item.isSeries ? "tv" : "movie"
+                forcedMediaType: item.isSeries ? "tv" : "movie",
+                availableSeasons: item.isSeries ? item.seasonNumbers : [],
+                selectedSeason: item.isSeries ? activeSeason : nil,
+                onSelectSeason: item.isSeries ? { nextSeason in season = nextSeason } : nil,
+                onSelectCastMember: onSelectCastMember
             )
-            .id("\(item.id)#s\(season)")
-            .toolbar {
-                #if !os(macOS)
-                if connecting { ProgressView().controlSize(.small) }
-                #endif
-                if item.isSeries && item.seasons.count == 1 {
-                    Text(season == 0 ? uiText("特别篇") : uiText("第 \(season) 季", "Season \(season)"))
-                } else if item.seasons.count > 1 {
-                    Menu(season == 0 ? uiText("特别篇") : uiText("第 \(season) 季", "Season \(season)")) {
-                        ForEach(item.seasonNumbers, id: \.self) { n in
-                            Button(n == 0 ? uiText("特别篇") : uiText("第 \(n) 季", "Season \(n)")) { season = n }
-                        }
-                    }.disabled(connecting)
-                }
-            }
+            .id("\(item.id)#s\(activeSeason)")
             .alert(uiText("暂时无法播放"), isPresented: $failed) {
                 Button(uiText("好"), role: .cancel) {}
             } message: { Text(uiText("请检查媒体源连接和文件位置后再试。")) }
@@ -415,13 +530,16 @@ public struct GalleryDetail: View {
 /// Keep the source view mounted so returning preserves its scroll position.
 public struct DetailSlide<Source: View, Detail: View>: View {
     let visible: Bool
+    let onExit: (() -> Void)?
     let source: () -> Source
     let detail: () -> Detail
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    public init(visible: Bool, @ViewBuilder source: @escaping () -> Source,
+    public init(visible: Bool, onExit: (() -> Void)? = nil,
+                @ViewBuilder source: @escaping () -> Source,
                 @ViewBuilder detail: @escaping () -> Detail) {
         self.visible = visible
+        self.onExit = onExit
         self.source = source
         self.detail = detail
     }
@@ -429,6 +547,7 @@ public struct DetailSlide<Source: View, Detail: View>: View {
     public var body: some View {
         source()
             .allowsHitTesting(!visible)
+            .disabled(visible)
             .accessibilityHidden(visible)
             .overlay {
                 if visible {
@@ -439,6 +558,9 @@ public struct DetailSlide<Source: View, Detail: View>: View {
                         .transition(reduceMotion ? .opacity : .asymmetric(
                             insertion: .move(edge: .trailing), removal: .move(edge: .trailing)))
                         .zIndex(1)
+                        #if os(macOS) || os(tvOS)
+                        .onExitCommand { onExit?() }
+                        #endif
                 }
             }
             #if !os(iOS)

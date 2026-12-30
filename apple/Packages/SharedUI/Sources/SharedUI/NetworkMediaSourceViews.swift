@@ -23,6 +23,9 @@ public struct NetworkSourceEditorSheet: View {
     @State private var rootPath: String
     @State private var username: String
     @State private var domain: String
+    @State private var smbDialectVersion: SMBDialectVersion
+    @State private var smbRequireEncryption: Bool
+    @State private var smbRequireSigning: Bool
     @State private var remoteUserId: String
     @State private var password: String = ""
     @State private var apiToken: String = ""
@@ -54,6 +57,9 @@ public struct NetworkSourceEditorSheet: View {
         _rootPath = State(initialValue: editingSource?.rootPath ?? "")
         _username = State(initialValue: editingSource?.username ?? "")
         _domain = State(initialValue: editingSource?.domain ?? "")
+        _smbDialectVersion = State(initialValue: editingSource?.smbDialectVersion ?? .auto)
+        _smbRequireEncryption = State(initialValue: editingSource?.smbRequireEncryption ?? false)
+        _smbRequireSigning = State(initialValue: editingSource?.smbRequireSigning ?? false)
         _remoteUserId = State(initialValue: editingSource?.remoteUserId ?? "")
     }
 
@@ -99,6 +105,13 @@ public struct NetworkSourceEditorSheet: View {
                             .autocorrectionDisabled()
                         TextField(uiText("域 / 工作组（可选）"), text: $domain)
                             .autocorrectionDisabled()
+                        Picker(uiText("SMB 协议版本", "SMB Version"), selection: $smbDialectVersion) {
+                            ForEach(SMBDialectVersion.allCases) { ver in
+                                Text(ver.displayName).tag(ver)
+                            }
+                        }
+                        Toggle(uiText("SMB3 传输加密 (Seal)", "SMB3 Encryption (Seal)"), isOn: $smbRequireEncryption)
+                        Toggle(uiText("要求 SMB 签名 (Sign)", "Require SMB Signing"), isOn: $smbRequireSigning)
                     } else if protocolKind == .webdav || protocolKind == .http {
                         TextField(
                             protocolKind == .http
@@ -172,13 +185,13 @@ public struct NetworkSourceEditorSheet: View {
 
     private var hostPlaceholder: String {
         switch protocolKind {
-        case .smb: return "NAS 主机名或 IP（例如 192.168.1.10）"
-        case .webdav: return "主机名或完整 URL（例如 https://nas.local:5006）"
-        case .http: return "主机名或完整 URL（例如 http://192.168.1.10:8080）"
-        case .emby: return "Emby 地址（例如 http://192.168.1.10:8096）"
-        case .jellyfin: return "Jellyfin 地址（例如 http://192.168.1.10:8096）"
-        case .plex: return "Plex 地址（例如 http://192.168.1.10:32400）"
-        case .local: return "主机"
+        case .smb: return uiText("NAS 主机名或 IP（例如 192.168.1.10）", "NAS Hostname or IP (e.g. 192.168.1.10)")
+        case .webdav: return uiText("主机名或完整 URL（例如 https://nas.local:5006）", "Host or URL (e.g. https://nas.local:5006)")
+        case .http: return uiText("主机名或完整 URL（例如 http://192.168.1.10:8080）", "Host or URL (e.g. http://192.168.1.10:8080)")
+        case .emby: return uiText("Emby 地址（例如 http://192.168.1.10:8096）", "Emby Server URL (e.g. http://192.168.1.10:8096)")
+        case .jellyfin: return uiText("Jellyfin 地址（例如 http://192.168.1.10:8096）", "Jellyfin Server URL (e.g. http://192.168.1.10:8096)")
+        case .plex: return uiText("Plex 地址（例如 http://192.168.1.10:32400）", "Plex Server URL (e.g. http://192.168.1.10:32400)")
+        case .local: return uiText("主机", "Host")
         }
     }
 
@@ -210,6 +223,9 @@ public struct NetworkSourceEditorSheet: View {
             rootPath: rootPath.trimmingCharacters(in: .whitespacesAndNewlines),
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             domain: domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : domain.trimmingCharacters(in: .whitespacesAndNewlines),
+            smbDialectVersion: protocolKind == .smb && smbDialectVersion != .auto ? smbDialectVersion : nil,
+            smbRequireEncryption: protocolKind == .smb && smbRequireEncryption ? true : nil,
+            smbRequireSigning: protocolKind == .smb && smbRequireSigning ? true : nil,
             remoteUserId: remoteUserId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : remoteUserId.trimmingCharacters(in: .whitespacesAndNewlines),
             isSyncedWithBackend: editingSource?.isSyncedWithBackend ?? false,
             createdAt: editingSource?.createdAt ?? Date()
@@ -260,9 +276,11 @@ public struct RemoteSourceBrowserView: View {
     public let errorMessage: String?
     public let onOpenDirectory: (VFSEntry) -> Void
     public let onPlayEntry: (VFSEntry) -> Void
+    public let onPlayFromBeginning: ((VFSEntry) -> Void)?
     public let onNavigateUp: () -> Void
     public let onSelectBreadcrumb: (Int) -> Void
     public let onRefresh: () -> Void
+    public let onReloadForLayoutChange: (() -> Void)?
     public let onEditCredentials: (() -> Void)?
     public let onClose: () -> Void
     public let onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)?
@@ -280,11 +298,24 @@ public struct RemoteSourceBrowserView: View {
     public let onToggleFavorited: ((VFSEntry, Bool) -> Void)?
     public let offlineStatus: ((VFSEntry) -> OfflineBadgeState?)?
     public let onToggleOfflineDownload: ((VFSEntry) -> Void)?
+    public let entryProgress: ((VFSEntry) -> EpisodeProgressSnapshot?)?
+    public let onRescanFolder: ((VFSEntry) -> Void)?
+    public let onSelectCastMember: ((String) -> Void)?
+    public let onRenameEntry: ((VFSEntry, String) async -> String?)?
+    public let onDeleteEntry: ((VFSEntry) async -> String?)?
 
     @State private var selectedEntry: VFSEntry?
     @State private var selectedMergedVersions: [VFSEntry]?
     @State private var isAutoEnteredDetail: Bool = false
+    @State private var renamingEntry: VFSEntry?
+    @State private var renameDraft: String = ""
+    @State private var deletingEntry: VFSEntry?
+    @State private var fileActionError: String?
     @AppStorage("files.listMode") private var listMode = false
+    @AppStorage("files.sort") private var fileSort = 0
+    @AppStorage("files.unwatchedOnly") private var unwatchedOnly = false
+    @AppStorage(MediaLanguage.metadata.key) private var metadataLanguage = "auto"
+    @AppStorage(MediaLanguage.artwork.key) private var artworkLanguage = "auto"
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -302,9 +333,11 @@ public struct RemoteSourceBrowserView: View {
         errorMessage: String?,
         onOpenDirectory: @escaping (VFSEntry) -> Void,
         onPlayEntry: @escaping (VFSEntry) -> Void,
+        onPlayFromBeginning: ((VFSEntry) -> Void)? = nil,
         onNavigateUp: @escaping () -> Void,
         onSelectBreadcrumb: @escaping (Int) -> Void,
         onRefresh: @escaping () -> Void,
+        onReloadForLayoutChange: (() -> Void)? = nil,
         onClose: @escaping () -> Void,
         onEditCredentials: (() -> Void)? = nil,
         onLoadEntryMetadata: ((VFSEntry, [VFSEntry]) async -> VideoEntryDetailMetadata?)? = nil,
@@ -321,7 +354,12 @@ public struct RemoteSourceBrowserView: View {
         isEntryFavorited: ((VFSEntry) -> Bool)? = nil,
         onToggleFavorited: ((VFSEntry, Bool) -> Void)? = nil,
         offlineStatus: ((VFSEntry) -> OfflineBadgeState?)? = nil,
-        onToggleOfflineDownload: ((VFSEntry) -> Void)? = nil
+        onToggleOfflineDownload: ((VFSEntry) -> Void)? = nil,
+        entryProgress: ((VFSEntry) -> EpisodeProgressSnapshot?)? = nil,
+        onRescanFolder: ((VFSEntry) -> Void)? = nil,
+        onSelectCastMember: ((String) -> Void)? = nil,
+        onRenameEntry: ((VFSEntry, String) async -> String?)? = nil,
+        onDeleteEntry: ((VFSEntry) async -> String?)? = nil
     ) {
         self.source = source
         self.breadcrumbs = breadcrumbs
@@ -330,9 +368,11 @@ public struct RemoteSourceBrowserView: View {
         self.errorMessage = errorMessage
         self.onOpenDirectory = onOpenDirectory
         self.onPlayEntry = onPlayEntry
+        self.onPlayFromBeginning = onPlayFromBeginning
         self.onNavigateUp = onNavigateUp
         self.onSelectBreadcrumb = onSelectBreadcrumb
         self.onRefresh = onRefresh
+        self.onReloadForLayoutChange = onReloadForLayoutChange
         self.onClose = onClose
         self.onEditCredentials = onEditCredentials
         self.onLoadEntryMetadata = onLoadEntryMetadata
@@ -350,11 +390,56 @@ public struct RemoteSourceBrowserView: View {
         self.onToggleFavorited = onToggleFavorited
         self.offlineStatus = offlineStatus
         self.onToggleOfflineDownload = onToggleOfflineDownload
+        self.entryProgress = entryProgress
+        self.onRescanFolder = onRescanFolder
+        self.onSelectCastMember = onSelectCastMember
+        self.onRenameEntry = onRenameEntry
+        self.onDeleteEntry = onDeleteEntry
     }
 
-    @ViewBuilder private func metadataActions(_ entry: VFSEntry, relatedEntries: [VFSEntry] = []) -> some View {
+    private func invalidateEntryCardCaches(for target: VFSEntry, relatedEntries: [VFSEntry] = []) {
+        var keysToDrop = Set<String>([target.relativePath])
+        let parentDir = (target.relativePath as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty && parentDir != "." && parentDir != "/" {
+            keysToDrop.insert(parentDir)
+        }
+        for rel in relatedEntries { keysToDrop.insert(rel.relativePath) }
+        if let merged = selectedMergedVersions {
+            for m in merged { keysToDrop.insert(m.relativePath) }
+        }
+        for (k, info) in entryCardInfos {
+            if info.resolvedVideo?.relativePath == target.relativePath {
+                keysToDrop.insert(k)
+            }
+        }
+        for key in keysToDrop {
+            entryCardInfos.removeValue(forKey: key)
+        }
+        refreshToken &+= 1
+    }
+
+    @ViewBuilder private func metadataActions(_ entry: VFSEntry, relatedEntries: [VFSEntry] = [], resolvedVideo: VFSEntry? = nil) -> some View {
         let isCollection = entryCardInfos[entry.relativePath]?.isCollectionFolder == true
         let invalidateTargets = relatedEntries.isEmpty ? [entry] : relatedEntries
+        if entry.isDirectory, let onRescanFolder {
+            Button {
+                onRescanFolder(entry)
+            } label: {
+                Label(uiText("扫描此文件夹", "Scan This Folder"), systemImage: "folder.badge.gearshape")
+            }
+        }
+        let watchTarget = resolvedVideo ?? (entry.isPlayableVideo ? entry : nil)
+        if let watchTarget, let onToggleWatched {
+            let watched = isEntryWatched?(watchTarget) ?? false
+            Button {
+                onToggleWatched(watchTarget, !watched)
+            } label: {
+                Label(
+                    watched ? uiText("标记为未看", "Mark as Unwatched") : uiText("标记为已看", "Mark as Watched"),
+                    systemImage: watched ? "eye.slash" : "checkmark.circle"
+                )
+            }
+        }
         if entry.isDirectory || entry.isPlayableVideo, onSearchMetadataCandidates != nil && onApplyMetadataCandidate != nil {
             Button {
                 editingMetadataEntry = entry
@@ -380,10 +465,51 @@ public struct RemoteSourceBrowserView: View {
                 Label(uiText("清除缓存并重新刮削"), systemImage: "arrow.clockwise")
             }
         }
+        if entry.isDirectory {
+            let sourceKey = GalleryTitle.key(source)
+            let pinned = HomeCustomizationStore.shared.isFolderPinned(sourceKey: sourceKey, relativePath: entry.relativePath)
+            Button {
+                if pinned {
+                    HomeCustomizationStore.shared.unpinShortcut(id: "folder:\(sourceKey):\(entry.relativePath)")
+                } else {
+                    HomeCustomizationStore.shared.pinFolder(name: "\(source.name) · \(entry.name)", sourceKey: sourceKey, relativePath: entry.relativePath)
+                }
+            } label: {
+                Label(
+                    pinned ? uiText("从主屏幕取消固定", "Unpin from Home") : uiText("固定此目录到主屏幕", "Pin Folder to Home"),
+                    systemImage: pinned ? "pin.slash" : "pin"
+                )
+            }
+        }
+        if (source.protocolKind == .smb || source.protocolKind == .webdav), onRenameEntry != nil {
+            Button {
+                renameDraft = entry.name
+                renamingEntry = entry
+            } label: {
+                Label(uiText("重命名…", "Rename…"), systemImage: "pencil")
+            }
+        }
+        if (source.protocolKind == .smb || source.protocolKind == .webdav), !entry.isDirectory, onDeleteEntry != nil {
+            Button(role: .destructive) {
+                deletingEntry = entry
+            } label: {
+                Label(uiText("删除远端文件…", "Delete Remote File…"), systemImage: "trash")
+            }
+        }
+    }
+
+    private func closeSelectedDetail() {
+        let shouldPopDir = isAutoEnteredDetail
+        if shouldPopDir && breadcrumbs.count > 1 {
+            onNavigateUp()
+        }
+        selectedEntry = nil
+        selectedMergedVersions = nil
+        isAutoEnteredDetail = false
     }
 
     public var body: some View {
-        DetailSlide(visible: selectedEntry != nil) {
+        DetailSlide(visible: selectedEntry != nil, onExit: closeSelectedDetail) {
             directoryListView
         } detail: {
             if let entry = selectedEntry {
@@ -394,45 +520,44 @@ public struct RemoteSourceBrowserView: View {
                     siblingEntries: isMergedMovie ? (merged ?? entries) : entries,
                     sourceLabel: source.name,
                     folderTitle: breadcrumbs.last?.title ?? source.name,
-                    onBack: {
-                        let shouldPopDir = isAutoEnteredDetail
-                        if shouldPopDir && breadcrumbs.count > 1 {
-                            onNavigateUp()
-                        }
-                        selectedEntry = nil
-                        selectedMergedVersions = nil
-                        isAutoEnteredDetail = false
-                    },
+                    onBack: closeSelectedDetail,
                     onPlay: { chosen in
                         onPlayEntry(chosen)
                     },
+                    onPlayFromBeginning: onPlayFromBeginning,
                     onLoadMetadata: onLoadEntryMetadata,
                     onLoadSiblingPoster: onLoadSiblingPoster,
                     onLoadEpisodeStill: onLoadEpisodeStill,
                     onSearchMetadataCandidates: onSearchMetadataCandidates,
                     onApplyMetadataCandidate: { candidate, target in
                         let updated = await onApplyMetadataCandidate?(candidate, target)
-                        if let updated {
-                            entryCardInfos[target.relativePath] = FolderPosterCardInfo(
-                                posterData: updated.posterData ?? updated.backdropData,
-                                year: updated.year,
-                                displayTitle: updated.displayTitle, originalTitle: updated.originalTitle
-                            )
-                            refreshToken &+= 1
+                        if updated != nil {
+                            invalidateEntryCardCaches(for: target)
                         }
                         return updated
                     },
-                    onInvalidateMetadata: onInvalidateMetadata,
+                    onInvalidateMetadata: onInvalidateMetadata.map { handler in
+                        { target in
+                            await handler(target)
+                            invalidateEntryCardCaches(for: target)
+                        }
+                    },
+                    entryProgress: entryProgress,
                     isEntryWatched: isEntryWatched,
                     onToggleWatched: onToggleWatched,
                     initialBookmarked: isEntryBookmarked?(entry) ?? false,
                     onToggleBookmarked: onToggleBookmarked.map { handler in { value in handler(entry, value) } },
                     initialFavorited: isEntryFavorited?(entry) ?? false,
                     onToggleFavorited: onToggleFavorited.map { handler in { value in handler(entry, value) } },
+                    isEntryBookmarked: isEntryBookmarked,
+                    onToggleEntryBookmarked: onToggleBookmarked,
+                    isEntryFavorited: isEntryFavorited,
+                    onToggleEntryFavorited: onToggleFavorited,
                     offlineStatus: offlineStatus,
                     onToggleOfflineDownload: onToggleOfflineDownload,
                     isSameTitleCollection: isMergedMovie,
-                    forcedMediaType: isMergedMovie ? "movie" : nil
+                    forcedMediaType: isMergedMovie ? "movie" : nil,
+                    onSelectCastMember: onSelectCastMember
                 )
             }
         }
@@ -444,13 +569,8 @@ public struct RemoteSourceBrowserView: View {
                 },
                 onSelectCandidate: { candidate in
                     let updated = await onApplyMetadataCandidate?(candidate, targetEntry)
-                    if let updated {
-                        entryCardInfos[targetEntry.relativePath] = FolderPosterCardInfo(
-                            posterData: updated.posterData ?? updated.backdropData,
-                            year: updated.year,
-                            displayTitle: updated.displayTitle, originalTitle: updated.originalTitle
-                        )
-                        refreshToken &+= 1
+                    if updated != nil {
+                        invalidateEntryCardCaches(for: targetEntry)
                     }
                     guard updated != nil else { return false }
                     editingMetadataEntry = nil
@@ -460,6 +580,10 @@ public struct RemoteSourceBrowserView: View {
                     editingMetadataEntry = nil
                 }
             )
+        }
+        .onChange(of: [metadataLanguage, artworkLanguage]) { _, _ in
+            entryCardInfos.removeAll()
+            refreshToken &+= 1
         }
         .onChange(of: breadcrumbs.map(\.path)) { _, _ in
             selectedEntry = nil
@@ -473,14 +597,61 @@ public struct RemoteSourceBrowserView: View {
         .onChange(of: isLoading) { _, loading in
             if !loading { autoEnterDetailIfSingleItemFolder(entries) }
         }
+        .onChange(of: listMode) { _, _ in
+            (onReloadForLayoutChange ?? onRefresh)()
+        }
         .onAppear {
             autoEnterDetailIfSingleItemFolder(entries)
         }
+        .alert(uiText("重命名远端文件", "Rename Remote File"), isPresented: Binding(
+            get: { renamingEntry != nil },
+            set: { if !$0 { renamingEntry = nil } }
+        )) {
+            TextField(uiText("新名称", "New Name"), text: $renameDraft)
+            Button(uiText("取消", "Cancel"), role: .cancel) { renamingEntry = nil }
+            Button(uiText("确定", "Rename")) {
+                guard let target = renamingEntry, let handler = onRenameEntry else { return }
+                let draft = renameDraft
+                renamingEntry = nil
+                Task {
+                    if let err = await handler(target, draft) {
+                        fileActionError = err
+                    }
+                }
+            }
+        } message: {
+            Text(renamingEntry?.name ?? "")
+        }
+        .alert(uiText("确认删除远端文件？", "Delete Remote File?"), isPresented: Binding(
+            get: { deletingEntry != nil },
+            set: { if !$0 { deletingEntry = nil } }
+        )) {
+            Button(uiText("取消", "Cancel"), role: .cancel) { deletingEntry = nil }
+            Button(uiText("删除", "Delete"), role: .destructive) {
+                guard let target = deletingEntry, let handler = onDeleteEntry else { return }
+                deletingEntry = nil
+                Task {
+                    if let err = await handler(target) {
+                        fileActionError = err
+                    }
+                }
+            }
+        } message: {
+            Text(uiText("将永久删除远端「\(deletingEntry?.name ?? "")」，此操作不可撤销。", "Permanently delete \"\(deletingEntry?.name ?? "")\" on server? This cannot be undone."))
+        }
+        .alert(uiText("远端操作失败", "Remote Action Failed"), isPresented: Binding(
+            get: { fileActionError != nil },
+            set: { if !$0 { fileActionError = nil } }
+        )) {
+            Button(uiText("好", "OK"), role: .cancel) { fileActionError = nil }
+        } message: {
+            Text(fileActionError ?? "")
+        }
     }
 
-    /// 若当前点进的子目录仅包含 1 部影片或一整季电视剧（无子目录），自动直接进入详情页。
+    /// 若当前点进的子目录仅包含 1 部影片或一整季电视剧（无子目录），在海报网格模式下自动直接进入详情页；列表模式保留文件浏览。
     private func autoEnterDetailIfSingleItemFolder(_ list: [VFSEntry]) {
-        guard !isLoading, selectedEntry == nil, breadcrumbs.count > 1 else { return }
+        guard !listMode, !isLoading, selectedEntry == nil, breadcrumbs.count > 1 else { return }
         if let primaryVideo = FolderPosterGridHelper.autoDetailPrimaryVideo(in: list) {
             isAutoEnteredDetail = true
             selectedEntry = primaryVideo
@@ -493,12 +664,28 @@ public struct RemoteSourceBrowserView: View {
     }
 
     private func openFolder(_ entry: VFSEntry) {
-        positions.leave(viewportKey, item: entry.id, entries: listMode ? entries : displayEntries)
+        positions.leave(viewportKey, item: entry.id, entries: listMode ? sortedListEntries : posterGridItems.map(\.primaryEntry))
         onOpenDirectory(entry)
     }
 
     private var displayEntries: [VFSEntry] {
-        entries.filter { $0.isDirectory || $0.isPlayableVideo }
+        FileBrowserSorting.apply(
+            entries: entries.filter { $0.isDirectory || $0.isPlayableVideo },
+            sort: fileSort,
+            unwatchedOnly: unwatchedOnly,
+            isWatched: isEntryWatched,
+            cardInfos: entryCardInfos
+        )
+    }
+
+    private var sortedListEntries: [VFSEntry] {
+        FileBrowserSorting.apply(
+            entries: entries,
+            sort: fileSort,
+            unwatchedOnly: unwatchedOnly,
+            isWatched: isEntryWatched,
+            cardInfos: entryCardInfos
+        )
     }
 
     private var posterGridItems: [FolderPosterGridItem] {
@@ -525,7 +712,9 @@ public struct RemoteSourceBrowserView: View {
                 .padding(.top, 12)
             }
 
-            if isLoading && displayEntries.isEmpty {
+            let activeEmpty = listMode ? sortedListEntries.isEmpty : displayEntries.isEmpty
+            let filteredAllOut = activeEmpty && unwatchedOnly && (listMode ? !entries.isEmpty : entries.contains { $0.isDirectory || $0.isPlayableVideo })
+            if isLoading && activeEmpty {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text(uiText("正在连接并读取远端目录…"))
@@ -533,7 +722,18 @@ public struct RemoteSourceBrowserView: View {
                         .foregroundStyle(.white.opacity(0.6))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if displayEntries.isEmpty && errorMessage == nil {
+            } else if filteredAllOut && errorMessage == nil {
+                ContentUnavailableView {
+                    Label(uiText("全部条目均已观看", "All Items Watched"), systemImage: "checkmark.circle")
+                } description: {
+                    Text(uiText("当前已开启「仅显示未观看」筛选。", "Unwatched Only filter is active."))
+                } actions: {
+                    Button(uiText("显示全部", "Show All")) {
+                        unwatchedOnly = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else if activeEmpty && errorMessage == nil {
                 ContentUnavailableView(
                     uiText("当前目录为空"),
                     systemImage: "folder",
@@ -556,10 +756,20 @@ public struct RemoteSourceBrowserView: View {
                     ) {
                         ForEach(gridItems) { item in
                             let entry = item.primaryEntry
+                            let resolvedVideo: VFSEntry? = item.mergedVideos.first
+                                ?? (item.cardInfo?.isCollectionFolder == true ? nil : item.cardInfo?.resolvedVideo)
+                                ?? (entry.isPlayableVideo ? entry : nil)
+                            let progressSnap = resolvedVideo.flatMap { entryProgress?($0) }
+                            let progressFrac: Double? = {
+                                guard let s = progressSnap, s.duration > 0, !s.isCompleted(threshold: 0.90), s.seconds > 5 else { return nil }
+                                return min(max(s.seconds / s.duration, 0), 1)
+                            }()
                             FolderPosterCard(
                                 entry: entry,
                                 cardInfo: item.cardInfo,
-                                versionCount: item.mergedVideos.count
+                                versionCount: item.mergedVideos.count,
+                                isWatched: resolvedVideo.map { isEntryWatched?($0) ?? false } ?? false,
+                                progressFraction: progressFrac
                             )
                             .fileAction {
                                 if item.isMergedMultiVersion, let primaryVideo = item.mergedVideos.first {
@@ -574,7 +784,7 @@ public struct RemoteSourceBrowserView: View {
                                     selectedEntry = entry
                                 }
                             }
-                            .contextMenu { metadataActions(entry, relatedEntries: item.memberEntries) }
+                            .contextMenu { metadataActions(entry, relatedEntries: item.memberEntries, resolvedVideo: resolvedVideo) }
                             .task(id: "\(entry.relativePath)#\(scanningArtwork ? "scan" : "ready")#\(directoryCacheVersion)#\(refreshToken)#\(selectedEntry == nil ? "grid" : "detail")") {
                                 guard selectedEntry == nil, entryCardInfos[entry.relativePath]?.posterData == nil else { return }
                                 if let infoLoader = onLoadCardInfo {
@@ -595,7 +805,14 @@ public struct RemoteSourceBrowserView: View {
                 }
                 .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: gridItems.map(\.primaryEntry)))
             } else {
-                List(entries) { entry in
+                let listItems = sortedListEntries
+                List(listItems) { entry in
+                    let watched = entry.isPlayableVideo ? (isEntryWatched?(entry) ?? false) : false
+                    let progressSnap = entry.isPlayableVideo ? entryProgress?(entry) : nil
+                    let progressFrac: Double? = {
+                        guard let s = progressSnap, s.duration > 0, !watched, s.seconds > 5 else { return nil }
+                        return min(max(s.seconds / s.duration, 0), 1)
+                    }()
                     HStack(spacing: 12) {
                         FileStyle.cover(entry.isDirectory ? "folder" : (entry.isPlayableVideo ? "film" : "doc"), compact: true)
                         VStack(alignment: .leading, spacing: 2) {
@@ -612,11 +829,22 @@ public struct RemoteSourceBrowserView: View {
                                     Text(entry.contentType)
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.tertiary)
+                                    if let frac = progressFrac {
+                                        Text("\(Int((frac * 100).rounded()))%")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(Color.orbirayAccent)
+                                    }
                                 }
                             }
                         }
 
                         Spacer()
+
+                        if watched {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.callout)
+                                .foregroundStyle(Color.orbirayAccent)
+                        }
 
                         if entry.isDirectory || entry.isPlayableVideo {
                             Image(systemName: "chevron.right")
@@ -640,7 +868,7 @@ public struct RemoteSourceBrowserView: View {
                 #if !os(tvOS)
                 .scrollContentBackground(.hidden)
                 #endif
-                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: entries))
+                .modifier(DirectoryViewport(positions: positions, key: viewportKey, entries: listItems))
             }
         }
         .modifier(DirectoryStyle(title: breadcrumbs.last?.title ?? source.name,
@@ -650,7 +878,9 @@ public struct RemoteSourceBrowserView: View {
                                      entryCardInfos.removeAll()
                                      refreshToken &+= 1
                                      onRefresh()
-                                 }))
+                                 },
+                                 breadcrumbs: breadcrumbs,
+                                 onSelectBreadcrumb: onSelectBreadcrumb))
     }
 }
 
@@ -937,17 +1167,29 @@ public struct FolderPosterCard: View {
     public let entry: VFSEntry
     public let cardInfo: FolderPosterCardInfo?
     public let versionCount: Int
+    public let isWatched: Bool
+    public let progressFraction: Double?
 
     public init(entry: VFSEntry, posterData: Data?) {
         self.entry = entry
         self.cardInfo = posterData.map { FolderPosterCardInfo(posterData: $0) }
         self.versionCount = 1
+        self.isWatched = false
+        self.progressFraction = nil
     }
 
-    public init(entry: VFSEntry, cardInfo: FolderPosterCardInfo?, versionCount: Int = 1) {
+    public init(
+        entry: VFSEntry,
+        cardInfo: FolderPosterCardInfo?,
+        versionCount: Int = 1,
+        isWatched: Bool = false,
+        progressFraction: Double? = nil
+    ) {
         self.entry = entry
         self.cardInfo = cardInfo
         self.versionCount = versionCount
+        self.isWatched = isWatched
+        self.progressFraction = progressFraction
     }
 
     private var isPlainCollectionFolder: Bool {
@@ -1000,6 +1242,28 @@ public struct FolderPosterCard: View {
                     .padding(.vertical, 3)
                     .background(.black.opacity(0.72), in: Capsule())
                     .padding(6)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if isWatched {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.orbirayAccent)
+                        .padding(4)
+                        .background(.black.opacity(0.68), in: Circle())
+                        .padding(6)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let progressFraction, progressFraction > 0 {
+                    GeometryReader { g in
+                        Color.orbirayAccent.frame(width: g.size.width * min(progressFraction, 1))
+                    }
+                    .frame(height: 4)
+                    .background(.black.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 2))
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
                 }
             }
             MediaTitleLabel(title: cleanTitle).foregroundStyle(.white)

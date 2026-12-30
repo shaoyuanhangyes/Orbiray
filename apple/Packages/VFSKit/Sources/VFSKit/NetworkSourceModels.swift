@@ -17,6 +17,10 @@ public struct NetworkMediaSourceConfig: Codable, Identifiable, Equatable, Hashab
     public var username: String
     /// SMB 可选域 / 工作组。
     public var domain: String?
+    /// SMB 可选协议方言版本与加密/签名选项（缺省为自动协商、不强制加密签名，兼容旧配置）。
+    public var smbDialectVersion: SMBDialectVersion?
+    public var smbRequireEncryption: Bool?
+    public var smbRequireSigning: Bool?
     /// Emby / Jellyfin 可选 User ID（留空时可通过用户名密码登录自动获取）。
     public var remoteUserId: String?
     /// 是否已同步到 Orbiray 后端 `/sources`。
@@ -34,6 +38,9 @@ public struct NetworkMediaSourceConfig: Codable, Identifiable, Equatable, Hashab
         rootPath: String = "",
         username: String = "",
         domain: String? = nil,
+        smbDialectVersion: SMBDialectVersion? = nil,
+        smbRequireEncryption: Bool? = nil,
+        smbRequireSigning: Bool? = nil,
         remoteUserId: String? = nil,
         isSyncedWithBackend: Bool = false,
         createdAt: Date = Date()
@@ -48,6 +55,9 @@ public struct NetworkMediaSourceConfig: Codable, Identifiable, Equatable, Hashab
         self.rootPath = rootPath
         self.username = username
         self.domain = domain
+        self.smbDialectVersion = smbDialectVersion
+        self.smbRequireEncryption = smbRequireEncryption
+        self.smbRequireSigning = smbRequireSigning
         self.remoteUserId = remoteUserId
         self.isSyncedWithBackend = isSyncedWithBackend
         self.createdAt = createdAt
@@ -126,7 +136,10 @@ public struct NetworkMediaSourceConfig: Codable, Identifiable, Equatable, Hashab
             host: cleanedHost,
             port: port ?? 445,
             share: resolvedShare,
-            rootPath: resolvedSubpath
+            rootPath: resolvedSubpath,
+            dialectVersion: smbDialectVersion ?? .auto,
+            requireEncryption: smbRequireEncryption ?? false,
+            requireSigning: smbRequireSigning ?? false
         )
     }
 

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import Foundation
 #if os(iOS) || os(tvOS)
 import AVFAudio
@@ -9,13 +10,48 @@ enum PlaybackAudioSession {
 
     static func activateForMoviePlayback() {
         #if os(iOS) || os(tvOS)
+        let layout = AudioOutputChannelLayout.saved
         queue.async {
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .moviePlayback)
+            // iOS 使用 longFormVideo 路由策略解锁 AirPlay 2 长视频路由与 AirPods 空间音频/头部追踪；tvOS 使用 .default
+            #if os(iOS)
+            try? session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [])
+            #else
+            try? session.setCategory(.playback, mode: .moviePlayback, policy: .default, options: [])
+            #endif
+            if #available(iOS 15.0, tvOS 15.0, *) {
+                try? session.setSupportsMultichannelContent(true)
+            }
             try? session.setActive(true)
+            applyPreferredChannelsLocked(layout, on: session)
+            Task { @MainActor in
+                AudioRouteLatencyManager.shared.refreshCurrentRoute()
+            }
         }
         #endif
     }
+
+    static func applyChannelLayout(_ layout: AudioOutputChannelLayout) {
+        #if os(iOS) || os(tvOS)
+        queue.async {
+            let session = AVAudioSession.sharedInstance()
+            applyPreferredChannelsLocked(layout, on: session)
+            Task { @MainActor in
+                AudioRouteLatencyManager.shared.refreshCurrentRoute()
+            }
+        }
+        #else
+        _ = layout
+        #endif
+    }
+
+    #if os(iOS) || os(tvOS)
+    private static func applyPreferredChannelsLocked(_ layout: AudioOutputChannelLayout, on session: AVAudioSession) {
+        let maxCh = max(2, session.maximumOutputNumberOfChannels)
+        let desired = layout.preferredChannelCount.map { min($0, maxCh) } ?? maxCh
+        try? session.setPreferredOutputNumberOfChannels(desired)
+    }
+    #endif
 }
 
 @MainActor
@@ -35,23 +71,38 @@ public final class AVBackend: PlayerProtocol {
     public private(set) var subtitleDelay: Double = 0
     public private(set) var audioDelay: Double = 0
     public private(set) var externalSubtitleURLs: [URL] = []
+    public private(set) var chapters: [MediaChapter] = []
+    public var desiredSubtitleTuning: PlaybackTuning = .loadPersisted()
 
     public var onStateChange: ((PlayerState) -> Void)?
     public var onTimeUpdate: ((Double, Double) -> Void)?
     public var onTracksChange: (([MediaTrack], [MediaTrack]) -> Void)?
+    public var onChaptersChange: (([MediaChapter]) -> Void)?
+    public var onDisplayLayerChange: (() -> Void)?
 
-    public weak var displayLayer: AVPlayerLayer?
+    public weak var displayLayer: AVPlayerLayer? {
+        didSet {
+            if oldValue !== displayLayer {
+                onDisplayLayerChange?()
+            }
+        }
+    }
     public let avPlayer: AVPlayer
     private var loadRevision: UInt64 = 0
     private var timeObserverToken: Any?
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
+    private var timeControlStatusObservation: NSKeyValueObservation?
     private var audioOptions: [AVMediaSelectionOption] = []
     private var subtitleOptions: [AVMediaSelectionOption] = []
 
     public init(player: AVPlayer = AVPlayer()) {
         self.avPlayer = player
         self.avPlayer.actionAtItemEnd = .pause
+        self.avPlayer.allowsExternalPlayback = true
+        #if os(iOS) || os(tvOS)
+        self.avPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true
+        #endif
         #if os(iOS)
         if #available(iOS 15.0, *) {
             self.avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
@@ -79,6 +130,10 @@ public final class AVBackend: PlayerProtocol {
             try Task.checkCancellation()
         }
         cleanupObservers()
+        if let output = videoOutput, let prevItem = avPlayer.currentItem {
+            prevItem.remove(output)
+        }
+        videoOutput = nil
         avPlayer.pause()
         state = .loading
         currentTime = max(0, startPosition)
@@ -131,6 +186,8 @@ public final class AVBackend: PlayerProtocol {
             let secs = cmDuration.seconds
             duration = secs.isFinite && secs > 0 ? secs : 0
         } catch let playerError as PlayerError {
+            try checkLoad()
+            state = .failed(playerError.localizedDescription)
             throw playerError
         } catch {
             try checkLoad()
@@ -140,9 +197,16 @@ public final class AVBackend: PlayerProtocol {
         }
 
         let item = AVPlayerItem(asset: asset)
+        item.audioTimePitchAlgorithm = desiredSubtitleTuning.audioPitchCorrection ? .timeDomain : .varispeed
+        item.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
+        applyTextStyleRules(desiredSubtitleTuning, to: item)
         avPlayer.replaceCurrentItem(with: item)
+        avPlayer.volume = volume
+        avPlayer.isMuted = isMuted
 
         try await loadMediaSelectionTracks(from: asset, item: item, checkLoad: checkLoad)
+        try checkLoad()
+        chapters = await loadChapters(from: asset, totalDuration: duration)
         try checkLoad()
 
         if startPosition > 0 {
@@ -154,13 +218,31 @@ public final class AVBackend: PlayerProtocol {
 
         installObservers(for: item)
         state = .ready
+        onChaptersChange?(chapters)
         onTimeUpdate?(currentTime, duration)
     }
 
     public func play() {
         guard avPlayer.currentItem != nil else { return }
         PlaybackAudioSession.activateForMoviePlayback()
-        avPlayer.playImmediately(atRate: playbackRate)
+        avPlayer.defaultRate = playbackRate
+        if state == .ended {
+            let capturedRev = loadRevision
+            state = .buffering
+            currentTime = 0
+            onTimeUpdate?(0, duration)
+            avPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadRevision == capturedRev, self.state != .paused, self.state != .idle else { return }
+                    guard finished || self.avPlayer.currentTime().seconds < 1 else { return }
+                    self.avPlayer.defaultRate = self.playbackRate
+                    self.avPlayer.play()
+                    self.state = .playing
+                }
+            }
+            return
+        }
+        avPlayer.play()
         state = .playing
     }
 
@@ -171,8 +253,11 @@ public final class AVBackend: PlayerProtocol {
             currentTime = duration > 0 ? min(liveSecs, duration) : liveSecs
             onTimeUpdate?(currentTime, duration)
         }
-        if state != .idle && state != .ended {
+        switch state {
+        case .playing, .buffering, .ready:
             state = .paused
+        default:
+            break
         }
     }
 
@@ -180,10 +265,11 @@ public final class AVBackend: PlayerProtocol {
         let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         let tolerance: CMTime = exact ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
+        let capturedRev = loadRevision
         avPlayer.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
             guard finished else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.loadRevision == capturedRev else { return }
                 let actual = self.avPlayer.currentTime().seconds
                 if actual.isFinite && actual >= 0 {
                     self.currentTime = self.duration > 0 ? min(actual, self.duration) : actual
@@ -194,13 +280,17 @@ public final class AVBackend: PlayerProtocol {
             }
         }
         currentTime = clamped
+        if state == .ended {
+            state = .paused
+        }
         onTimeUpdate?(currentTime, duration)
     }
 
     public func setRate(_ rate: Float) {
-        let clamped = max(0.25, min(rate, 4.0))
+        let clamped = max(0.25, min(rate, 8.0))
         playbackRate = clamped
-        if state == .playing {
+        avPlayer.defaultRate = clamped
+        if state == .playing || state == .buffering {
             avPlayer.rate = clamped
         }
     }
@@ -269,36 +359,333 @@ public final class AVBackend: PlayerProtocol {
         // switch to MPV. Do not advertise an unplayable track in the native menu.
     }
 
+    public func applySubtitleTuning(_ tuning: PlaybackTuning) {
+        desiredSubtitleTuning = tuning
+        if let item = avPlayer.currentItem {
+            item.audioTimePitchAlgorithm = tuning.audioPitchCorrection ? .timeDomain : .varispeed
+            applyTextStyleRules(tuning, to: item)
+        }
+    }
+
+    private var videoOutput: AVPlayerItemVideoOutput?
+    private nonisolated static let losslessCIContext = CIContext(options: [
+        .workingFormat: CIFormat.RGBAh,
+        .workingColorSpace: NSNull(),
+        .useSoftwareRenderer: false
+    ])
+
+    private nonisolated static func makeLosslessCGImage(
+        from pixelBuffer: CVPixelBuffer,
+        preferredTransform: CGAffineTransform
+    ) -> CGImage? {
+        let targetColorSpace = ScreenshotImageHelper.resolveCVPixelBufferColorSpace(pixelBuffer)
+        var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        if !preferredTransform.isIdentity {
+            // AVFoundation preferredTransform 使用左上原点坐标系，转为 CoreImage 左下原点坐标系
+            let size = ciImage.extent.size
+            let flipped = CGAffineTransform(translationX: 0, y: size.height).scaledBy(x: 1, y: -1)
+            let combined = flipped.concatenating(preferredTransform).concatenating(CGAffineTransform(scaleX: 1, y: -1))
+            ciImage = ciImage.transformed(by: combined)
+            ciImage = ciImage.transformed(by: CGAffineTransform(translationX: -ciImage.extent.origin.x, y: -ciImage.extent.origin.y))
+        }
+        return losslessCIContext.createCGImage(
+            ciImage,
+            from: ciImage.extent,
+            format: .RGBA16,
+            colorSpace: targetColorSpace
+        )
+    }
+
+    private nonisolated static func extractLosslessFrameViaAssetReader(
+        asset: AVURLAsset,
+        videoTrack: AVAssetTrack,
+        targetTime: CMTime,
+        preferredTransform: CGAffineTransform
+    ) -> CGImage? {
+        let clampedStart = targetTime.isValid && targetTime.seconds.isFinite && targetTime.seconds >= 0 ? targetTime : .zero
+
+        func readFirstFrame(startingAt start: CMTime, takeLastUpTo limit: CMTime?) -> CGImage? {
+            guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+            let windowDuration = CMTime(seconds: limit == nil ? 2.0 : 2.5, preferredTimescale: 600)
+            reader.timeRange = CMTimeRange(start: start, duration: windowDuration)
+            let output = AVAssetReaderTrackOutput(
+                track: videoTrack,
+                outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_64RGBAHalf]
+            )
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else { return nil }
+            reader.add(output)
+            guard reader.startReading() else { return nil }
+            defer { reader.cancelReading() }
+
+            if let limit {
+                var bestBuffer: CVPixelBuffer?
+                while let sample = output.copyNextSampleBuffer() {
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                    if let pb = CMSampleBufferGetImageBuffer(sample) {
+                        bestBuffer = pb
+                    }
+                    if pts.isValid && limit.isValid && CMTimeCompare(pts, limit) >= 0 {
+                        break
+                    }
+                }
+                return bestBuffer.flatMap { makeLosslessCGImage(from: $0, preferredTransform: preferredTransform) }
+            }
+
+            guard let sample = output.copyNextSampleBuffer(),
+                  let pb = CMSampleBufferGetImageBuffer(sample) else {
+                return nil
+            }
+            return makeLosslessCGImage(from: pb, preferredTransform: preferredTransform)
+        }
+
+        if let direct = readFirstFrame(startingAt: clampedStart, takeLastUpTo: nil) {
+            return direct
+        }
+        if clampedStart.seconds > 0.05 {
+            let backStart = CMTime(seconds: max(0, clampedStart.seconds - 1.5), preferredTimescale: 600)
+            return readFirstFrame(startingAt: backStart, takeLastUpTo: clampedStart)
+        }
+        return nil
+    }
+
+    public func captureCurrentFrame() async throws -> CGImage {
+        guard let item = avPlayer.currentItem else {
+            throw PlayerError.unsupportedFeature("No active AVPlayer item to capture")
+        }
+        let capturedRev = loadRevision
+        let targetTime = avPlayer.currentTime()
+        let videoTrack = try? await item.asset.loadTracks(withMediaType: .video).first
+        let preferredTransform = (try? await videoTrack?.load(.preferredTransform)) ?? .identity
+        let formatDescs = (try? await videoTrack?.load(.formatDescriptions)) ?? []
+        let trackColorSpace = formatDescs.lazy.compactMap {
+            ScreenshotImageHelper.resolveFormatDescriptionColorSpace($0)
+        }.first
+
+        guard loadRevision == capturedRev, avPlayer.currentItem === item else {
+            throw CancellationError()
+        }
+
+        // 1. 优先通过临时 AVPlayerItemVideoOutput 读取原生未降采样的解码 CVPixelBuffer（保留 10-bit PQ/HLG/P3）
+        let tempOutput = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        item.add(tempOutput)
+        defer {
+            item.remove(tempOutput)
+        }
+        let maxAttempts = avPlayer.timeControlStatus == .playing ? 4 : 1
+        for attempt in 0..<maxAttempts {
+            if attempt > 0 || avPlayer.timeControlStatus == .playing {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            guard loadRevision == capturedRev, avPlayer.currentItem === item else {
+                throw CancellationError()
+            }
+            let sampleTime = item.currentTime()
+            if let pixelBuffer = tempOutput.copyPixelBuffer(forItemTime: sampleTime, itemTimeForDisplay: nil)
+                ?? tempOutput.copyPixelBuffer(forItemTime: targetTime, itemTimeForDisplay: nil),
+               let cgImage = Self.makeLosslessCGImage(from: pixelBuffer, preferredTransform: preferredTransform) {
+                return cgImage
+            }
+        }
+
+        guard loadRevision == capturedRev, avPlayer.currentItem === item else {
+            throw CancellationError()
+        }
+
+        // 2. 本地文件在暂停态/无实时输出时，优先用 AVAssetReader 读取 16-bit 浮点原色域解码帧（零色调映射、完整 10-bit 精度）
+        if let urlAsset = item.asset as? AVURLAsset,
+           urlAsset.url.isFileURL,
+           let videoTrack {
+            let readerImage = await Task.detached(priority: .userInitiated) {
+                Self.extractLosslessFrameViaAssetReader(
+                    asset: urlAsset,
+                    videoTrack: videoTrack,
+                    targetTime: targetTime,
+                    preferredTransform: preferredTransform
+                )
+            }.value
+            guard loadRevision == capturedRev, avPlayer.currentItem === item else {
+                throw CancellationError()
+            }
+            if let readerImage {
+                return readerImage
+            }
+        }
+
+        // 3. 远程流暂停态兜底：通过 AVAssetImageGenerator 精确抽帧，并规整浮点与色彩空间避免 PNG 丢失 ICC/cICP
+        let extract: (CMTime) async throws -> CGImage = { tolerance in
+            let generator = AVAssetImageGenerator(asset: item.asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.requestedTimeToleranceBefore = tolerance
+            generator.requestedTimeToleranceAfter = tolerance
+            return try await withCheckedThrowingContinuation { continuation in
+                generator.generateCGImageAsynchronously(for: targetTime) { cgImage, _, error in
+                    if let cgImage {
+                        continuation.resume(returning: cgImage)
+                    } else {
+                        continuation.resume(throwing: error ?? PlayerError.loadFailed("Failed to extract AVPlayer frame"))
+                    }
+                }
+            }
+        }
+        let generated: CGImage
+        do {
+            generated = try await extract(.zero)
+        } catch {
+            generated = try await extract(.positiveInfinity)
+        }
+        // 注意：AVAssetImageGenerator 对 HDR 视频会自动输出 SDR 色调映射后的 BT.2020/sRGB 帧，不可将其误标为 PQ/HLG。
+        let fallbackSpace: CGColorSpace?
+        if let name = trackColorSpace?.name,
+           name == CGColorSpace.itur_2100_PQ || name == CGColorSpace.itur_2100_HLG {
+            fallbackSpace = CGColorSpace(name: CGColorSpace.itur_2020) ?? CGColorSpace(name: CGColorSpace.sRGB)
+        } else {
+            fallbackSpace = trackColorSpace
+        }
+        return ScreenshotImageHelper.normalizeImageForLosslessOutput(generated, fallbackColorSpace: fallbackSpace)
+    }
+
+    private func applyTextStyleRules(_ tuning: PlaybackTuning, to item: AVPlayerItem) {
+        let isDefaultSubtitleStyle = tuning.subtitleSize == 100
+            && tuning.subtitleColor.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "#FFFFFF"
+            && tuning.border == 3
+            && tuning.subtitleBackOpacity == 0
+            && tuning.subtitleShadow == 0
+            && !tuning.subtitleBold
+        if isDefaultSubtitleStyle {
+            // 保留媒体内嵌字幕样式与系统辅助功能样式，还原样式时真正解除覆写。
+            item.textStyleRules = nil
+            return
+        }
+        var markup: [String: Any] = [
+            kCMTextMarkupAttribute_RelativeFontSize as String: Double(min(max(tuning.subtitleSize, 50), 200))
+        ]
+        if let rgba = Self.parseHexRGBA(tuning.subtitleColor) {
+            markup[kCMTextMarkupAttribute_ForegroundColorARGB as String] = [rgba.a, rgba.r, rgba.g, rgba.b]
+        }
+        if tuning.subtitleBackOpacity > 0 {
+            let alpha = Double(min(max(tuning.subtitleBackOpacity, 0), 100)) / 100.0
+            markup[kCMTextMarkupAttribute_BackgroundColorARGB as String] = [alpha, 0.0, 0.0, 0.0]
+        } else {
+            markup[kCMTextMarkupAttribute_BackgroundColorARGB as String] = [0.0, 0.0, 0.0, 0.0]
+        }
+        if tuning.subtitleBold {
+            markup[kCMTextMarkupAttribute_BoldStyle as String] = true
+        }
+        if tuning.border > 0 {
+            markup[kCMTextMarkupAttribute_CharacterEdgeStyle as String] = kCMTextMarkupCharacterEdgeStyle_Uniform
+        } else if tuning.subtitleShadow > 0 {
+            markup[kCMTextMarkupAttribute_CharacterEdgeStyle as String] = kCMTextMarkupCharacterEdgeStyle_DropShadow
+        } else {
+            markup[kCMTextMarkupAttribute_CharacterEdgeStyle as String] = kCMTextMarkupCharacterEdgeStyle_None
+        }
+        if let rule = AVTextStyleRule(textMarkupAttributes: markup) {
+            item.textStyleRules = [rule]
+        }
+    }
+
+    private static func parseHexRGBA(_ hex: String) -> (a: Double, r: Double, g: Double, b: Double)? {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard cleaned.count == 6 || cleaned.count == 8, let value = UInt64(cleaned, radix: 16) else { return nil }
+        if cleaned.count == 8 {
+            return (
+                Double((value >> 24) & 0xFF) / 255.0,
+                Double((value >> 16) & 0xFF) / 255.0,
+                Double((value >> 8) & 0xFF) / 255.0,
+                Double(value & 0xFF) / 255.0
+            )
+        }
+        return (
+            1.0,
+            Double((value >> 16) & 0xFF) / 255.0,
+            Double((value >> 8) & 0xFF) / 255.0,
+            Double(value & 0xFF) / 255.0
+        )
+    }
+
     public func stop() {
         loadRevision &+= 1
         cleanupObservers()
+        if let output = videoOutput, let item = avPlayer.currentItem {
+            item.remove(output)
+        }
+        videoOutput = nil
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         currentTime = 0
         duration = 0
         audioTracks = []
         subtitleTracks = []
+        chapters = []
+        onChaptersChange?([])
         state = .idle
     }
 
     // MARK: - Private
 
+    private func loadChapters(from asset: AVURLAsset, totalDuration: Double) async -> [MediaChapter] {
+        guard let locales = try? await asset.load(.availableChapterLocales), !locales.isEmpty else {
+            return []
+        }
+        let preferredLocale = locales.first(where: { $0.identifier == Locale.current.identifier }) ?? locales[0]
+        guard let groups = try? await asset.loadChapterMetadataGroups(
+            withTitleLocale: preferredLocale,
+            containingItemsWithCommonKeys: [.commonKeyTitle]
+        ), !groups.isEmpty else {
+            return []
+        }
+        var parsed: [(title: String, start: Double, end: Double?)] = []
+        for (idx, group) in groups.enumerated() {
+            let start = group.timeRange.start.seconds
+            guard start.isFinite, start >= 0 else { continue }
+            let endCandidate = (group.timeRange.start + group.timeRange.duration).seconds
+            let end = endCandidate.isFinite && endCandidate > start ? endCandidate : nil
+            let titleItem = AVMetadataItem.metadataItems(
+                from: group.items,
+                filteredByIdentifier: .commonIdentifierTitle
+            ).first
+            let loadedTitle = (try? await titleItem?.load(.stringValue))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (loadedTitle?.isEmpty == false) ? loadedTitle! : uiText("章节 \(idx + 1)", "Chapter \(idx + 1)")
+            parsed.append((title, start, end))
+        }
+        parsed.sort { $0.start < $1.start }
+        return parsed.enumerated().map { idx, item in
+            let fallbackEnd = idx + 1 < parsed.count ? parsed[idx + 1].start : (totalDuration > 0 ? totalDuration : nil)
+            return MediaChapter(id: idx, title: item.title, startTime: item.start, endTime: item.end ?? fallbackEnd)
+        }
+    }
+
     private func loadMediaSelectionTracks(from asset: AVURLAsset, item: AVPlayerItem, checkLoad: () throws -> Void) async throws {
         let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible)
         let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible)
+        let rawAudioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        var audioMeta: [(codec: String?, channels: Int?)] = []
+        for track in rawAudioTracks {
+            if let desc = try? await track.load(.formatDescriptions).first {
+                var code = CMFormatDescriptionGetMediaSubType(desc).bigEndian
+                let fourCC = withUnsafeBytes(of: &code) { String(decoding: $0, as: UTF8.self) }.trimmingCharacters(in: .whitespaces)
+                let count = CMAudioFormatDescriptionGetStreamBasicDescription(desc).map { Int($0.pointee.mChannelsPerFrame) }
+                audioMeta.append((fourCC.isEmpty ? nil : fourCC, count))
+            } else {
+                audioMeta.append((nil, nil))
+            }
+        }
         try checkLoad()
         if let audioGroup {
             audioOptions = audioGroup.options
             let selected = item.currentMediaSelection.selectedMediaOption(in: audioGroup)
             audioTracks = audioGroup.options.enumerated().map { idx, opt in
-                MediaTrack(
+                let meta: (codec: String?, channels: Int?) = idx < audioMeta.count ? audioMeta[idx] : (nil, nil)
+                return MediaTrack(
                     id: idx,
                     kind: .audio,
                     title: opt.displayName,
                     language: opt.locale?.identifier,
-                    codec: nil,
+                    codec: meta.codec,
+                    channels: meta.channels,
                     isDefault: opt == audioGroup.defaultOption,
-                    isSelected: opt == selected
+                    isSelected: opt == selected,
+                    isHearingImpaired: opt.hasMediaCharacteristic(.describesVideoForAccessibility)
                 )
             }
         } else {
@@ -317,7 +704,10 @@ public final class AVBackend: PlayerProtocol {
                     language: opt.locale?.identifier,
                     codec: nil,
                     isDefault: opt == subGroup.defaultOption,
-                    isSelected: opt == selected
+                    isSelected: opt == selected,
+                    isForced: opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles),
+                    isHearingImpaired: opt.hasMediaCharacteristic(.transcribesSpokenDialogForAccessibility)
+                        || opt.hasMediaCharacteristic(.describesMusicAndSoundForAccessibility)
                 )
             }
         } else {
@@ -370,6 +760,31 @@ public final class AVBackend: PlayerProtocol {
                 }
             }
         }
+
+        timeControlStatusObservation = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] observed, _ in
+            let status = observed.timeControlStatus
+            Task { @MainActor [weak self] in
+                guard let self, self.loadRevision == revision else { return }
+                guard self.state != .idle && self.state != .loading && self.state != .ended else { return }
+                if case .failed = self.state { return }
+                switch status {
+                case .waitingToPlayAtSpecifiedRate:
+                    if self.state == .playing || self.state == .ready {
+                        self.state = .buffering
+                    }
+                case .playing:
+                    if self.state != .playing {
+                        self.state = .playing
+                    }
+                case .paused:
+                    if self.state == .playing || self.state == .buffering {
+                        self.state = .paused
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
     }
 
     private func cleanupObservers() {
@@ -383,5 +798,7 @@ public final class AVBackend: PlayerProtocol {
         }
         statusObservation?.invalidate()
         statusObservation = nil
+        timeControlStatusObservation?.invalidate()
+        timeControlStatusObservation = nil
     }
 }

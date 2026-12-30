@@ -490,10 +490,14 @@ public struct PosterWallView: View {
     let isBootstrapping: Bool
     let isObscured: Bool
     let watching: [String: Double]
+    let watchingUpdatedAt: [String: Date]
+    let watchingCaptions: [String: String]
     let watchingSeasons: [String: Int]
     let seasonWatching: [String: Double]
     let unwatchedCounts: [String: Int]
     let seasonUnwatchedCounts: [String: Int]
+    let watchedTitleIDs: Set<String>
+    let watchedCardIDs: Set<String>
     let bookmarkedIDs: Set<String>
     let favoritedIDs: Set<String>
     public let errorMessage: String?
@@ -505,19 +509,33 @@ public struct PosterWallView: View {
     let gallery: [GalleryTitle]
     let onSelectGallery: (GallerySelection) -> Void
     let onPlayGallery: ((GallerySelection) -> Void)?
+    let onToggleWatched: ((GallerySelection, Bool) -> Void)?
+    let onClearContinueWatching: ((GalleryTitle) -> Void)?
+    let onToggleBookmarked: ((GalleryTitle, Bool) -> Void)?
+    let onToggleFavorited: ((GalleryTitle, Bool) -> Void)?
     let onBrowseSources: () -> Void
     @State private var expanded: Set<String> = []
     @State private var genre: String?
+    @State private var activeCollectionId: String?
+    @State private var showHomeCustomization = false
+    @State private var curatingTitle: GalleryTitle?
+    @ObservedObject private var homeStore = HomeCustomizationStore.shared
+    @AppStorage("home.sort") private var homeSort = 0
+    @AppStorage("home.unwatchedOnly") private var unwatchedOnly = false
 
     public init(
         isLoading: Bool = false,
         isBootstrapping: Bool = false,
         isObscured: Bool = false,
         watching: [String: Double] = [:],
+        watchingUpdatedAt: [String: Date] = [:],
+        watchingCaptions: [String: String] = [:],
         watchingSeasons: [String: Int] = [:],
         seasonWatching: [String: Double] = [:],
         unwatchedCounts: [String: Int] = [:],
         seasonUnwatchedCounts: [String: Int] = [:],
+        watchedTitleIDs: Set<String> = [],
+        watchedCardIDs: Set<String> = [],
         bookmarkedIDs: Set<String> = [],
         favoritedIDs: Set<String> = [],
         errorMessage: String? = nil,
@@ -526,6 +544,10 @@ public struct PosterWallView: View {
         gallery: [GalleryTitle] = [],
         onSelectGallery: @escaping (GallerySelection) -> Void = { _ in },
         onPlayGallery: ((GallerySelection) -> Void)? = nil,
+        onToggleWatched: ((GallerySelection, Bool) -> Void)? = nil,
+        onClearContinueWatching: ((GalleryTitle) -> Void)? = nil,
+        onToggleBookmarked: ((GalleryTitle, Bool) -> Void)? = nil,
+        onToggleFavorited: ((GalleryTitle, Bool) -> Void)? = nil,
         onBrowseSources: @escaping () -> Void = {},
         onOpenLocalFile: @escaping () -> Void,
         onRefresh: (() -> Void)? = nil
@@ -533,15 +555,23 @@ public struct PosterWallView: View {
         self.gallery = gallery
         self.onSelectGallery = onSelectGallery
         self.onPlayGallery = onPlayGallery
+        self.onToggleWatched = onToggleWatched
+        self.onClearContinueWatching = onClearContinueWatching
+        self.onToggleBookmarked = onToggleBookmarked
+        self.onToggleFavorited = onToggleFavorited
         self.onBrowseSources = onBrowseSources
         self.isLoading = isLoading
         self.isBootstrapping = isBootstrapping
         self.isObscured = isObscured
         self.watching = watching
+        self.watchingUpdatedAt = watchingUpdatedAt
+        self.watchingCaptions = watchingCaptions
         self.watchingSeasons = watchingSeasons
         self.seasonWatching = seasonWatching
         self.unwatchedCounts = unwatchedCounts
         self.seasonUnwatchedCounts = seasonUnwatchedCounts
+        self.watchedTitleIDs = watchedTitleIDs
+        self.watchedCardIDs = watchedCardIDs
         self.bookmarkedIDs = bookmarkedIDs
         self.favoritedIDs = favoritedIDs
         self.errorMessage = errorMessage
@@ -553,6 +583,8 @@ public struct PosterWallView: View {
 
     private struct Card: Identifiable {
         let id: String
+        let selection: GallerySelection
+        let galleryTitle: GalleryTitle
         let title: String
         var originalTitle: String?
         let caption: String
@@ -560,15 +592,32 @@ public struct PosterWallView: View {
         let wide: URL?
         let progress: Double?
         let unwatchedCount: Int
+        let isWatched: Bool
         let bookmarked: Bool
         let favorited: Bool
         let series: Bool
         let genres: [String]
+        let added: Date
+        let year: String
+        let rating: Double
         let select: () -> Void
         let quickPlay: (() -> Void)?
     }
 
-    private func seasonCard(_ item: GalleryDisplayItem, progressOverride: Double? = nil, useShowQuickPlay: Bool = false) -> Card {
+    private struct CollectionGroup: Identifiable {
+        let id: String
+        let name: String
+        let cards: [Card]
+        var isCustom: Bool = false
+        var cover: URL? { cards.first?.wide ?? cards.first?.poster }
+    }
+
+    private func seasonCard(
+        _ item: GalleryDisplayItem,
+        progressOverride: Double? = nil,
+        captionOverride: String? = nil,
+        useShowQuickPlay: Bool = false
+    ) -> Card {
         let unwatched: Int = {
             guard item.isSeries else { return 0 }
             if let exact = seasonUnwatchedCounts[item.id] { return exact }
@@ -578,35 +627,87 @@ public struct PosterWallView: View {
         let progress = progressOverride ?? seasonWatching[item.id] ?? (item.season == nil ? watching[item.title.id] : nil)
         let selection = item.selection
         let playSelection = useShowQuickPlay ? GallerySelection(title: item.title, season: nil) : selection
+        let defaultCaption = item.isSeries ? item.caption : (item.year ?? "")
+        let isWatched: Bool = {
+            if item.isSeries {
+                if watchedCardIDs.contains(item.id) { return true }
+                return unwatched == 0 && watchedTitleIDs.contains(item.title.id)
+            }
+            return watchedCardIDs.contains(item.id) || watchedTitleIDs.contains(item.title.id)
+        }()
         return Card(
             id: item.id,
+            selection: selection,
+            galleryTitle: item.title,
             title: item.title.title,
             originalTitle: item.title.originalTitle,
-            caption: item.isSeries ? item.caption : (item.year ?? ""),
+            caption: (captionOverride?.isEmpty == false ? captionOverride! : defaultCaption),
             poster: item.poster,
             wide: item.title.backdrop,
             progress: progress,
             unwatchedCount: unwatched,
+            isWatched: isWatched,
             bookmarked: bookmarkedIDs.contains(item.title.id),
             favorited: favoritedIDs.contains(item.title.id),
             series: item.isSeries,
             genres: item.title.genres,
+            added: item.title.added,
+            year: item.year ?? item.title.year ?? "",
+            rating: item.title.rating ?? -1,
             select: { onSelectGallery(selection) },
             quickPlay: onPlayGallery.map { play in { play(playSelection) } }
         )
+    }
+
+    private func sortedCards(_ cards: [Card]) -> [Card] {
+        let filtered = unwatchedOnly ? cards.filter { !$0.isWatched } : cards
+        switch homeSort {
+        case 1:
+            return filtered.sorted {
+                let cmp = $0.title.localizedStandardCompare($1.title)
+                return cmp != .orderedSame ? cmp == .orderedAscending : $0.id < $1.id
+            }
+        case 2:
+            return filtered.sorted {
+                if $0.year != $1.year { return $0.year > $1.year }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case 3:
+            return filtered.sorted {
+                if $0.rating != $1.rating { return $0.rating > $1.rating }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        default:
+            return filtered.sorted {
+                if $0.added != $1.added { return $0.added > $1.added }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        }
     }
 
     public var body: some View {
         let visibleTitles = gallery.filter {
             $0.poster != nil || watching[$0.id] != nil || bookmarkedIDs.contains($0.id) || favoritedIDs.contains($0.id)
         }
+        let unmatchedTitles = gallery.filter {
+            $0.poster == nil && watching[$0.id] == nil && !bookmarkedIDs.contains($0.id) && !favoritedIDs.contains($0.id)
+        }
         let expandedItems = GalleryDisplayItem.expand(visibleTitles)
         let all = unique(expandedItems.map { seasonCard($0) })
-        let hasUnscrapedOnly = !gallery.isEmpty && all.isEmpty
-        let picks = daily(all)
+        let orderedAll = sortedCards(all)
+        let unmatchedCards = sortedCards(unique(GalleryDisplayItem.expand(unmatchedTitles).map { seasonCard($0) }))
+        let picks = daily(orderedAll)
+
+        #if os(tvOS)
+        let pagePadding: CGFloat = 56
+        let sectionSpacing: CGFloat = 40
+        #else
+        let pagePadding: CGFloat = 22
+        let sectionSpacing: CGFloat = 26
+        #endif
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
+            VStack(alignment: .leading, spacing: sectionSpacing) {
                 if let authPromptMessage, let onAuthorizeMetadataKey {
                     HStack(spacing: 12) {
                         Image(systemName: "key.fill")
@@ -624,22 +725,18 @@ public struct PosterWallView: View {
                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 if let errorMessage { Text(errorMessage).foregroundStyle(.orange) }
-                if all.isEmpty {
+                if all.isEmpty && unmatchedTitles.isEmpty {
                     if isBootstrapping {
                         Color.clear.frame(maxWidth: .infinity, minHeight: 200)
                     } else if isLoading {
                         ProgressView(uiText("正在扫描媒体源…"))
                     } else {
                         VStack(spacing: 16) {
-                            Image(systemName: hasUnscrapedOnly ? "photo.on.rectangle.angled" : "film.stack").font(.largeTitle)
-                            Text(hasUnscrapedOnly
-                                 ? uiText("已扫描到媒体，但暂无已刮削海报")
-                                 : uiText("在「文件」中添加来源，开始浏览海报")).font(.headline)
+                            Image(systemName: "film.stack").font(.largeTitle)
+                            Text(uiText("在「文件」中添加来源，开始浏览海报")).font(.headline)
                             Button(uiText("前往文件"), action: onBrowseSources).buttonStyle(.borderedProminent)
                             #if os(macOS)
-                            if !hasUnscrapedOnly {
-                                Button(uiText("打开本地文件"), action: onOpenLocalFile)
-                            }
+                            Button(uiText("打开本地文件"), action: onOpenLocalFile)
                             #endif
                         }
                         .frame(maxWidth: .infinity)
@@ -650,31 +747,131 @@ public struct PosterWallView: View {
                         .padding(.top, 100)
                         #endif
                     }
+                } else if unwatchedOnly && orderedAll.isEmpty && unmatchedCards.isEmpty {
+                    VStack(spacing: 16) {
+                        Image(systemName: "checkmark.circle").font(.largeTitle).foregroundStyle(Color.orbirayAccent)
+                        Text(uiText("暂无未观看影片", "No Unwatched Titles")).font(.headline)
+                        Button(uiText("显示全部影片", "Show All Titles")) {
+                            unwatchedOnly = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 100)
                 } else {
-                    // 「继续观看」按部合并并指向当前正在追的季；「今日推荐」每剧仅展示一张横图，避免多季横图重复。
-                    let ongoing: [Card] = unique(visibleTitles.compactMap { show in
-                        guard let fraction = watching[show.id] else { return nil }
-                        let activeSeason = show.isSeries ? (watchingSeasons[show.id] ?? show.seasonNumbers.first) : nil
-                        let display = GalleryDisplayItem(title: show, season: activeSeason)
-                        return seasonCard(display, progressOverride: fraction, useShowQuickPlay: true)
-                    })
-                    let featured: [Card] = daily(unique(visibleTitles.compactMap { show in
+                    // 「继续观看」按最近观看时间倒序，并显示精确集号与剩余时长。
+                    let ongoing: [Card] = unique(
+                        visibleTitles
+                            .filter { watching[$0.id] != nil }
+                            .sorted {
+                                let ld = watchingUpdatedAt[$0.id] ?? .distantPast
+                                let rd = watchingUpdatedAt[$1.id] ?? .distantPast
+                                if ld != rd { return ld > rd }
+                                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+                            }
+                            .compactMap { show in
+                                guard let fraction = watching[show.id] else { return nil }
+                                let activeSeason = show.isSeries ? (watchingSeasons[show.id] ?? show.seasonNumbers.first) : nil
+                                let display = GalleryDisplayItem(title: show, season: activeSeason)
+                                return seasonCard(
+                                    display,
+                                    progressOverride: fraction,
+                                    captionOverride: watchingCaptions[show.id],
+                                    useShowQuickPlay: true
+                                )
+                            }
+                    )
+                    let featuredRaw: [Card] = unique(visibleTitles.compactMap { show in
                         guard show.backdrop != nil else { return nil }
-                        let display = GalleryDisplayItem(title: show, season: show.isSeries ? show.seasonNumbers.first : nil)
-                        return seasonCard(display)
-                    }))
-                    let watchlist = all.filter(\.bookmarked)
-                    let favorites = all.filter(\.favorited)
-                    if !ongoing.isEmpty { shelf(uiText("继续观看"), ongoing, wide: true) }
-                    else if !featured.isEmpty { shelf(uiText("今日推荐"), Array(featured.suffix(10)), wide: true) }
-                    if !watchlist.isEmpty { shelf(uiText("待看清单", "Watchlist"), watchlist) }
-                    if !favorites.isEmpty { shelf(uiText("我的收藏", "Favorites"), favorites) }
-                    if all.count > 5 { shelf(uiText("每日精选"), Array(picks.prefix(20))) }
-                    categories(all)
-                    shelf(uiText("电影"), all.filter { !$0.series })
-                    shelf(uiText("电视剧"), all.filter { $0.series })
+                        if show.isSeries {
+                            let targetSeason: Int?
+                            if unwatchedOnly {
+                                targetSeason = show.seasonNumbers.first { s in
+                                    !seasonCard(GalleryDisplayItem(title: show, season: s)).isWatched
+                                }
+                            } else {
+                                targetSeason = show.seasonNumbers.first
+                            }
+                            guard let targetSeason else { return nil }
+                            return seasonCard(GalleryDisplayItem(title: show, season: targetSeason))
+                        }
+                        let card = seasonCard(GalleryDisplayItem(title: show, season: nil))
+                        if unwatchedOnly && card.isWatched { return nil }
+                        return card
+                    })
+                    let featured = daily(featuredRaw)
+                    let recentlyAdded = Array(orderedAll.sorted { $0.added > $1.added }.prefix(24))
+                    let watchlist = orderedAll.filter(\.bookmarked)
+                    let favorites = orderedAll.filter(\.favorited)
+                    let collections = buildCollections(from: orderedAll)
+                    let mergedWatching = seasonWatching.merging(watching) { a, _ in a }
+                    ForEach(homeStore.config.orderedSections) { homeSection in
+                        if homeStore.isSectionVisible(homeSection) {
+                            switch homeSection {
+                            case .continueWatching:
+                                let useWide = homeStore.config.continueWatchingStyle != .poster
+                                if !ongoing.isEmpty {
+                                    shelf(uiText("继续观看"), ongoing, wide: useWide)
+                                } else if homeStore.config.continueWatchingScope == .watchingAndRecent && !recentlyAdded.isEmpty {
+                                    shelf(uiText("最近添加", "Recently Added"), recentlyAdded, wide: useWide)
+                                }
+                            case .libraryShortcuts:
+                                EmptyView()
+                            case .pinnedShortcuts:
+                                ForEach(homeStore.config.pinnedShortcuts) { shortcut in
+                                    let matchedDisplay = homeStore.matchingItems(
+                                        for: shortcut,
+                                        in: expandedItems,
+                                        watching: mergedWatching,
+                                        unwatchedCounts: seasonUnwatchedCounts,
+                                        watchedTitleIDs: watchedTitleIDs,
+                                        watchedCardIDs: watchedCardIDs
+                                    )
+                                    let matchedCards = sortedCards(unique(matchedDisplay.map { seasonCard($0) }))
+                                    if !matchedCards.isEmpty {
+                                        shelf(shortcut.name, matchedCards)
+                                    }
+                                }
+                            case .customPlaylists:
+                                ForEach(homeStore.config.libraryPlaylists) { pl in
+                                    let byTitle = Dictionary(grouping: orderedAll, by: { $0.galleryTitle.id })
+                                    let plCards = pl.titleIDs.flatMap { byTitle[$0] ?? [] }
+                                    if !plCards.isEmpty {
+                                        shelf(pl.name, plCards)
+                                    }
+                                }
+                            case .recentlyAdded:
+                                if !recentlyAdded.isEmpty { shelf(uiText("最近添加", "Recently Added"), recentlyAdded) }
+                            case .watchlist:
+                                if !watchlist.isEmpty { shelf(uiText("待看清单", "Watchlist"), watchlist) }
+                            case .favorites:
+                                if !favorites.isEmpty { shelf(uiText("我的收藏", "Favorites"), favorites) }
+                            case .featured:
+                                if !featured.isEmpty { shelf(uiText("今日推荐"), Array(featured.suffix(10)), wide: true) }
+                                if picks.count > 5 { shelf(uiText("每日精选"), Array(picks.prefix(20))) }
+                            case .collections:
+                                collectionsShelf(collections)
+                            case .genres:
+                                categories(orderedAll)
+                            case .movies:
+                                shelf(uiText("电影"), orderedAll.filter { !$0.series })
+                            case .shows:
+                                shelf(uiText("电视剧"), orderedAll.filter { $0.series })
+                            case .other:
+                                if !unmatchedCards.isEmpty {
+                                    shelf(uiText("其他 / 未匹配", "Other / Unmatched"), unmatchedCards)
+                                }
+                            }
+                        }
+                    }
                 }
-            }.padding(22)
+            }.padding(pagePadding)
+        }
+        .sheet(isPresented: $showHomeCustomization) {
+            HomeCustomizationSheet(store: homeStore, onClose: { showHomeCustomization = false })
+        }
+        .sheet(item: $curatingTitle) { title in
+            CuratedCollectionAndPlaylistPickerSheet(title: title, store: homeStore, onClose: { curatingTitle = nil })
         }
         .modifier(OptionalVerticalScrollPreserver(isObscured: isObscured))
         #if os(iOS)
@@ -685,14 +882,64 @@ public struct PosterWallView: View {
         .background(Color(white: 0.095).ignoresSafeArea())
         .environment(\.colorScheme, .dark)
         .toolbar {
-            if let onRefresh { Button(action: onRefresh) { Label(uiText("刷新"), systemImage: "arrow.clockwise") } }
-            #if os(macOS)
-            Menu {
-                Button(uiText("前往文件"), action: onBrowseSources)
-                Button(uiText("打开本地文件"), action: onOpenLocalFile)
-            } label: { Label(uiText("添加"), systemImage: "plus") }
-            #endif
+            ToolbarItemGroup(placement: .primaryAction) {
+                Menu {
+                    Picker(uiText("排序", "Sort"), selection: $homeSort) {
+                        Text(uiText("最近添加", "Recently Added")).tag(0)
+                        Text(uiText("片名", "Title")).tag(1)
+                        Text(uiText("年份", "Year")).tag(2)
+                        Text(uiText("评分", "Rating")).tag(3)
+                    }
+                    Divider()
+                    Toggle(uiText("仅显示未观看", "Unwatched Only"), isOn: $unwatchedOnly)
+                    Divider()
+                    Button(uiText("自定义主屏幕与合集…", "Customize Home & Collections…"), systemImage: "slider.horizontal.3") {
+                        showHomeCustomization = true
+                    }
+                } label: {
+                    Label(uiText("排序与筛选", "Sort & Filter"), systemImage: unwatchedOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                }
+                if let onRefresh { Button(action: onRefresh) { Label(uiText("刷新"), systemImage: "arrow.clockwise") } }
+                #if os(macOS)
+                Menu {
+                    Button(uiText("前往文件"), action: onBrowseSources)
+                    Button(uiText("打开本地文件"), action: onOpenLocalFile)
+                } label: { Label(uiText("添加"), systemImage: "plus") }
+                #endif
+            }
         }
+    }
+
+    private func buildCollections(from cards: [Card]) -> [CollectionGroup] {
+        var result: [CollectionGroup] = []
+        // 1. 用户自建合集（支持混编电影与电视剧）
+        for custom in homeStore.config.customCollections where !custom.titleIDs.isEmpty {
+            let allowed = Set(custom.titleIDs)
+            let matched = cards.filter { allowed.contains($0.galleryTitle.id) }
+            if !matched.isEmpty {
+                result.append(CollectionGroup(id: "custom:\(custom.id)", name: custom.name, cards: matched, isCustom: true))
+            }
+        }
+        // 2. TMDB 自动系列合集（>=2 部电影）
+        var grouped: [Int: (name: String, cards: [Card])] = [:]
+        for card in cards where !card.series {
+            guard let cid = card.galleryTitle.collectionId,
+                  let cname = card.galleryTitle.collectionName,
+                  !cname.isEmpty else { continue }
+            if grouped[cid] == nil {
+                grouped[cid] = (cname, [card])
+            } else {
+                grouped[cid]?.cards.append(card)
+            }
+        }
+        let tmdbGroups = grouped.compactMap { cid, entry -> CollectionGroup? in
+            guard entry.cards.count >= 2 else { return nil }
+            let sorted = entry.cards.sorted { $0.year < $1.year }
+            return CollectionGroup(id: "tmdb:\(cid)", name: entry.name, cards: sorted, isCustom: false)
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        result.append(contentsOf: tmdbGroups)
+        return result
     }
 
     private func unique(_ cards: [Card]) -> [Card] {
@@ -712,11 +959,19 @@ public struct PosterWallView: View {
 
     @ViewBuilder private func shelf(_ title: String, _ cards: [Card], wide: Bool = false) -> some View {
         if !cards.isEmpty {
+            #if os(tvOS)
+            let width: CGFloat = wide ? 460 : 230
+            let gridMin: CGFloat = 230
+            let gridSpacing: CGFloat = 36
+            #else
             let width: CGFloat = wide ? 284 : 116
+            let gridMin: CGFloat = 110
+            let gridSpacing: CGFloat = 18
+            #endif
             if expanded.contains(title) {
                 VStack(alignment: .leading, spacing: 12) {
                     shelfHeader(title, count: cards.count)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 18)], spacing: 20) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: gridMin), spacing: gridSpacing)], spacing: gridSpacing + 4) {
                         ForEach(cards) { tile($0, wide: false) }
                     }
                 }
@@ -737,10 +992,64 @@ public struct PosterWallView: View {
             Text(title).font(.title3.bold())
             Spacer()
             if count > 1 {
-                Button(expanded.contains(title) ? uiText("收起") : uiText("查看全部")) {
+                let toggleBtn = Button(expanded.contains(title) ? uiText("收起") : uiText("查看全部")) {
                     if expanded.contains(title) { expanded.remove(title) } else { expanded.insert(title) }
-                }.buttonStyle(.plain).foregroundStyle(Color.orbirayAccent)
+                }
+                #if os(tvOS)
+                toggleBtn
+                #else
+                toggleBtn.buttonStyle(.plain).foregroundStyle(Color.orbirayAccent)
+                #endif
             }
+        }
+    }
+
+    @ViewBuilder private func tileContextMenu(for card: Card) -> some View {
+        Button(uiText("查看详情", "Details"), systemImage: "info.circle", action: card.select)
+        if let quickPlay = card.quickPlay {
+            Button(
+                card.progress != nil ? uiText("继续播放", "Resume") : uiText("立即播放", "Play"),
+                systemImage: "play.fill",
+                action: quickPlay
+            )
+        }
+        if let onToggleWatched {
+            Button(
+                card.isWatched ? uiText("标记为未看", "Mark as Unwatched") : uiText("标记为已看", "Mark as Watched"),
+                systemImage: card.isWatched ? "eye.slash" : "checkmark.circle"
+            ) {
+                onToggleWatched(card.selection, !card.isWatched)
+            }
+        }
+        if card.progress != nil, let onClearContinueWatching {
+            Button(
+                uiText("从「继续观看」移除", "Remove from Continue Watching"),
+                systemImage: "xmark.circle"
+            ) {
+                onClearContinueWatching(card.galleryTitle)
+            }
+        }
+        if let onToggleBookmarked {
+            Button(
+                card.bookmarked ? uiText("移出待看清单", "Remove from Watchlist") : uiText("加入待看清单", "Add to Watchlist"),
+                systemImage: card.bookmarked ? "bookmark.slash" : "bookmark"
+            ) {
+                onToggleBookmarked(card.galleryTitle, !card.bookmarked)
+            }
+        }
+        if let onToggleFavorited {
+            Button(
+                card.favorited ? uiText("取消收藏", "Remove from Favorites") : uiText("加入我的收藏", "Add to Favorites"),
+                systemImage: card.favorited ? "star.slash" : "star"
+            ) {
+                onToggleFavorited(card.galleryTitle, !card.favorited)
+            }
+        }
+        Button(
+            uiText("加入合集 / 片单…", "Add to Collection / Playlist…"),
+            systemImage: "text.badge.plus"
+        ) {
+            curatingTitle = card.galleryTitle
         }
     }
 
@@ -794,15 +1103,55 @@ public struct PosterWallView: View {
         }
         #if os(tvOS)
         return button.buttonStyle(.card)
+            .contextMenu { tileContextMenu(for: card) }
         #else
         return button.buttonStyle(.plain)
-            .contextMenu {
-                Button(uiText("查看详情", "Details"), action: card.select)
-                if let quickPlay = card.quickPlay {
-                    Button(uiText("继续播放", "Play"), action: quickPlay)
+            .contextMenu { tileContextMenu(for: card) }
+        #endif
+    }
+
+    @ViewBuilder private func collectionsShelf(_ collections: [CollectionGroup]) -> some View {
+        if !collections.isEmpty {
+            #if os(tvOS)
+            let cardW: CGFloat = 380
+            let cardH: CGFloat = 200
+            #else
+            let cardW: CGFloat = 236
+            let cardH: CGFloat = 122
+            #endif
+            VStack(alignment: .leading, spacing: 12) {
+                PagedShelf(ids: collections.map { "col#\($0.id)" }, cardWidth: cardW, label: uiText("系列合集", "Collections")) {
+                    Text(uiText("系列合集", "Collections")).font(.title3.bold())
+                } content: {
+                    ForEach(collections) { col in
+                        let selected = activeCollectionId == col.id
+                        let colButton = ShelfButton(action: { activeCollectionId = selected ? nil : col.id }) {
+                            Color.black.frame(width: cardW, height: cardH)
+                                .overlay { LocalPosterImage(fileURL: col.cover, maxPixelSize: 600) }
+                                .overlay(LinearGradient(colors: [.black.opacity(0.15), .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+                                .overlay(alignment: .bottomLeading) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(col.name).font(.headline.bold()).lineLimit(1)
+                                        Text(uiText("\(col.cards.count) 部影片", "\(col.cards.count) Movies"))
+                                            .font(.caption).foregroundStyle(.white.opacity(0.8))
+                                    }
+                                    .padding(10)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .overlay { RoundedRectangle(cornerRadius: 12).stroke(selected ? Color.orbirayAccent : .white.opacity(0.14), lineWidth: selected ? 3 : 1) }
+                        }
+                        #if os(tvOS)
+                        colButton.buttonStyle(.card).id("col#\(col.id)")
+                        #else
+                        colButton.buttonStyle(.plain).id("col#\(col.id)")
+                        #endif
+                    }
+                }
+                if let activeId = activeCollectionId, let col = collections.first(where: { $0.id == activeId }) {
+                    shelf(col.name, col.cards)
                 }
             }
-        #endif
+        }
     }
 
     @ViewBuilder private func categories(_ cards: [Card]) -> some View {
@@ -817,21 +1166,33 @@ public struct PosterWallView: View {
         }()
         let names = firstByGenre.keys.sorted()
         let colors: [Color] = [.purple, .orange, .teal, .indigo, .pink, .blue]
+        #if os(tvOS)
+        let cardW: CGFloat = 380
+        let cardH: CGFloat = 200
+        #else
+        let cardW: CGFloat = 220
+        let cardH: CGFloat = 112
+        #endif
         if !names.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
-                PagedShelf(ids: names, cardWidth: 220, label: uiText("影视类型")) {
+                PagedShelf(ids: names, cardWidth: cardW, label: uiText("影视类型")) {
                     Text(uiText("影视类型")).font(.title3.bold())
                 } content: {
                     ForEach(Array(names.enumerated()), id: \.element) { index, name in
                         let sample = firstByGenre[name]
-                        ShelfButton(action: { genre = genre == name ? nil : name }) {
-                            Color.black.frame(width: 220, height: 112)
+                        let btn = ShelfButton(action: { genre = genre == name ? nil : name }) {
+                            Color.black.frame(width: cardW, height: cardH)
                                 .overlay { LocalPosterImage(fileURL: sample?.wide ?? sample?.poster, maxPixelSize: 560) }
                                 .overlay(colors[index % colors.count].opacity(0.58))
                                 .overlay { Text(name).font(.title2.bold()).shadow(radius: 4) }
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                                 .overlay { RoundedRectangle(cornerRadius: 10).stroke(genre == name ? Color.orbirayAccent : .clear, lineWidth: 3) }
-                        }.buttonStyle(.plain).id(name)
+                        }
+                        #if os(tvOS)
+                        btn.buttonStyle(.card).id(name)
+                        #else
+                        btn.buttonStyle(.plain).id(name)
+                        #endif
                     }
                 }
                 if let genre { shelf(genre, cards.filter { $0.genres.contains(genre) }) }
@@ -984,7 +1345,9 @@ public struct MediaDetailView: View {
                                 .padding(12)
                                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
+                            #if !os(tvOS)
                             .buttonStyle(.plain)
+                            #endif
                             .disabled(!ep.isSourceBoundLocally || ep.localURL == nil)
                         }
                     }

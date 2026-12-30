@@ -343,9 +343,14 @@ public enum CloudSyncMerger {
         var mergedFlags = local.titleFlags
         for (k, r) in remote.titleFlags {
             if let l = mergedFlags[k] {
-                if r.updated > l.updated {
-                    mergedFlags[k] = r
+                var chosen = r.updated > l.updated ? r : l
+                // continueWatchingDismissedAt 作为单调隐藏水位线独立取较大值，避免另一设备收藏/待看覆盖掉隐藏状态（任何更新的播放记录都会自然超越该水位线重新浮出）。
+                if let ld = l.continueWatchingDismissedAt, let rd = r.continueWatchingDismissedAt {
+                    chosen.continueWatchingDismissedAt = max(ld, rd)
+                } else {
+                    chosen.continueWatchingDismissedAt = l.continueWatchingDismissedAt ?? r.continueWatchingDismissedAt
                 }
+                mergedFlags[k] = chosen
             } else {
                 mergedFlags[k] = r
             }

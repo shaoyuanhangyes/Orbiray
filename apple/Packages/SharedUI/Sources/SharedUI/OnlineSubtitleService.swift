@@ -222,6 +222,7 @@ public actor OnlineSubtitleService {
             var fileReq = URLRequest(url: downloadURL)
             fileReq.setValue("Orbiray v1.0", forHTTPHeaderField: "User-Agent")
             let (byteStream, fileResp) = try await session.bytes(for: fileReq)
+            defer { byteStream.task.cancel() }
             fileHTTP = fileResp as? HTTPURLResponse
             let fileCode = fileHTTP?.statusCode ?? 0
             guard (200...299).contains(fileCode) else {
@@ -268,6 +269,53 @@ public actor OnlineSubtitleService {
         let destination = folder.appendingPathComponent(safeFileName)
         try fileData.write(to: destination, options: .atomic)
         return destination
+    }
+
+    public nonisolated func cachedSubtitles(for mediaKey: String) -> [URL] {
+        let safeHash = SHA256.hash(data: Data(mediaKey.utf8)).map { String(format: "%02x", $0) }.joined()
+        let folder = cacheDirectory.appendingPathComponent(safeHash, isDirectory: true)
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        let allowed: Set<String> = ["srt", "ass", "ssa", "vtt", "sub", "smi", "sami", "idx", "sup"]
+        return files
+            .filter { allowed.contains($0.pathExtension.lowercased()) }
+            .sorted { lhs, rhs in
+                let dl = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let dr = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return dl > dr
+            }
+    }
+
+    public nonisolated func cacheStats() async -> (fileCount: Int, totalBytes: UInt64) {
+        let root = cacheDirectory
+        return await Task.detached(priority: .utility) {
+            Self.computeCacheStatsSync(at: root)
+        }.value
+    }
+
+    private nonisolated static func computeCacheStatsSync(at root: URL) -> (fileCount: Int, totalBytes: UInt64) {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else {
+            return (0, 0)
+        }
+        var count = 0
+        var bytes: UInt64 = 0
+        for case let url as URL in enumerator {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            count += 1
+            bytes += UInt64(max(0, vals.fileSize ?? 0))
+        }
+        return (count, bytes)
+    }
+
+    public func clearCache() {
+        try? FileManager.default.removeItem(at: cacheDirectory)
     }
 
     public static let maxSubtitleBytes = 10 * 1024 * 1024
@@ -327,8 +375,10 @@ public actor OnlineSubtitleService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let allowedExts: Set<String> = ["srt", "ass", "ssa", "vtt", "sub", "smi", "sami"]
         let ext = (base as NSString).pathExtension.lowercased()
-        let stem = (base as NSString).deletingPathExtension
-        let safeStem = stem.isEmpty ? "sub-\(fileId)-\(language)" : String(stem.prefix(96))
+        let rawStem = (base as NSString).deletingPathExtension
+        let strippedStem = String(rawStem.drop(while: { $0 == "." || $0.isWhitespace }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeStem = strippedStem.isEmpty ? "sub-\(fileId)-\(language)" : String(strippedStem.prefix(96))
         let safeExt = allowedExts.contains(ext) ? ext : "srt"
         return "\(safeStem).\(fileId).\(safeExt)"
     }
@@ -360,14 +410,26 @@ public actor OnlineSubtitleService {
             let s = feature?["season_number"] as? Int
             let e = feature?["episode_number"] as? Int
 
-            // 1. 明确标注了不同季或不同集号的字幕直接过滤（检查 feature_details 及文件名/release 中显式季集）。
+            // 1. 明确标注了不同季或不同集号的字幕直接过滤（仅在文件名/release 含显式季标识时校验季号，避免将第 2+ 季仅写集号的字幕误判为第 1 季过滤）。
             if let targetSeason, targetSeason > 0, let s, s != targetSeason { continue }
             if let targetEpisode, targetEpisode > 0, let e, e != targetEpisode { continue }
             if targetSeason != nil || targetEpisode != nil {
-                let parsedSE = VideoFilenameMetadataParser.extractSeasonEpisode(from: release)
-                    ?? VideoFilenameMetadataParser.extractSeasonEpisode(from: fileName)
-                if let parsedSE {
-                    if let targetSeason, targetSeason > 0, parsedSE.season != targetSeason { continue }
+                let sourceText: String?
+                let parsedSE: (season: Int, episode: Int)?
+                if let rSE = VideoFilenameMetadataParser.extractSeasonEpisode(from: release) {
+                    sourceText = release
+                    parsedSE = rSE
+                } else if let fSE = VideoFilenameMetadataParser.extractSeasonEpisode(from: fileName) {
+                    sourceText = fileName
+                    parsedSE = fSE
+                } else {
+                    sourceText = nil
+                    parsedSE = nil
+                }
+                if let parsedSE, let sourceText {
+                    let hasExplicitSeason = TMDBMetadataCacheService.explicitSeason(in: sourceText) != nil
+                        || sourceText.range(of: #"(?i)\b\d{1,2}x\d{1,3}\b"#, options: .regularExpression) != nil
+                    if hasExplicitSeason, let targetSeason, targetSeason > 0, parsedSE.season != targetSeason { continue }
                     if let targetEpisode, targetEpisode > 0, parsedSE.episode != targetEpisode { continue }
                 }
             }
@@ -418,6 +480,7 @@ public struct OnlineSubtitleSearchSheet: View {
 
     @State private var queryText: String
     @State private var languageChoice: String = "zh-cn,zh-tw,en"
+    @State private var excludeHI = false
     @State private var isSearching = false
     @State private var downloadingId: String?
     @State private var results: [OnlineSubtitleResult] = []
@@ -446,6 +509,10 @@ public struct OnlineSubtitleSearchSheet: View {
         languageChoice == "all" ? [] : languageChoice.split(separator: ",").map(String.init)
     }
 
+    private var displayedResults: [OnlineSubtitleResult] {
+        excludeHI ? results.filter { !$0.hearingImpaired } : results
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
@@ -454,8 +521,12 @@ public struct OnlineSubtitleSearchSheet: View {
                         .onSubmit { triggerSearch() }
                     Picker(uiText("语言", "Language"), selection: $languageChoice) {
                         Text(uiText("中/英", "ZH/EN")).tag("zh-cn,zh-tw,en")
-                        Text(uiText("仅中文", "Chinese")).tag("zh-cn,zh-tw")
+                        Text(uiText("简体中文", "ZH-Hans")).tag("zh-cn")
+                        Text(uiText("繁体中文", "ZH-Hant")).tag("zh-tw")
                         Text(uiText("仅英文", "English")).tag("en")
+                        Text(uiText("日语", "Japanese")).tag("ja")
+                        Text(uiText("韩语", "Korean")).tag("ko")
+                        Text(uiText("法/德/西", "FR/DE/ES")).tag("fr,de,es")
                         Text(uiText("全部语言", "All")).tag("all")
                     }
                     .labelsHidden()
@@ -465,15 +536,18 @@ public struct OnlineSubtitleSearchSheet: View {
                 }
                 .padding(.horizontal)
 
-                if let season, let episode, season > 0, episode > 0 {
-                    HStack {
+                HStack(spacing: 12) {
+                    if let season, let episode, season > 0, episode > 0 {
                         Text(uiText("自动匹配：第 \(season) 季 · 第 \(episode) 集", "Matching: S\(String(format: "%02d", season))E\(String(format: "%02d", episode))"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Spacer()
                     }
-                    .padding(.horizontal)
+                    Spacer()
+                    Toggle(uiText("过滤听障 (HI)", "Exclude HI"), isOn: $excludeHI)
+                        .font(.caption)
+                        .fixedSize()
                 }
+                .padding(.horizontal)
 
                 if let statusMessage, !statusMessage.isEmpty {
                     Text(statusMessage)
@@ -487,13 +561,15 @@ public struct OnlineSubtitleSearchSheet: View {
                     Spacer()
                     ProgressView(uiText("正在搜索在线字幕…", "Searching online subtitles…"))
                     Spacer()
-                } else if results.isEmpty {
+                } else if displayedResults.isEmpty {
                     Spacer()
-                    Text(uiText("暂无搜索结果", "No results yet"))
-                        .foregroundStyle(.secondary)
+                    if statusMessage == nil {
+                        Text(uiText("暂无搜索结果", "No results yet"))
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                 } else {
-                    List(results) { item in
+                    List(displayedResults) { item in
                         Button {
                             guard downloadingId == nil else { return }
                             downloadingId = item.id
@@ -521,6 +597,14 @@ public struct OnlineSubtitleSearchSheet: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(.secondary.opacity(0.22), in: Capsule())
+                                        if item.hearingImpaired {
+                                            Text("HI")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(.orange.opacity(0.22), in: Capsule())
+                                                .foregroundStyle(.orange)
+                                        }
                                         if let s = item.season, let e = item.episode {
                                             Text(String(format: "S%02dE%02d", s, e))
                                                 .font(.caption2)
@@ -549,6 +633,11 @@ public struct OnlineSubtitleSearchSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(uiText("关闭", "Close"), action: onClose)
+                }
+            }
+            .onChange(of: languageChoice) { _, _ in
+                if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    triggerSearch()
                 }
             }
         }

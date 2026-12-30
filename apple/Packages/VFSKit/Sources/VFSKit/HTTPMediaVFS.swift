@@ -52,8 +52,15 @@ public actor HTTPMediaVFS: VFSFileSystem {
         for part in segments {
             url.appendPathComponent(part, isDirectory: false)
         }
-        if isDirectory, !url.absoluteString.hasSuffix("/") {
-            url = URL(string: url.absoluteString + "/") ?? url
+        if isDirectory {
+            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                if !comps.path.hasSuffix("/") {
+                    comps.path += "/"
+                }
+                if let resolved = comps.url {
+                    url = resolved
+                }
+            }
         }
         return url
     }
@@ -87,7 +94,8 @@ public actor HTTPMediaVFS: VFSFileSystem {
             req.setValue(v, forHTTPHeaderField: k)
         }
 
-        let (data, response) = try await session.data(for: req)
+        // 流式读取响应头：若无后缀端点直接返回 video/* / mpegurl，立即结束连接并返回单条可播项，绝不将数 GB 视频全量读入 RAM。
+        let (bytes, response) = try await session.bytes(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw VFSError.connectionFailed("Invalid HTTP response")
         }
@@ -102,17 +110,32 @@ public actor HTTPMediaVFS: VFSFileSystem {
         }
 
         let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        if contentType.contains("mpegurl") || contentType.hasPrefix("video/") {
-            let name = dirURL.lastPathComponent.isEmpty ? "stream" : dirURL.lastPathComponent
+        let contentLength = http.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) ?? 0
+        if contentType.contains("mpegurl")
+            || contentType.hasPrefix("video/")
+            || contentType.hasPrefix("audio/")
+            || contentType.contains("application/octet-stream") {
+            let candidateName = dirURL.lastPathComponent
+            let name = (candidateName.isEmpty || candidateName == "/") ? "stream" : candidateName
             return [
                 VFSEntry(
                     name: name,
                     relativePath: normalizedDir,
                     isDirectory: false,
-                    size: UInt64(data.count),
+                    size: contentLength,
                     contentType: contentType
                 )
             ]
+        }
+
+        // HTML 目录索引限流读取（上限 4 MiB），防止恶意/误配大文件引发 OOM
+        let maxHTMLBytes = 4 * 1024 * 1024
+        var data = Data()
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count >= maxHTMLBytes {
+                break
+            }
         }
 
         guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
@@ -200,17 +223,74 @@ public actor HTTPMediaVFS: VFSFileSystem {
         guard let http = response as? HTTPURLResponse else {
             throw VFSError.connectionFailed("Invalid HTTP HEAD response")
         }
-        guard (200...299).contains(http.statusCode) else {
-            if http.statusCode == 401 || http.statusCode == 403 {
-                throw VFSError.permissionDenied("HTTP 认证失败（HTTP \(http.statusCode)）")
-            }
-            if http.statusCode == 404 {
-                throw VFSError.notFound(url.lastPathComponent)
-            }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw VFSError.permissionDenied("HTTP 认证失败（HTTP \(http.statusCode)）")
+        }
+        if http.statusCode == 404 {
+            throw VFSError.notFound(url.lastPathComponent)
+        }
+        let headAllowed = (200...299).contains(http.statusCode)
+        if !headAllowed && http.statusCode != 405 && http.statusCode != 501 {
             throw VFSError.connectionFailed("HTTP HEAD failed (HTTP \(http.statusCode))")
         }
-        let size = http.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) ?? 0
-        return (size, http.value(forHTTPHeaderField: "Content-Type"))
+        var size = headAllowed ? (http.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) ?? 0) : 0
+        var contentType = headAllowed ? http.value(forHTTPHeaderField: "Content-Type") : nil
+        if size == 0 {
+            // 使用 bytes(for:) 仅读取响应头后立即 cancel，杜绝服务端忽略 Range 返回 200 全文导致整部视频读进内存 OOM。
+            var rangeReq = URLRequest(url: url)
+            rangeReq.httpMethod = "GET"
+            rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            for (k, v) in headers { rangeReq.setValue(v, forHTTPHeaderField: k) }
+            do {
+                let (bytes, rangeResp) = try await session.bytes(for: rangeReq)
+                defer { bytes.task.cancel() }
+                guard let rangeHTTP = rangeResp as? HTTPURLResponse else {
+                    if !headAllowed {
+                        throw VFSError.connectionFailed("Invalid HTTP Range response")
+                    }
+                    return (size, contentType)
+                }
+                let code = rangeHTTP.statusCode
+                if code == 401 || code == 403 {
+                    throw VFSError.permissionDenied("HTTP 认证失败（HTTP \(code)）")
+                }
+                if code == 404 {
+                    throw VFSError.notFound(url.lastPathComponent)
+                }
+                if code == 206 || code == 416 {
+                    if contentType == nil {
+                        contentType = rangeHTTP.value(forHTTPHeaderField: "Content-Type")
+                    }
+                    if let cr = rangeHTTP.value(forHTTPHeaderField: "Content-Range"),
+                       cr.lowercased().hasPrefix("bytes "),
+                       let slash = cr.lastIndex(of: "/") {
+                        let tail = cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+                        if tail != "*", let total = UInt64(tail) {
+                            size = total
+                        }
+                    }
+                } else if code == 200 {
+                    if contentType == nil {
+                        contentType = rangeHTTP.value(forHTTPHeaderField: "Content-Type")
+                    }
+                    if let cl = rangeHTTP.value(forHTTPHeaderField: "Content-Length").flatMap(UInt64.init) {
+                        size = cl
+                    }
+                } else if !headAllowed {
+                    throw VFSError.connectionFailed("HTTP Range probe failed (HTTP \(code))")
+                }
+            } catch let error as CancellationError {
+                throw error
+            } catch let error as VFSError {
+                throw error
+            } catch {
+                try Task.checkCancellation()
+                if !headAllowed {
+                    throw VFSError.connectionFailed(error.localizedDescription)
+                }
+            }
+        }
+        return (size, contentType)
     }
 
     private static func looksLikePlayableFile(_ path: String) -> Bool {
