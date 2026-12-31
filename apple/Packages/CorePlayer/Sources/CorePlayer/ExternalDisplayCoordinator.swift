@@ -29,6 +29,7 @@ public final class ExternalDisplayCoordinator: ObservableObject {
     }
 
     private weak var activeController: PlayerSessionController?
+    private var pipStateCancellable: AnyCancellable?
     #if os(iOS)
     private var externalWindow: UIWindow?
     private nonisolated(unsafe) var sceneConnectObserver: NSObjectProtocol?
@@ -49,12 +50,18 @@ public final class ExternalDisplayCoordinator: ObservableObject {
 
     public func attach(controller: PlayerSessionController) {
         activeController = controller
+        pipStateCancellable = controller.$isPictureInPictureActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncActivePresentation()
+            }
         refreshConnectedExternalDisplays()
         syncActivePresentation()
     }
 
     public func detach(controller: PlayerSessionController) {
         guard activeController === controller || activeController == nil else { return }
+        pipStateCancellable = nil
         activeController = nil
         tearDownExternalWindow()
     }

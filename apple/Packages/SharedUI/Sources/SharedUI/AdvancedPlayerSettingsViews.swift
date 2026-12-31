@@ -280,7 +280,7 @@ private struct KeyChordRecorderField: NSViewRepresentable {
             NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
             let str = NSAttributedString(
                 string: uiText("请按下快捷键…", "Press shortcut…"),
-                attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 11, weight: .medium)]
+                attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 11, weight: .medium)]
             )
             let size = str.size()
             str.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
@@ -786,7 +786,7 @@ struct PlaybackControlAndWindowSettingsView: View {
                     range: 60...1800,
                     step: 30
                 )
-                Toggle(uiText("快进快退优先关键帧（更快起画；关闭则精确到帧）", "Prefer Keyframe Seek (Faster; Off = Frame-Exact)"), isOn: $seekPrefs.preferKeyframeSeek)
+                Toggle(uiText("大幅跳转（>20s）优先关键帧（更快起画；短步长始终精确）", "Prefer Keyframe Seek for Large Jumps (>20s)"), isOn: $seekPrefs.preferKeyframeSeek)
                 #if os(macOS)
                 Picker(uiText("快捷键倍速微调步进", "Speed Step"), selection: $seekPrefs.speedStep) {
                     Text("0.1x").tag(Float(0.1))
@@ -898,6 +898,11 @@ struct PlaybackControlAndWindowSettingsView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(uiText("跳转、跳过规则与窗口控制", "Playback & Window Controls"))
+        .onAppear {
+            seekPrefs = SeekStepPreferences.load()
+            windowPrefs = DesktopWindowPreferences.load()
+            osdPrefs = StatusOSDOverlayPreferences.load()
+        }
         .onChange(of: seekPrefs) { _, v in v.save() }
         .onChange(of: windowPrefs) { _, v in v.save() }
         .onChange(of: osdPrefs) { _, v in v.save() }

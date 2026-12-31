@@ -40,8 +40,12 @@ public struct CastAndAirPlaySheet: View {
                             .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        UniversalAirPlayPicker()
-                            .frame(width: 36, height: 36)
+                        UniversalAirPlayPicker(
+                            player: controller.activeBackendType == .avPlayer
+                                ? (controller.avBackend.displayLayer?.player ?? controller.avBackend.avPlayer)
+                                : nil
+                        )
+                        .frame(width: 36, height: 36)
                     }
 
                     if controller.activeBackendType == .mpv {
@@ -146,7 +150,7 @@ public struct CastAndAirPlaySheet: View {
 
                     if dlna.activeDevice != nil {
                         HStack(spacing: 14) {
-                            Button { Task { await dlna.seek(to: max(0, controller.currentTime - 15)) } } label: {
+                            Button { Task { await dlna.seekBy(delta: -15) } } label: {
                                 Label("-15s", systemImage: "gobackward.15")
                             }
                             Button { Task { await dlna.play() } } label: {
@@ -155,7 +159,7 @@ public struct CastAndAirPlaySheet: View {
                             Button { Task { await dlna.pause() } } label: {
                                 Label(uiText("暂停", "Pause"), systemImage: "pause.fill")
                             }
-                            Button { Task { await dlna.seek(to: controller.currentTime + 15) } } label: {
+                            Button { Task { await dlna.seekBy(delta: 15) } } label: {
                                 Label("+15s", systemImage: "goforward.15")
                             }
                         }
@@ -193,6 +197,7 @@ public struct CastAndAirPlaySheet: View {
 
 #if os(iOS)
 private struct UniversalAirPlayPicker: UIViewRepresentable {
+    let player: AVPlayer?
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.tintColor = .label
@@ -204,12 +209,18 @@ private struct UniversalAirPlayPicker: UIViewRepresentable {
 }
 #elseif os(macOS)
 private struct UniversalAirPlayPicker: NSViewRepresentable {
+    let player: AVPlayer?
     func makeNSView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
+        picker.player = player
         picker.isRoutePickerButtonBordered = false
         return picker
     }
-    func updateNSView(_ nsView: AVRoutePickerView, context: Context) {}
+    func updateNSView(_ nsView: AVRoutePickerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+    }
 }
 #endif
 #endif

@@ -2509,4 +2509,52 @@ extension SharedUITests {
             filter.matches(item4K, watching: [:], unwatchedCounts: [:], watchedTitleIDs: ["t1"], watchedCardIDs: ["t1"])
         )
     }
+
+    func testNumberPrefixedAndYearInTitleMoviesDoNotMisclassifyAsEpisodes() {
+        let movieCases: [(name: String, expectedTitle: String)] = [
+            ("300.2006.2160p.BluRay.mkv", "300"),
+            ("12.Angry.Men.1957.1080p.mkv", "12 Angry Men"),
+            ("28.Days.Later.2002.1080p.mkv", "28 Days Later"),
+            ("007.Skyfall.2012.2160p.mkv", "007 Skyfall"),
+            ("1408.2007.1080p.mkv", "1408"),
+            ("Blade.Runner.2049.2017.2160p.HDR.mkv", "Blade Runner 2049"),
+            ("Wonder.Woman.1984.2020.2160p.mkv", "Wonder Woman 1984"),
+            ("1917.2019.2160p.mkv", "1917"),
+            ("2001.A.Space.Odyssey.1968.2160p.mkv", "2001 A Space Odyssey"),
+            ("2012.2009.1080p.mkv", "2012")
+        ]
+        for (name, expectedTitle) in movieCases {
+            let entry = VFSEntry(name: name, relativePath: "Movies/\(name)", isDirectory: false, size: 1024)
+            XCTAssertNil(VideoFilenameMetadataParser.extractSeasonEpisode(from: entry), "Movie misclassified as episode: \(name)")
+            let q = TMDBMetadataCacheService.extractSearchQuery(from: VideoFilenameMetadataParser.metadataFilename(for: entry))
+            XCTAssertFalse(q.isTV, "Movie query unexpectedly marked isTV: \(name)")
+            XCTAssertEqual(q.title, expectedTitle, "Unexpected extracted movie title for \(name)")
+        }
+
+        // 真正以数字开头的剧集文件仍必须被正确识别为单集
+        let realEp1 = VFSEntry(name: "01.mkv", relativePath: "Show/01.mkv", isDirectory: false, size: 1024)
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: realEp1)?.episode, 1)
+        let realEp2 = VFSEntry(name: "05集.mkv", relativePath: "Show/05集.mkv", isDirectory: false, size: 1024)
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: realEp2)?.episode, 5)
+        let realEp3 = VFSEntry(name: "01.Pilot.2015.mkv", relativePath: "Show/Season 2/01.Pilot.2015.mkv", isDirectory: false, size: 1024)
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: realEp3)?.season, 2)
+        XCTAssertEqual(VideoFilenameMetadataParser.extractSeasonEpisode(from: realEp3)?.episode, 1)
+    }
+
+    func testAutoDetailPrimaryVideoRecognizesSingleMovieMultiVersionFolder() {
+        let entries = [
+            VFSEntry(name: "Dune.2021.2160p.DV.mkv", relativePath: "Dune/Dune.2021.2160p.DV.mkv", isDirectory: false, size: 40_000_000_000),
+            VFSEntry(name: "Dune.2021.1080p.mkv", relativePath: "Dune/Dune.2021.1080p.mkv", isDirectory: false, size: 12_000_000_000),
+            VFSEntry(name: "Dune.2021.zh.srt", relativePath: "Dune/Dune.2021.zh.srt", isDirectory: false, size: 80_000)
+        ]
+        let primary = FolderPosterGridHelper.autoDetailPrimaryVideo(in: entries)
+        XCTAssertEqual(primary?.name, "Dune.2021.2160p.DV.mkv")
+
+        // 包含两部不同电影的合集文件夹仍应返回 nil
+        let collectionEntries = [
+            VFSEntry(name: "Dune.2021.2160p.mkv", relativePath: "SciFi/Dune.2021.2160p.mkv", isDirectory: false, size: 40_000_000_000),
+            VFSEntry(name: "Arrival.2016.2160p.mkv", relativePath: "SciFi/Arrival.2016.2160p.mkv", isDirectory: false, size: 30_000_000_000)
+        ]
+        XCTAssertNil(FolderPosterGridHelper.autoDetailPrimaryVideo(in: collectionEntries))
+    }
 }

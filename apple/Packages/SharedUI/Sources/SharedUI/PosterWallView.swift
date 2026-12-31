@@ -805,15 +805,21 @@ public struct PosterWallView: View {
                     let favorites = orderedAll.filter(\.favorited)
                     let collections = buildCollections(from: orderedAll)
                     let mergedWatching = seasonWatching.merging(watching) { a, _ in a }
+                    let continueShowsRecentFallback = ongoing.isEmpty
+                        && homeStore.isSectionVisible(.continueWatching)
+                        && homeStore.config.continueWatchingScope == .watchingAndRecent
+                        && !recentlyAdded.isEmpty
                     ForEach(homeStore.config.orderedSections) { homeSection in
                         if homeStore.isSectionVisible(homeSection) {
                             switch homeSection {
                             case .continueWatching:
-                                let useWide = homeStore.config.continueWatchingStyle != .poster
+                                let cwStyle = homeStore.config.continueWatchingStyle
+                                let useWide = cwStyle != .poster
+                                let isCompact = cwStyle == .compact
                                 if !ongoing.isEmpty {
-                                    shelf(uiText("继续观看"), ongoing, wide: useWide)
+                                    shelf(uiText("继续观看"), ongoing, wide: useWide, compact: isCompact, shelfKey: "continueWatching")
                                 } else if homeStore.config.continueWatchingScope == .watchingAndRecent && !recentlyAdded.isEmpty {
-                                    shelf(uiText("最近添加", "Recently Added"), recentlyAdded, wide: useWide)
+                                    shelf(uiText("最近添加", "Recently Added"), recentlyAdded, wide: useWide, compact: isCompact, shelfKey: "continueWatchingRecent")
                                 }
                             case .libraryShortcuts:
                                 EmptyView()
@@ -829,7 +835,7 @@ public struct PosterWallView: View {
                                     )
                                     let matchedCards = sortedCards(unique(matchedDisplay.map { seasonCard($0) }))
                                     if !matchedCards.isEmpty {
-                                        shelf(shortcut.name, matchedCards)
+                                        shelf(shortcut.name, matchedCards, shelfKey: "shortcut.\(shortcut.id)")
                                     }
                                 }
                             case .customPlaylists:
@@ -837,11 +843,13 @@ public struct PosterWallView: View {
                                     let byTitle = Dictionary(grouping: orderedAll, by: { $0.galleryTitle.id })
                                     let plCards = pl.titleIDs.flatMap { byTitle[$0] ?? [] }
                                     if !plCards.isEmpty {
-                                        shelf(pl.name, plCards)
+                                        shelf(pl.name, plCards, shelfKey: "playlist.\(pl.id)")
                                     }
                                 }
                             case .recentlyAdded:
-                                if !recentlyAdded.isEmpty { shelf(uiText("最近添加", "Recently Added"), recentlyAdded) }
+                                if !continueShowsRecentFallback && !recentlyAdded.isEmpty {
+                                    shelf(uiText("最近添加", "Recently Added"), recentlyAdded, shelfKey: "recentlyAdded")
+                                }
                             case .watchlist:
                                 if !watchlist.isEmpty { shelf(uiText("待看清单", "Watchlist"), watchlist) }
                             case .favorites:
@@ -957,27 +965,28 @@ public struct PosterWallView: View {
         return keyed.sorted { $0.rank < $1.rank }.map(\.card)
     }
 
-    @ViewBuilder private func shelf(_ title: String, _ cards: [Card], wide: Bool = false) -> some View {
+    @ViewBuilder private func shelf(_ title: String, _ cards: [Card], wide: Bool = false, compact: Bool = false, shelfKey: String? = nil) -> some View {
+        let key = shelfKey ?? title
         if !cards.isEmpty {
             #if os(tvOS)
-            let width: CGFloat = wide ? 460 : 230
+            let width: CGFloat = wide ? (compact ? 380 : 460) : 230
             let gridMin: CGFloat = 230
             let gridSpacing: CGFloat = 36
             #else
-            let width: CGFloat = wide ? 284 : 116
+            let width: CGFloat = wide ? (compact ? 236 : 284) : 116
             let gridMin: CGFloat = 110
             let gridSpacing: CGFloat = 18
             #endif
-            if expanded.contains(title) {
+            if expanded.contains(key) {
                 VStack(alignment: .leading, spacing: 12) {
-                    shelfHeader(title, count: cards.count)
+                    shelfHeader(title, key: key, count: cards.count)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: gridMin), spacing: gridSpacing)], spacing: gridSpacing + 4) {
                         ForEach(cards) { tile($0, wide: false) }
                     }
                 }
             } else {
                 PagedShelf(ids: cards.map(\.id), cardWidth: width, label: title) {
-                    shelfHeader(title, count: cards.count)
+                    shelfHeader(title, key: key, count: cards.count)
                 } content: {
                     ForEach(cards) { card in
                         tile(card, wide: wide).frame(width: width).id(card.id)
@@ -987,13 +996,13 @@ public struct PosterWallView: View {
         }
     }
 
-    private func shelfHeader(_ title: String, count: Int) -> some View {
+    private func shelfHeader(_ title: String, key: String, count: Int) -> some View {
         HStack {
             Text(title).font(.title3.bold())
             Spacer()
             if count > 1 {
-                let toggleBtn = Button(expanded.contains(title) ? uiText("收起") : uiText("查看全部")) {
-                    if expanded.contains(title) { expanded.remove(title) } else { expanded.insert(title) }
+                let toggleBtn = Button(expanded.contains(key) ? uiText("收起") : uiText("查看全部")) {
+                    if expanded.contains(key) { expanded.remove(key) } else { expanded.insert(key) }
                 }
                 #if os(tvOS)
                 toggleBtn

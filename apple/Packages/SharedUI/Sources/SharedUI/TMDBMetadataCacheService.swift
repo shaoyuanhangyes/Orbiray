@@ -602,8 +602,9 @@ public actor TMDBMetadataCacheService {
             let genres = (json["genres"] as? [[String: Any]])?.compactMap { $0["name"] as? String }
             if language == cover { posterPath = json["poster_path"] as? String }
             let targetPrefix = String(text.prefix(2)).lowercased()
-            var isUntranslatedFallback = (text != "original") && (origLang?.lowercased() != targetPrefix) && (trimmedTitle == origTitle)
-            if isUntranslatedFallback, let apiKey, !apiKey.isEmpty,
+            let titleMissingTranslation = (text != "original") && (origLang?.lowercased() != targetPrefix) && (trimmedTitle == origTitle)
+            let overviewMissing = (text != "original") && (resolvedOverview?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+            if (titleMissingTranslation || overviewMissing), let apiKey, !apiKey.isEmpty,
                let req = buildRequest(path: path + "/translations", queryItems: [], apiKey: apiKey),
                let tData = await searchData(req),
                let root = try? JSONSerialization.jsonObject(with: tData) as? [String: Any],
@@ -614,23 +615,28 @@ public actor TMDBMetadataCacheService {
                         (($0["iso_639_1"] as? String)?.lowercased() == targetPrefix) &&
                         (($0["iso_3166_1"] as? String)?.uppercased() == region)
                     }),
-                       let d = matched["data"] as? [String: Any],
-                       let candidateTitle = ((d["title"] ?? d["name"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !candidateTitle.isEmpty {
-                        trimmedTitle = candidateTitle
-                        if resolvedOverview == nil || resolvedOverview?.isEmpty == true {
-                            resolvedOverview = d["overview"] as? String
+                       let d = matched["data"] as? [String: Any] {
+                        let rawCandTitle = ((d["title"] ?? d["name"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let rawCandOverview = (d["overview"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let needsConvert = (text == "zh-CN" && (region == "HK" || region == "TW"))
+                        if titleMissingTranslation, let t = rawCandTitle, !t.isEmpty {
+                            trimmedTitle = needsConvert ? Self.toSimplifiedChinese(t) : t
                         }
-                        isUntranslatedFallback = (origLang?.lowercased() != targetPrefix) && (trimmedTitle == origTitle)
-                        break
+                        if (resolvedOverview?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false),
+                           let ov = rawCandOverview, !ov.isEmpty {
+                            resolvedOverview = needsConvert ? Self.toSimplifiedChinese(ov) : ov
+                        }
+                        if (!titleMissingTranslation || trimmedTitle != origTitle),
+                           !(resolvedOverview?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                            break
+                        }
                     }
                 }
             }
             copy = LocalText(title: trimmedTitle, overview: resolvedOverview, language: origLang ?? original, genres: genres)
-            if !isUntranslatedFallback {
-                if (try? JSONEncoder().encode(copy).write(to: variant(record, dir, text, "json"), options: .atomic)) != nil {
-                    invalidateGallerySnapshot()
-                }
+            // 已查过 TMDB details + translations 后统一落盘，防止数字片名（1917/2012/300/F1）或原生中文片名每次渲染死循环重查。
+            if (try? JSONEncoder().encode(copy).write(to: variant(record, dir, text, "json"), options: .atomic)) != nil {
+                invalidateGallerySnapshot()
             }
         }
         let seasonSpecificChineseOverview: Bool = {
@@ -1209,8 +1215,10 @@ public actor TMDBMetadataCacheService {
 
                     // 若需要额外按语言下载海报或缺失海报需触发自动修复，则回退完整 resolveMetadata 路径。
                     let needsOnlineLocalizedArt: Bool = {
-                        guard artLang != "auto", artLang != "zh-CN", artLang != "en-US",
-                              summary.tmdbId > 0, !trimmedKey.isEmpty else { return false }
+                        guard artLang != "auto", summary.tmdbId > 0, !trimmedKey.isEmpty else { return false }
+                        let allowFetch = (artLang != "en-US" && artLang != "zh-CN")
+                            || (artLang == "zh-CN" && summary.mediaType == "series")
+                        guard allowFetch else { return false }
                         let targetDir = matchedSeason.map { dir.appendingPathComponent("seasons/s\($0)", isDirectory: true) } ?? dir
                         return !FileManager.default.fileExists(atPath: galleryVariantURL(tmdbId: summary.tmdbId, targetDir, artLang, "jpg").path)
                     }()
@@ -1792,10 +1800,13 @@ public actor TMDBMetadataCacheService {
         invalidateDirectoryConsistency()
         invalidateGallerySnapshot()
         memoryCache[binding.key] = resolved
+        let finalMeta: VideoEntryDetailMetadata
         if binding.isTV && (folder == nil || binding.season != nil) {
-            return await applySeasonOverlay(base: resolved, cacheKey: binding.key, season: season, apiKey: apiKey)
+            finalMeta = await applySeasonOverlay(base: resolved, cacheKey: binding.key, season: season, apiKey: apiKey)
+        } else {
+            finalMeta = resolved
         }
-        return resolved
+        return await localized(finalMeta, key: binding.key, apiKey: apiKey)
     }
 
     private func loadBinding(_ binding: Binding, query: SearchQuery, season: Int, apiKey: String) async -> VideoEntryDetailMetadata? {
@@ -1831,7 +1842,12 @@ public actor TMDBMetadataCacheService {
     }
 
     private static let queryBracketRegex = try? NSRegularExpression(pattern: #"\[[^\]]*\]|\([^\)]*\)|【[^】]*】|\{[^\}]*\}"#)
-    private static let queryCutoffRegex = try? NSRegularExpression(pattern: #"(?i)(?:(?:^|[\s._-])(?:S\d{1,2}E\d{1,4}|S\d{1,2}|Season[ ._-]*\d{1,2}|第\s*\d+\s*[集话話季]|EP?\d{1,4}|(?:19|20)\d{2}|4320p|2160p|1080[pi]|720p|480p|4k|uhd|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|(?:8|10|12)bit|av1|dts[ .-]?hd|ddp\d*|hdr10\+?|hdr|dovi|dv|hevc|x265|h\.?265|x264|h\.?264|imax|atmos|truehd|dts|aac|flac|multi|director'?s[ ._-]*cut|extended[ ._-]*(?:cut|edition)|theatrical[ ._-]*(?:cut|edition)|final[ ._-]*cut|ultimate[ ._-]*(?:edition|cut)|special[ ._-]*edition|unrated|uncut|remastered|open[ ._-]*matte|cd\d{1,2}|disc[ ._-]?\d{1,2}|disk[ ._-]?\d{1,2})\b.*|(?:导演剪辑版|导剪版|加长版|院线版|公映版|终极剪辑版|终极版|未删减版|未分级版|黑白版|重制版).*)"#)
+    private static let queryCutoffRegex = try? NSRegularExpression(pattern: #"(?i)(?:(?:^|[\s._-])(?:S\d{1,2}E\d{1,4}|S\d{1,2}|Season[ ._-]*\d{1,2}|第\s*\d+\s*[集话話季]|EP?\d{1,4}|4320p|2160p|1080[pi]|720p|480p|4k|uhd|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|(?:8|10|12)bit|av1|dts[ .-]?hd|ddp\d*|hdr10\+?|hdr|dovi|dv|hevc|x265|h\.?265|x264|h\.?264|imax|atmos|truehd|dts|aac|flac|multi|director'?s[ ._-]*cut|extended[ ._-]*(?:cut|edition)|theatrical[ ._-]*(?:cut|edition)|final[ ._-]*cut|ultimate[ ._-]*(?:edition|cut)|special[ ._-]*edition|unrated|uncut|remastered|open[ ._-]*matte|cd\d{1,2}|disc[ ._-]?\d{1,2}|disk[ ._-]?\d{1,2})\b.*|(?:导演剪辑版|导剪版|加长版|院线版|公映版|终极剪辑版|终极版|未删减版|未分级版|黑白版|重制版).*)"#)
+    private static let queryReleaseYearRegex = try? NSRegularExpression(pattern: #"(?:^|[\s._-])((?:19|20)\d{2})(?=$|[\s._-])"#)
+
+    private static func toSimplifiedChinese(_ text: String) -> String {
+        text.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? text
+    }
 
     private static let knownMediaExtensions: Set<String> = VFSMimeType.videoExtensions.union([
         "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "sami", "nfo", "iso", "bdmv", "mpls"
@@ -1866,10 +1882,26 @@ public actor TMDBMetadataCacheService {
             let range = NSRange(working.startIndex..., in: working)
             working = bracketRegex.stringByReplacingMatches(in: working, range: range, withTemplate: " ")
         }
-        // 在年份、季集编号或常见压制规格词处截断，仅保留干净片名
+        // 在季集编号或常见压制规格词处截断
         if let cutoffRegex = queryCutoffRegex {
             let range = NSRange(working.startIndex..., in: working)
             working = cutoffRegex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
+        }
+        // 仅在最后一个合理发行年份且前面存在非空片名时截断，保护《Blade Runner 2049》《1917》《2001: A Space Odyssey》《Wonder Woman 1984》等含年份片名。
+        if let yearRegex = queryReleaseYearRegex {
+            let ns = working as NSString
+            let matches = yearRegex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+            let maxReleaseYear = Calendar.current.component(.year, from: Date()) + 2
+            if let cutMatch = matches.last(where: { m in
+                guard m.numberOfRanges >= 2, m.range.location > 0 else { return false }
+                let yr = Int(ns.substring(with: m.range(at: 1))) ?? 0
+                guard yr >= 1900 && yr <= maxReleaseYear else { return false }
+                let prefix = ns.substring(to: m.range.location)
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "._-")))
+                return !prefix.isEmpty
+            }) {
+                working = ns.substring(to: cutMatch.range.location)
+            }
         }
 
         let cleaned = working
@@ -2013,7 +2045,8 @@ public actor TMDBMetadataCacheService {
         if seedChinese && record.tmdbId > 0 {
             let zhJSON = variant(record, dir, "zh-CN", "json")
             if !FileManager.default.fileExists(atPath: zhJSON.path), !record.displayTitle.isEmpty {
-                let isUntranslatedFallback = record.originalTitle != nil && record.displayTitle == record.originalTitle
+                let hasChinese = record.displayTitle.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+                let isUntranslatedFallback = !hasChinese && record.originalTitle != nil && record.displayTitle == record.originalTitle
                 if !isUntranslatedFallback {
                     let copy = LocalText(title: record.displayTitle, overview: record.overview, language: nil, genres: record.genres)
                     do {
@@ -2151,7 +2184,7 @@ public actor TMDBMetadataCacheService {
         let episodeList: [VideoEpisodeMetadata] = (meta.videos ?? []).compactMap { v -> VideoEpisodeMetadata? in
             let s = v.season ?? 1
             let e = v.episode ?? v.number ?? 0
-            guard s > 0, e > 0 else { return nil }
+            guard s >= 0, e > 0 else { return nil }
             let rawTitle = (v.name?.isEmpty == false ? v.name : nil) ?? (v.title?.isEmpty == false ? v.title : nil) ?? "第 \(e) 集"
             return VideoEpisodeMetadata(
                 season: s,
@@ -2629,6 +2662,7 @@ public actor TMDBMetadataCacheService {
         let score = [best.title ?? best.name, best.original_title ?? best.original_name].compactMap { $0 }
             .map { Self.matchScore(queryTitle: title, queryYear: year, candidateTitle: $0,
                                   candidateYear: best.release_date ?? best.first_air_date) }.max() ?? 0
+        guard score >= 0 else { return nil }
         return (best.id, type, score)
     }
 
@@ -3648,7 +3682,11 @@ extension TMDBMetadataCacheService {
                    let d = match["data"] as? [String: Any],
                    let t = ((d["title"] ?? d["name"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !t.isEmpty {
-                    return (t, d["overview"] as? String)
+                    let needsConvert = (targetLang == "zh-CN" && (region == "HK" || region == "TW"))
+                    let finalT = needsConvert ? Self.toSimplifiedChinese(t) : t
+                    let rawOv = (d["overview"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let finalOv = rawOv.map { needsConvert ? Self.toSimplifiedChinese($0) : $0 }
+                    return (finalT, finalOv)
                 }
             }
             return nil
@@ -3690,21 +3728,19 @@ extension TMDBMetadataCacheService {
                 let fellBackToOriginal = (textLang != "original") &&
                     (origLang?.lowercased() != targetPrefix) &&
                     (title == nil || title?.isEmpty == true || title == origTitle)
+                let missingOverview = (textLang != "original") && (overview?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
 
-                if fellBackToOriginal, let regional = await fetchRegionalFallbackTitle(targetLang: effectiveTextLang) {
-                    title = regional.title
+                if (fellBackToOriginal || missingOverview), let regional = await fetchRegionalFallbackTitle(targetLang: effectiveTextLang) {
+                    if fellBackToOriginal {
+                        title = regional.title
+                    }
                     if overview == nil || overview?.isEmpty == true {
                         overview = regional.overview
                     }
                 }
 
-                // Do not persist an untranslated original fallback as a completed localized variant.
-                let shouldPersist = (title?.isEmpty == false) && (
-                    textLang == "original" || !(
-                        (origLang?.lowercased() != targetPrefix) && (title == origTitle)
-                    )
-                )
-                if shouldPersist, let title {
+                // 已查询完 TMDB details + translations 后统一持久化，避免数字片名/无译名影片每次启动重复拉取耗尽配额。
+                if let title, !title.isEmpty {
                     let copy = LocalText(title: title, overview: overview, language: origLang, genres: genres)
                     let encoded = try? JSONEncoder().encode(copy)
                     if let encoded {

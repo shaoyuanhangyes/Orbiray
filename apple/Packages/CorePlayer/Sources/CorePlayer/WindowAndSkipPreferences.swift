@@ -23,19 +23,29 @@ public struct SeekStepPreferences: Equatable, Sendable, Codable {
     public init() {}
 
     public static let persistenceKey = "Orbiray.seekStepPreferences.v1"
+    public static let legacySkipSecondsKey = "Orbiray.playback.skipSeconds"
 
     public static func load(defaults: UserDefaults = .standard) -> SeekStepPreferences {
-        guard let data = defaults.data(forKey: persistenceKey),
-              let decoded = try? JSONDecoder().decode(SeekStepPreferences.self, from: data) else {
-            return SeekStepPreferences()
+        if let data = defaults.data(forKey: persistenceKey),
+           let decoded = try? JSONDecoder().decode(SeekStepPreferences.self, from: data) {
+            return decoded.sanitized()
         }
-        return decoded.sanitized()
+        var fallback = SeekStepPreferences()
+        if defaults.object(forKey: legacySkipSecondsKey) != nil {
+            let legacy = defaults.integer(forKey: legacySkipSecondsKey)
+            if (1...60).contains(legacy) {
+                fallback.shortSeconds = Double(legacy)
+            }
+        }
+        return fallback.sanitized()
     }
 
     public func save(defaults: UserDefaults = .standard) {
-        if let data = try? JSONEncoder().encode(sanitized()) {
+        let clean = sanitized()
+        if let data = try? JSONEncoder().encode(clean) {
             defaults.set(data, forKey: Self.persistenceKey)
         }
+        defaults.set(Int(clean.shortSeconds.rounded()), forKey: Self.legacySkipSecondsKey)
     }
 
     public func sanitized() -> SeekStepPreferences {

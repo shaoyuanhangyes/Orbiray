@@ -129,6 +129,8 @@ public final class PlayerSessionController: ObservableObject {
     @Published public var subtitleBold: Bool = false
     @Published public var audioBoostPercent: Int = 100
     private var lastNonZeroVolume: Float = 0.8
+    private var pendingRelativeSeekTarget: Double?
+    private var pendingRelativeSeekUptime: TimeInterval = 0
     #if os(macOS)
     private nonisolated(unsafe) var sleepActivityToken: NSObjectProtocol?
     #else
@@ -386,6 +388,8 @@ public final class PlayerSessionController: ObservableObject {
     @discardableResult
     public func seekSubtitle(delta: Int) -> Bool {
         guard delta != 0 else { return false }
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
         if activeBackendType == .mpv, mpvBackend.seekSubtitle(delta: delta) {
             currentTime = mpvBackend.currentTime
             return true
@@ -511,6 +515,8 @@ public final class PlayerSessionController: ObservableObject {
     @discardableResult
     public func selectDiscTitle(index: Int) -> Bool {
         guard activeBackendType == .mpv, discTitles.indices.contains(index) else { return false }
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
         let ok = mpvBackend.selectDiscTitle(index: index)
         if ok {
             currentDiscTitleIndex = index
@@ -596,15 +602,18 @@ public final class PlayerSessionController: ObservableObject {
 
     public func setBluetoothAudioDelayOffset(_ offset: Double) {
         AudioRouteLatencyManager.shared.bluetoothDelayOffset = offset
-        applyEffectiveAudioDelay()
+        applyEffectiveAudioDelay(bluetoothOffsetOverride: offset)
     }
 
-    private func applyEffectiveAudioDelay() {
+    private func applyEffectiveAudioDelay(
+        isBluetoothOverride: Bool? = nil,
+        bluetoothOffsetOverride: Double? = nil
+    ) {
         let mgr = AudioRouteLatencyManager.shared
         let effective = BluetoothAudioDelaySettings.effectiveAudioDelay(
             baseDelay: userAudioDelay,
-            isBluetoothActive: mgr.isBluetoothOutputActive,
-            bluetoothOffset: mgr.bluetoothDelayOffset
+            isBluetoothActive: isBluetoothOverride ?? mgr.isBluetoothOutputActive,
+            bluetoothOffset: bluetoothOffsetOverride ?? mgr.bluetoothDelayOffset
         )
         if activeBackendType == .mpv {
             mpvBackend.setAudioDelay(effective)
@@ -624,9 +633,13 @@ public final class PlayerSessionController: ObservableObject {
     public func switchToNativeAirPlayRemuxIfPossible() async -> Bool {
         guard let mediaURL = currentMediaURL else { return false }
         if activeBackendType == .avPlayer { return true }
+        let capturedGen = playbackGeneration
         let resumePos = currentTime
         let wasPlaying = state.isPlaying
         let savedHeaders = currentHeaders
+        let savedVolume = volume
+        let savedMuted = isMuted
+        let savedRate = playbackRate
         let ext = (lastRoutingHints?.containerExtension ?? mediaURL.pathExtension).lowercased()
         let nativeContainers: Set<String> = ["mp4", "mov", "m4v", "m3u8"]
         let playbackURL: URL
@@ -634,10 +647,26 @@ public final class PlayerSessionController: ObservableObject {
         if nativeContainers.contains(ext) {
             playbackURL = mediaURL
         } else if let remux = await NativeDolbyRemuxSession.start(url: mediaURL, headers: savedHeaders, requireDolbyOrAtmos: false) {
+            guard playbackGeneration == capturedGen, !Task.isCancelled else {
+                remux.stop()
+                return false
+            }
             newRemux = remux
             playbackURL = remux.playlistURL
         } else {
             return false
+        }
+        guard playbackGeneration == capturedGen, !Task.isCancelled else {
+            newRemux?.stop()
+            return false
+        }
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
+        isRoutingInProgress = true
+        defer {
+            if playbackGeneration == capturedGen {
+                isRoutingInProgress = false
+            }
         }
         mpvBackend.pause()
         mpvBackend.stop()
@@ -648,17 +677,30 @@ public final class PlayerSessionController: ObservableObject {
         activeBackendType = .avPlayer
         do {
             try await avBackend.load(url: playbackURL, startPosition: resumePos, headers: newRemux == nil ? savedHeaders : nil)
+            guard playbackGeneration == capturedGen, !Task.isCancelled else {
+                newRemux?.stop()
+                return false
+            }
+            avBackend.setVolume(savedVolume)
+            avBackend.setMuted(savedMuted)
+            avBackend.setRate(savedRate)
             syncStateFromActivePlayer()
             syncTVDisplayCriteriaIfNeeded()
             if wasPlaying { play() }
             return true
         } catch {
             newRemux?.stop()
+            guard playbackGeneration == capturedGen else { return false }
             activeNativeRemuxSession = nil
             isUsingNativeDolbyRemux = false
             nativeDolbyRemuxProbe = nil
             activeBackendType = .mpv
             try? await mpvBackend.load(url: mediaURL, startPosition: resumePos, headers: savedHeaders, container: ext)
+            guard playbackGeneration == capturedGen else { return false }
+            mpvBackend.setVolume(savedVolume)
+            mpvBackend.setMuted(savedMuted)
+            mpvBackend.setRate(savedRate)
+            applyEffectiveAudioDelay()
             syncStateFromActivePlayer()
             if wasPlaying { play() }
             return false
@@ -769,6 +811,8 @@ public final class PlayerSessionController: ObservableObject {
 
     public func frameStep() {
         guard activeBackendType == .mpv else { return }
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
         if state.isPlaying { pause() }
         mpvBackend.frameStep()
         currentTime = mpvBackend.currentTime
@@ -776,6 +820,8 @@ public final class PlayerSessionController: ObservableObject {
 
     public func frameBackStep() {
         guard activeBackendType == .mpv else { return }
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
         if state.isPlaying { pause() }
         mpvBackend.frameBackStep()
         currentTime = mpvBackend.currentTime
@@ -1447,8 +1493,8 @@ public final class PlayerSessionController: ObservableObject {
         audioRouteCancellable = AudioRouteLatencyManager.shared.$isBluetoothOutputActive
             .combineLatest(AudioRouteLatencyManager.shared.$bluetoothDelayOffset)
             .dropFirst()
-            .sink { [weak self] _, _ in
-                self?.applyEffectiveAudioDelay()
+            .sink { [weak self] isBT, offset in
+                self?.applyEffectiveAudioDelay(isBluetoothOverride: isBT, bluetoothOffsetOverride: offset)
             }
     }
 
@@ -1499,6 +1545,8 @@ public final class PlayerSessionController: ObservableObject {
         // 先递增代次占位，避免并发 load(archive) 竞态导致旧解压覆盖新媒体。
         playbackGeneration &+= 1
         let loadGen = playbackGeneration
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
 
         // 若传入本地压缩包（.zip/.cbz/.rar/.7z），自动免手动解压至受控临时目录并附带同名外挂字幕。
         var url = inputURL
@@ -1683,11 +1731,36 @@ public final class PlayerSessionController: ObservableObject {
                 play()
             }
         } catch let primaryError {
-            if primaryError is CancellationError || Task.isCancelled { throw CancellationError() }
-            guard playbackGeneration == loadGen else { throw CancellationError() }
+            if primaryError is CancellationError || Task.isCancelled {
+                activeNativeRemuxSession?.stop()
+                activeNativeRemuxSession = nil
+                isUsingNativeDolbyRemux = false
+                nativeDolbyRemuxProbe = nil
+                throw CancellationError()
+            }
+            guard playbackGeneration == loadGen else {
+                activeNativeRemuxSession?.stop()
+                activeNativeRemuxSession = nil
+                isUsingNativeDolbyRemux = false
+                nativeDolbyRemuxProbe = nil
+                throw CancellationError()
+            }
+            let usedNativeRemux = (nativeRemuxSession != nil)
+            if usedNativeRemux {
+                activeNativeRemuxSession?.stop()
+                activeNativeRemuxSession = nil
+                isUsingNativeDolbyRemux = false
+                nativeDolbyRemuxProbe = nil
+            }
             if !url.isFileURL {
-                // Only an explicit native codec incompatibility warrants opening a second stream.
-                guard primary == .avPlayer, case PlayerError.unsupportedFeature = primaryError else {
+                let isUnsupported: Bool
+                if case PlayerError.unsupportedFeature = primaryError {
+                    isUnsupported = true
+                } else {
+                    isUnsupported = false
+                }
+                // Only an explicit native codec incompatibility or local remux failure warrants falling back to MPV.
+                guard primary == .avPlayer, (isUnsupported || usedNativeRemux) else {
                     backend(for: primary).stop()
                     state = .failed(primaryError.localizedDescription)
                     scheduleReconnectIfNeeded(
@@ -1784,18 +1857,46 @@ public final class PlayerSessionController: ObservableObject {
     }
 
     public func pause() {
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
         activePlayer.pause()
         syncStateFromActivePlayer()
     }
 
     public func seek(to seconds: Double, exact: Bool = false) {
+        guard seconds.isFinite else { return }
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
         activePlayer.seek(to: seconds, exact: exact)
         currentTime = activePlayer.currentTime
         onPlaybackEvent?("seek", ["time": currentTime])
     }
 
     public func seekBy(delta seconds: Double, exact: Bool = false) {
-        seek(to: currentTime + seconds, exact: exact)
+        guard seconds.isFinite, seconds != 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let baseTime: Double
+        if let pending = pendingRelativeSeekTarget, (now - pendingRelativeSeekUptime) <= 0.85 {
+            baseTime = pending
+        } else {
+            baseTime = currentTime
+        }
+        let rawTarget = baseTime + seconds
+        let clamped = max(0, duration > 0 ? min(rawTarget, duration) : rawTarget)
+        // 短步长快进快退（≤20s，如左右方向键 ±5s / ±10s）必须使用精确帧定位：
+        // 在长 GOP（8~12s 关键帧间隔）视频中，若使用 absolute+keyframes，+5s 会向后吸附回上一个关键帧，导致卡在同一时间点反复循环。
+        let effectiveExact = exact || abs(seconds) <= 20.0
+        if effectiveExact {
+            pendingRelativeSeekTarget = clamped
+            pendingRelativeSeekUptime = now
+        } else {
+            // 非精确关键帧大跳实际落点可能早于目标，不保留为下一次短跳基点，避免随后按 -5s 反而向前跳。
+            pendingRelativeSeekTarget = nil
+            pendingRelativeSeekUptime = 0
+        }
+        activePlayer.seek(to: clamped, exact: effectiveExact)
+        currentTime = activePlayer.currentTime
+        onPlaybackEvent?("seek", ["time": currentTime])
     }
 
     public func setRate(_ rate: Float, persist: Bool = true) {
@@ -2176,6 +2277,8 @@ public final class PlayerSessionController: ObservableObject {
         stablePlaybackTracker.reset()
         isRoutingInProgress = false
         playbackGeneration &+= 1
+        pendingRelativeSeekTarget = nil
+        pendingRelativeSeekUptime = 0
         lastRoutingHints = nil
         mpvBackend.stop()
         avBackend.stop()
@@ -2296,16 +2399,19 @@ public final class PlayerSessionController: ObservableObject {
                 // 单句复读临近片尾兜底
                 if let repeatCue = self.sentenceRepeatCue {
                     let effStart = self.effectiveCueWindow(repeatCue).start
-                    self.seek(to: effStart, exact: true)
-                    self.activePlayer.play()
+                    if self.activeBackendType == .avPlayer {
+                        self.avBackend.seekAndPlay(to: effStart, exact: true)
+                    } else {
+                        self.seek(to: effStart, exact: true)
+                        self.activePlayer.play()
+                    }
                     self.syncStateFromActivePlayer()
                     return
                 }
                 // AVPlayer A-B 循环临近结尾兜底
                 if self.activeBackendType == .avPlayer,
                    let a = self.abLoopA, let b = self.abLoopB, b > a + 0.1 {
-                    self.seek(to: a, exact: true)
-                    self.activePlayer.play()
+                    self.avBackend.seekAndPlay(to: a, exact: true)
                     self.syncStateFromActivePlayer()
                     return
                 }
@@ -2329,6 +2435,12 @@ public final class PlayerSessionController: ObservableObject {
         }
         player.onTimeUpdate = { [weak self] current, total in
             guard let self, self.activeBackendType == type else { return }
+            if let pending = self.pendingRelativeSeekTarget,
+               self.playbackRate > 1.5,
+               current > pending + 0.35 {
+                self.pendingRelativeSeekTarget = nil
+                self.pendingRelativeSeekUptime = 0
+            }
             let previousDuration = self.duration
             self.currentTime = current
             self.duration = total

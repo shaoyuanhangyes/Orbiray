@@ -1141,6 +1141,31 @@ public enum FolderPosterGridHelper {
         if episodeCount * 2 >= videos.count {
             return best?.entry
         }
+        // 若文件夹内多条视频均为同一部电影的不同版本（如 4K HDR + 1080p），视为单部电影叶子目录而非合集目录，保留同目录字幕与封面。
+        if episodeCount == 0 && videos.count >= 2 {
+            var commonKey: String?
+            var allSameMovie = true
+            for video in videos {
+                let q = TMDBMetadataCacheService.extractSearchQuery(from: video.name)
+                let normalized = q.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !normalized.isEmpty else {
+                    allSameMovie = false
+                    break
+                }
+                let k = "\(normalized)|\(q.year ?? "")"
+                if let existing = commonKey {
+                    if existing != k {
+                        allSameMovie = false
+                        break
+                    }
+                } else {
+                    commonKey = k
+                }
+            }
+            if allSameMovie {
+                return VideoFilenameMetadataParser.sortVersions(videos).first
+            }
+        }
         // 多部独立电影放在同一文件夹 -> 视为合集文件夹，不对应单一影片
         return nil
     }

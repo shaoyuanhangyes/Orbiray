@@ -6,14 +6,7 @@ public enum PlaybackTimeFormatter {
     public static let standardRates: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]
 
     public static var configuredSkipSeconds: Double {
-        if UserDefaults.standard.data(forKey: SeekStepPreferences.persistenceKey) != nil {
-            return SeekStepPreferences.load().shortSeconds
-        }
-        let saved = UserDefaults.standard.integer(forKey: "Orbiray.playback.skipSeconds")
-        if [5, 10, 15, 30, 60].contains(saved) {
-            return Double(saved)
-        }
-        return 10
+        SeekStepPreferences.load().shortSeconds
     }
 
     public static var preferKeyframeSeek: Bool {

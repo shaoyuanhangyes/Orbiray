@@ -96,6 +96,7 @@ public actor HTTPMediaVFS: VFSFileSystem {
 
         // 流式读取响应头：若无后缀端点直接返回 video/* / mpegurl，立即结束连接并返回单条可播项，绝不将数 GB 视频全量读入 RAM。
         let (bytes, response) = try await session.bytes(for: req)
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else {
             throw VFSError.connectionFailed("Invalid HTTP response")
         }

@@ -439,9 +439,12 @@ public final class MPVBackend: PlayerProtocol {
                 #endif
             }
             try driver.configure(options)
-            // Reapply volume, mute, persisted subtitle/audio tuning, loop, and aspect mode to the fresh mpv handle.
+            // Reapply volume, mute, rate, delays, persisted subtitle/audio tuning, loop, and aspect mode to the fresh mpv handle.
             driver.setVolume(volume)
             driver.setMuted(isMuted)
+            driver.setRate(playbackRate)
+            driver.setSubtitleDelay(subtitleDelay)
+            driver.setAudioDelay(audioDelay)
             if let dynDriver = driver as? DynamicLibMPVDriver {
                 var freshTuning = desiredTuning
                 freshTuning.secondary = -1
@@ -489,7 +492,7 @@ public final class MPVBackend: PlayerProtocol {
     }
 
     public func play() {
-        guard isAvailable else { return }
+        guard isAvailable, state != .idle else { return }
         if state == .ended {
             seek(to: 0, exact: true)
         }
@@ -607,13 +610,21 @@ public final class MPVBackend: PlayerProtocol {
     }
 
     public func frameStep() {
+        stopClockPolling()
         driver.frameStep()
-        refreshClockFromDriver()
+        if state == .playing || state == .buffering {
+            state = .paused
+        }
+        refreshClockFromDriver(allowBufferingResume: false)
     }
 
     public func frameBackStep() {
+        stopClockPolling()
         driver.frameBackStep()
-        refreshClockFromDriver()
+        if state == .playing || state == .buffering {
+            state = .paused
+        }
+        refreshClockFromDriver(allowBufferingResume: false)
     }
 
     public var lastScreenshotError: String? {

@@ -288,13 +288,19 @@ private final class DLNALANFileServer: @unchecked Sendable {
                 let val = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
                 if val.lowercased().hasPrefix("bytes=") {
                     let pair = val.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
-                    if pair.count == 2 {
-                        let s = UInt64(pair[0]) ?? 0
-                        let e = pair[1].isEmpty ? (self.fileSize - 1) : min(UInt64(pair[1]) ?? (self.fileSize - 1), self.fileSize - 1)
-                        if s <= e && s < self.fileSize {
-                            startOffset = s
-                            endOffset = e
+                    if pair.count == 2 && self.fileSize > 0 {
+                        if pair[0].isEmpty, let suffix = UInt64(pair[1]), suffix > 0 {
+                            let clampedSuffix = min(suffix, self.fileSize)
+                            startOffset = self.fileSize - clampedSuffix
+                            endOffset = self.fileSize - 1
                             isRange = true
+                        } else if let s = UInt64(pair[0]), s < self.fileSize {
+                            let e = pair[1].isEmpty ? (self.fileSize - 1) : min(UInt64(pair[1]) ?? (self.fileSize - 1), self.fileSize - 1)
+                            if s <= e {
+                                startOffset = s
+                                endOffset = e
+                                isRange = true
+                            }
                         }
                     }
                 }
@@ -363,7 +369,11 @@ public final class DLNACastManager: ObservableObject {
     @Published public private(set) var activeDevice: DLNADevice?
     @Published public private(set) var statusMessage: String?
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var estimatedPosition: Double = 0
+    @Published public private(set) var isPlayingRemote: Bool = false
 
+    private var lastPositionAnchor: Double = 0
+    private var lastPositionUptime: TimeInterval = 0
     private var scanTask: Task<Void, Never>?
     private var localServer: DLNALANFileServer?
     private let session: URLSession = {
@@ -452,10 +462,16 @@ public final class DLNACastManager: ObservableObject {
         )
         guard playOK else {
             errorMessage = uiText("投屏启动播放失败", "Failed to start playback on \(device.name)")
+            localServer?.stop()
+            localServer = nil
             return false
         }
 
         activeDevice = device
+        isPlayingRemote = true
+        lastPositionAnchor = max(0, startPosition.isFinite ? startPosition : 0)
+        lastPositionUptime = ProcessInfo.processInfo.systemUptime
+        estimatedPosition = lastPositionAnchor
         statusMessage = uiText("正在投屏至 \(device.name)", "Casting to \(device.name)")
         if startPosition > 2 {
             await seek(to: startPosition)
@@ -463,24 +479,72 @@ public final class DLNACastManager: ObservableObject {
         return true
     }
 
+    public var currentPosition: Double {
+        guard activeDevice != nil else { return 0 }
+        guard isPlayingRemote else { return max(0, lastPositionAnchor) }
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - lastPositionUptime)
+        return max(0, lastPositionAnchor + elapsed)
+    }
+
     public func play() async {
         guard let device = activeDevice else { return }
-        _ = await sendSOAP(action: "Play", bodyInner: "<InstanceID>0</InstanceID><Speed>1</Speed>", to: device)
+        if await sendSOAP(action: "Play", bodyInner: "<InstanceID>0</InstanceID><Speed>1</Speed>", to: device) {
+            isPlayingRemote = true
+            lastPositionUptime = ProcessInfo.processInfo.systemUptime
+        }
     }
 
     public func pause() async {
         guard let device = activeDevice else { return }
-        _ = await sendSOAP(action: "Pause", bodyInner: "<InstanceID>0</InstanceID>", to: device)
+        let pos = currentPosition
+        if await sendSOAP(action: "Pause", bodyInner: "<InstanceID>0</InstanceID>", to: device) {
+            lastPositionAnchor = pos
+            estimatedPosition = pos
+            isPlayingRemote = false
+        }
     }
 
     public func seek(to seconds: Double) async {
         guard let device = activeDevice else { return }
-        let target = DLNAProtocolCodec.formatSOAPTime(seconds)
-        _ = await sendSOAP(
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
+        let target = DLNAProtocolCodec.formatSOAPTime(clamped)
+        if await sendSOAP(
             action: "Seek",
             bodyInner: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(target)</Target>",
             to: device
-        )
+        ) {
+            lastPositionAnchor = clamped
+            lastPositionUptime = ProcessInfo.processInfo.systemUptime
+            estimatedPosition = clamped
+        }
+    }
+
+    /// 优先通过 UPnP `GetPositionInfo` 查询电视实时进度，不可用时回退到本地估算进度后执行相对跳转。
+    public func seekBy(delta seconds: Double) async {
+        guard let device = activeDevice, seconds.isFinite else { return }
+        let liveBase = await queryPositionSeconds(on: device) ?? currentPosition
+        await seek(to: max(0, liveBase + seconds))
+    }
+
+    private func queryPositionSeconds(on device: DLNADevice) async -> Double? {
+        guard let xml = await sendSOAPResponse(
+            action: "GetPositionInfo",
+            bodyInner: "<InstanceID>0</InstanceID>",
+            to: device
+        ) else { return nil }
+        guard let startRange = xml.range(of: "<RelTime>"),
+              let endRange = xml.range(of: "</RelTime>", range: startRange.upperBound..<xml.endIndex) else {
+            return nil
+        }
+        let raw = String(xml[startRange.upperBound..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let comps = raw.split(separator: ":").compactMap { Double($0) }
+        guard comps.count == 3 else { return nil }
+        let total = comps[0] * 3600 + comps[1] * 60 + comps[2]
+        guard total.isFinite, total >= 0 else { return nil }
+        lastPositionAnchor = total
+        lastPositionUptime = ProcessInfo.processInfo.systemUptime
+        estimatedPosition = total
+        return total
     }
 
     public func stopCasting() async {
@@ -488,6 +552,9 @@ public final class DLNACastManager: ObservableObject {
             _ = await sendSOAP(action: "Stop", bodyInner: "<InstanceID>0</InstanceID>", to: device)
         }
         activeDevice = nil
+        isPlayingRemote = false
+        lastPositionAnchor = 0
+        estimatedPosition = 0
         localServer?.stop()
         localServer = nil
         statusMessage = nil
@@ -503,16 +570,21 @@ public final class DLNACastManager: ObservableObject {
     }
 
     private func sendSOAP(action: String, bodyInner: String, to device: DLNADevice) async -> Bool {
+        await sendSOAPResponse(action: action, bodyInner: bodyInner, to: device) != nil
+    }
+
+    private func sendSOAPResponse(action: String, bodyInner: String, to device: DLNADevice) async -> String? {
         var req = URLRequest(url: device.avTransportControlURL)
         req.httpMethod = "POST"
         req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
         req.setValue("\"urn:schemas-upnp-org:service:AVTransport:1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
         req.httpBody = Data(DLNAProtocolCodec.soapEnvelope(action: action, bodyInner: bodyInner).utf8)
-        guard let (_, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse else {
-            return false
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            return nil
         }
-        return (200..<300).contains(http.statusCode)
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     private nonisolated static func sendSSDPSearchAndCollectLocations(durationSeconds: Double) -> [URL] {

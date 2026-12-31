@@ -35,6 +35,7 @@ public struct MacHUD: View {
 
     @Environment(\.playerQueue) private var queue
     @ObservedObject private var bookmarkStore = PlaybackBookmarkStore.shared
+    @ObservedObject private var audioRoute = AudioRouteLatencyManager.shared
     @AppStorage(MacOSCStyle.storageKey) private var oscStyleRaw = MacOSCStyle.floating.rawValue
     private var oscStyle: MacOSCStyle { MacOSCStyle(rawValue: oscStyleRaw) ?? .floating }
     @State private var isScrubbing = false
@@ -42,10 +43,33 @@ public struct MacHUD: View {
     @State private var scrubPosition: Double = 0
     @State private var scrubThumbnail: CGImage?
     @State private var scrubThumbnailTask: Task<Void, Never>?
+    @State private var lastThumbnailRequestKey: String?
+    private enum MacHoverControl: Equatable {
+        case mute
+        case volume
+        case loop
+        case back
+        case playPause
+        case forward
+        case abLoop
+        case screenshot
+        case playlist
+        case episodes
+        case settings
+        case airplay
+        case cast
+        case sharePlay
+        case music
+        case pip
+        case fullscreen
+        case timeToggle
+    }
+
     @State private var hoverTime: Double?
     @State private var hoverFraction: Double = 0
     @State private var hoveringBar = false
-    @State private var hoveredActionLabel: String?
+    @State private var hoveredControl: MacHoverControl?
+    @State private var isDraggingVolume = false
     @State private var localSettings = false
     @State private var localEpisodes = false
     private var settingsVisible: Binding<Bool>?
@@ -126,7 +150,65 @@ public struct MacHUD: View {
     }
 
     private func updateInteractionLock() {
-        visibility.setInteractionLocked(isScrubbing || showSettingsPopover || showEpisodesPopover || hoveringBar, reason: "macHUD")
+        visibility.setInteractionLocked(isScrubbing || isDraggingVolume || showSettingsPopover || showEpisodesPopover || hoveringBar, reason: "macHUD")
+    }
+
+    private var activeHoverBubbleText: String? {
+        let target: MacHoverControl? = isDraggingVolume ? .volume : hoveredControl
+        guard let target else { return nil }
+        switch target {
+        case .mute:
+            return (controller.isMuted || controller.volume <= 0.001)
+                ? uiText("取消静音 · M", "Unmute · M")
+                : uiText("静音 · M", "Mute · M")
+        case .volume:
+            let pct = Int(((controller.isMuted ? 0 : controller.volume) * 100).rounded())
+            return uiText("音量 \(pct)%", "Volume \(pct)%")
+        case .loop:
+            return uiText("循环模式：\(controller.loopMode.displayName)", "Loop: \(controller.loopMode.displayName)")
+        case .back:
+            return uiText("快退 \(Int(skipSeconds)) 秒 · ←", "Back \(Int(skipSeconds))s · ←")
+        case .playPause:
+            return controller.state.isPlaying
+                ? uiText("暂停 · 空格", "Pause · Space")
+                : uiText("播放 · 空格", "Play · Space")
+        case .forward:
+            return uiText("快进 \(Int(skipSeconds)) 秒 · →", "Forward \(Int(skipSeconds))s · →")
+        case .abLoop:
+            if controller.abLoopA == nil {
+                return uiText("A-B 区间循环：点击设起点 A", "A-B Loop: Set Point A")
+            } else if controller.abLoopB == nil {
+                return uiText("A-B 区间循环：点击设终点 B", "A-B Loop: Set Point B")
+            } else {
+                return uiText("A-B 区间循环中（点击清除）", "A-B Loop Active (Click to Clear)")
+            }
+        case .screenshot:
+            return uiText("无损截屏", "Lossless Screenshot")
+        case .playlist:
+            return uiText("播放列表", "Playlist")
+        case .episodes:
+            return uiText("选集", "Episodes")
+        case .settings:
+            return uiText("音轨、字幕与播放设置", "Audio, Subtitles & Settings")
+        case .airplay:
+            return uiText("隔空播放 (AirPlay)", "AirPlay")
+        case .cast:
+            return uiText("投屏（AirPlay 视频 / DLNA）", "Cast (AirPlay Video / DLNA)")
+        case .sharePlay:
+            return uiText("同播共享 (SharePlay)", "SharePlay")
+        case .music:
+            return uiText("音乐迷你模式 · ⌥⌘M", "Music Mode · ⌥⌘M")
+        case .pip:
+            return uiText("画中画 · ⌃⌘P", "PiP · ⌃⌘P")
+        case .fullscreen:
+            return isFullScreen
+                ? uiText("退出全屏 · F", "Exit Fullscreen · F")
+                : uiText("进入全屏 · F", "Enter Fullscreen · F")
+        case .timeToggle:
+            return showRemainingTime
+                ? uiText("点击显示总时长", "Click to Show Total Duration")
+                : uiText("点击显示剩余时间", "Click to Show Remaining Time")
+        }
     }
 
     public var body: some View {
@@ -147,18 +229,18 @@ public struct MacHUD: View {
                 .background(
                     LinearGradient(colors: [.black.opacity(0.72), .clear], startPoint: .top, endPoint: .bottom)
                 )
-                .padding(.top, isFullScreen ? 0 : 76)
+                .padding(.top, isFullScreen ? 58 : 76)
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
 
             Spacer()
 
-            if visibility.isVisible || showSettingsPopover || showEpisodesPopover || hoveringBar {
+            if visibility.isVisible || showSettingsPopover || showEpisodesPopover || hoveringBar || isDraggingVolume {
                 VStack(spacing: 6) {
-                    if let hint = hoveredActionLabel, !isScrubbing, hoverTime == nil, !showSettingsPopover, !showEpisodesPopover {
+                    if let hint = activeHoverBubbleText, !isScrubbing, hoverTime == nil, !showSettingsPopover, !showEpisodesPopover {
                         Text(hint)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(.white.opacity(0.95))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
@@ -173,11 +255,8 @@ public struct MacHUD: View {
                 VStack(spacing: oscStyle == .minimal ? 4 : 10) {
                     if oscStyle != .minimal {
                     // 上排：左（静音+音量）、中（快退/播放暂停/快进）、右（循环/A-B/截图/选集/设置/AirPlay/音乐模式/画中画/全屏）
-                    HStack(spacing: 12) {
-                        HStack(spacing: 8) {
-                            let muteHint = controller.isMuted
-                                ? uiText("取消静音 · M", "Unmute · M")
-                                : uiText("静音 · M", "Mute · M")
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             Button {
                                 controller.toggleMute()
                                 visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
@@ -188,7 +267,7 @@ public struct MacHUD: View {
                             }
                             .buttonStyle(.plain)
                             #if os(macOS)
-                            .onHover { setHoverHint($0 ? muteHint : nil, matching: muteHint) }
+                            .onHover { setHoveredControl(.mute, hovering: $0) }
                             #endif
 
                             #if !os(tvOS)
@@ -200,27 +279,31 @@ public struct MacHUD: View {
                                         visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
                                     }
                                 ),
-                                in: 0...1
+                                in: 0...1,
+                                onEditingChanged: { editing in
+                                    isDraggingVolume = editing
+                                    if !editing {
+                                        hoveringBar = false
+                                        hoveredControl = nil
+                                    }
+                                    updateInteractionLock()
+                                    if !editing {
+                                        visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
+                                    }
+                                }
                             )
                             .controlSize(.mini)
-                            .frame(width: 74)
+                            .frame(width: 68)
                             #if os(macOS)
-                            .onHover {
-                                let label = uiText(
-                                    "音量 \(Int(((controller.isMuted ? 0 : controller.volume) * 100).rounded()))%",
-                                    "Volume \(Int(((controller.isMuted ? 0 : controller.volume) * 100).rounded()))%"
-                                )
-                                setHoverHint($0 ? label : nil)
-                            }
+                            .onHover { setHoveredControl(.volume, hovering: $0) }
                             #endif
                             #endif
                         }
-                        .frame(minWidth: 108, alignment: .leading)
+                        .frame(minWidth: 96, alignment: .leading)
 
-                        Spacer(minLength: 6)
+                        Spacer(minLength: 4)
 
-                        HStack(spacing: 20) {
-                            let loopHint = uiText("循环模式：\(controller.loopMode.displayName)", "Loop: \(controller.loopMode.displayName)")
+                        HStack(spacing: 14) {
                             Button {
                                 _ = controller.cycleLoopMode()
                                 visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
@@ -232,10 +315,9 @@ public struct MacHUD: View {
                             }
                             .buttonStyle(.plain)
                             #if os(macOS)
-                            .onHover { setHoverHint($0 ? loopHint : nil, matching: loopHint) }
+                            .onHover { setHoveredControl(.loop, hovering: $0) }
                             #endif
 
-                            let backHint = uiText("快退 \(Int(skipSeconds)) 秒 · ←", "Back \(Int(skipSeconds))s · ←")
                             Button {
                                 controller.seekBy(delta: -skipSeconds, exact: false)
                                 visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
@@ -245,12 +327,9 @@ public struct MacHUD: View {
                             }
                             .buttonStyle(.plain)
                             #if os(macOS)
-                            .onHover { setHoverHint($0 ? backHint : nil, matching: backHint) }
+                            .onHover { setHoveredControl(.back, hovering: $0) }
                             #endif
 
-                            let playHint = controller.state.isPlaying
-                                ? uiText("暂停 · 空格", "Pause · Space")
-                                : uiText("播放 · 空格", "Play · Space")
                             Button {
                                 controller.togglePlayPause()
                                 visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
@@ -262,10 +341,9 @@ public struct MacHUD: View {
                             }
                             .buttonStyle(.plain)
                             #if os(macOS)
-                            .onHover { setHoverHint($0 ? playHint : nil, matching: playHint) }
+                            .onHover { setHoveredControl(.playPause, hovering: $0) }
                             #endif
 
-                            let fwdHint = uiText("快进 \(Int(skipSeconds)) 秒 · →", "Forward \(Int(skipSeconds))s · →")
                             Button {
                                 controller.seekBy(delta: skipSeconds, exact: false)
                                 visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
@@ -275,15 +353,10 @@ public struct MacHUD: View {
                             }
                             .buttonStyle(.plain)
                             #if os(macOS)
-                            .onHover { setHoverHint($0 ? fwdHint : nil, matching: fwdHint) }
+                            .onHover { setHoveredControl(.forward, hovering: $0) }
                             #endif
 
                             if let onToggleABLoop {
-                                let abHint = controller.abLoopA == nil
-                                    ? uiText("A-B 区间循环：点击设起点 A", "A-B Loop: Set Point A")
-                                    : (controller.abLoopB == nil
-                                       ? uiText("A-B 区间循环：点击设终点 B", "A-B Loop: Set Point B")
-                                       : uiText("A-B 区间循环中（点击清除）", "A-B Loop Active (Click to Clear)"))
                                 Button(action: onToggleABLoop) {
                                     Text(controller.abLoopA == nil ? "A-B" : (controller.abLoopB == nil ? "A…" : "A-B"))
                                         .font(.system(size: 10, weight: .bold).monospacedDigit())
@@ -297,16 +370,15 @@ public struct MacHUD: View {
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? abHint : nil, matching: abHint) }
+                                .onHover { setHoveredControl(.abLoop, hovering: $0) }
                                 #endif
                             }
                         }
 
-                        Spacer(minLength: 6)
+                        Spacer(minLength: 4)
 
-                        HStack(spacing: 11) {
+                        HStack(spacing: 8) {
                             if let onScreenshot {
-                                let shotHint = uiText("无损截屏", "Lossless Screenshot")
                                 Button(action: onScreenshot) {
                                     Image(systemName: "camera")
                                         .font(.system(size: 14, weight: .medium))
@@ -314,12 +386,11 @@ public struct MacHUD: View {
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? shotHint : nil, matching: shotHint) }
+                                .onHover { setHoveredControl(.screenshot, hovering: $0) }
                                 #endif
                             }
 
                             if let onOpenEditablePlaylist {
-                                let plHint = uiText("播放列表", "Playlist")
                                 Button(action: onOpenEditablePlaylist) {
                                     Image(systemName: "list.bullet.rectangle")
                                         .font(.system(size: 14, weight: .medium))
@@ -327,10 +398,9 @@ public struct MacHUD: View {
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? plHint : nil, matching: plHint) }
+                                .onHover { setHoveredControl(.playlist, hovering: $0) }
                                 #endif
                             } else if queue.labels.count > 1 {
-                                let epHint = uiText("选集", "Episodes")
                                 Button {
                                     (episodesVisible ?? $localEpisodes).wrappedValue.toggle()
                                 } label: {
@@ -340,7 +410,7 @@ public struct MacHUD: View {
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? epHint : nil, matching: epHint) }
+                                .onHover { setHoveredControl(.episodes, hovering: $0) }
                                 #endif
                                 #if !os(tvOS)
                                 .popover(isPresented: episodesVisible ?? $localEpisodes) {
@@ -387,7 +457,6 @@ public struct MacHUD: View {
                                 #endif
                             }
 
-                            let settingsHint = uiText("音轨、字幕与播放设置", "Audio, Subtitles & Settings")
                             Button {
                                 (settingsVisible ?? $localSettings).wrappedValue.toggle()
                             } label: {
@@ -397,7 +466,7 @@ public struct MacHUD: View {
                             }
                             .buttonStyle(.plain)
                             #if os(macOS)
-                            .onHover { setHoverHint($0 ? settingsHint : nil, matching: settingsHint) }
+                            .onHover { setHoveredControl(.settings, hovering: $0) }
                             #endif
                             #if os(tvOS)
                             .sheet(isPresented: settingsVisible ?? $localSettings) {
@@ -447,17 +516,15 @@ public struct MacHUD: View {
                             #endif
 
                             #if os(macOS)
-                            let airplayHint = uiText("隔空播放 (AirPlay)", "AirPlay")
                             MacRoutePickerButton(
                                 player: controller.activeBackendType == .avPlayer
                                     ? (controller.avBackend.displayLayer?.player ?? controller.avBackend.avPlayer)
                                     : nil
                             )
                             .frame(width: 24, height: 22)
-                            .onHover { setHoverHint($0 ? airplayHint : nil, matching: airplayHint) }
+                            .onHover { setHoveredControl(.airplay, hovering: $0) }
                             #endif
                             if let onOpenCast {
-                                let castHint = uiText("投屏（AirPlay 视频 / DLNA）", "Cast (AirPlay Video / DLNA)")
                                 Button(action: onOpenCast) {
                                     Image(systemName: "tv.and.hifispeaker.fill")
                                         .font(.system(size: 13, weight: .medium))
@@ -465,11 +532,10 @@ public struct MacHUD: View {
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? castHint : nil, matching: castHint) }
+                                .onHover { setHoveredControl(.cast, hovering: $0) }
                                 #endif
                             }
                             if let onSharePlay {
-                                let spHint = uiText("同播共享 (SharePlay)", "SharePlay")
                                 Button(action: onSharePlay) {
                                     Image(systemName: "shareplay")
                                         .font(.system(size: 13, weight: .medium))
@@ -477,11 +543,10 @@ public struct MacHUD: View {
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? spHint : nil, matching: spHint) }
+                                .onHover { setHoveredControl(.sharePlay, hovering: $0) }
                                 #endif
                             }
                             if let onToggleMusicMode {
-                                let musicHint = uiText("音乐迷你模式 · ⌥⌘M", "Music Mode · ⌥⌘M")
                                 Button(action: onToggleMusicMode) {
                                     Image(systemName: "music.note")
                                         .font(.system(size: 14, weight: .medium))
@@ -489,23 +554,19 @@ public struct MacHUD: View {
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? musicHint : nil, matching: musicHint) }
+                                .onHover { setHoveredControl(.music, hovering: $0) }
                                 #endif
                             }
                             if let onPictureInPicture {
-                                let pipHint = uiText("画中画 · ⌃⌘P", "PiP · ⌃⌘P")
                                 Button(action: onPictureInPicture) {
                                     Image(systemName: "pip.enter").frame(width: 22, height: 22)
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? pipHint : nil, matching: pipHint) }
+                                .onHover { setHoveredControl(.pip, hovering: $0) }
                                 #endif
                             }
                             if let onToggleFullScreen {
-                                let fsHint = isFullScreen
-                                    ? uiText("退出全屏 · F", "Exit Fullscreen · F")
-                                    : uiText("进入全屏 · F", "Enter Fullscreen · F")
                                 Button(action: onToggleFullScreen) {
                                     Image(systemName: isFullScreen
                                         ? "arrow.down.right.and.arrow.up.left"
@@ -515,7 +576,7 @@ public struct MacHUD: View {
                                 }
                                 .buttonStyle(.plain)
                                 #if os(macOS)
-                                .onHover { setHoverHint($0 ? fsHint : nil, matching: fsHint) }
+                                .onHover { setHoveredControl(.fullscreen, hovering: $0) }
                                 #endif
                             }
                         }
@@ -546,12 +607,7 @@ public struct MacHUD: View {
                                         set: { newVal in
                                             scrubPosition = newVal
                                             if isScrubbing, let url = controller.currentMediaURL {
-                                                scrubThumbnailTask?.cancel()
-                                                scrubThumbnailTask = Task {
-                                                    let img = await controller.thumbnailGenerator.thumbnail(for: url, at: newVal)
-                                                    guard !Task.isCancelled, controller.currentMediaURL == url else { return }
-                                                    scrubThumbnail = img
-                                                }
+                                                requestThumbnailIfNeeded(url: url, at: newVal)
                                             }
                                             if !isScrubbing {
                                                 controller.seek(to: newVal, exact: false)
@@ -568,7 +624,9 @@ public struct MacHUD: View {
                                         updateInteractionLock()
                                         if !editing {
                                             scrubThumbnailTask?.cancel()
+                                            scrubThumbnailTask = nil
                                             scrubThumbnail = nil
+                                            lastThumbnailRequestKey = nil
                                             controller.seek(to: scrubPosition, exact: true)
                                         }
                                         visibility.reveal(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
@@ -619,25 +677,23 @@ public struct MacHUD: View {
                             .onContinuousHover { phase in
                                 switch phase {
                                 case .active(let loc):
+                                    guard !isDraggingVolume, !isScrubbing else { return }
                                     let frac = max(0, min(1, loc.x / barWidth))
                                     hoverFraction = frac
                                     if controller.duration > 0 {
                                         let nextHover = frac * controller.duration
                                         hoverTime = nextHover
-                                        if !isScrubbing, let url = controller.currentMediaURL {
-                                            scrubThumbnailTask?.cancel()
-                                            scrubThumbnailTask = Task {
-                                                let img = await controller.thumbnailGenerator.thumbnail(for: url, at: nextHover)
-                                                guard !Task.isCancelled, controller.currentMediaURL == url else { return }
-                                                scrubThumbnail = img
-                                            }
+                                        if let url = controller.currentMediaURL {
+                                            requestThumbnailIfNeeded(url: url, at: nextHover)
                                         }
                                     }
                                 case .ended:
                                     hoverTime = nil
                                     if !isScrubbing {
                                         scrubThumbnailTask?.cancel()
+                                        scrubThumbnailTask = nil
                                         scrubThumbnail = nil
+                                        lastThumbnailRequestKey = nil
                                     }
                                 }
                             }
@@ -668,18 +724,52 @@ public struct MacHUD: View {
                         }
                         .buttonStyle(.plain)
                         #if os(macOS)
-                        .onHover {
-                            let hint = showRemainingTime
-                                ? uiText("点击显示总时长", "Click to Show Total Duration")
-                                : uiText("点击显示剩余时间", "Click to Show Remaining Time")
-                            setHoverHint($0 ? hint : nil)
-                        }
+                        .onHover { setHoveredControl(.timeToggle, hovering: $0) }
                         #endif
                     }
                 }
-                .padding(.horizontal, oscStyle == .floating || oscStyle == .minimal ? 18 : 22)
+                .padding(.horizontal, oscStyle == .floating || oscStyle == .minimal ? 16 : 20)
                 .padding(.vertical, oscStyle == .minimal ? 8 : 12)
-                .frame(maxWidth: oscStyle == .bottomBar || oscStyle == .topAndBottom ? .infinity : 680)
+                .frame(maxWidth: oscStyle == .bottomBar || oscStyle == .topAndBottom ? .infinity : 700)
+                #if !os(tvOS)
+                .popover(isPresented: Binding(
+                    get: { oscStyle == .minimal && showSettingsPopover },
+                    set: { newVal in
+                        if !newVal { (settingsVisible ?? $localSettings).wrappedValue = false }
+                    }
+                )) {
+                    ScrollView {
+                        TrackAndDelayPanel(
+                            controller: controller,
+                            mediaKey: effectiveKey,
+                            onLoadExternalSubtitle: onLoadExternalSubtitle,
+                            onSearchOnlineSubtitle: onSearchOnlineSubtitle,
+                            onScreenshot: onScreenshot,
+                            onAddBookmark: onAddBookmark,
+                            onOpenSubtitleBrowser: onOpenSubtitleBrowser.map { action in
+                                {
+                                    (settingsVisible ?? $localSettings).wrappedValue = false
+                                    action()
+                                }
+                            },
+                            onOpenCaptureTools: onOpenCaptureTools.map { action in
+                                {
+                                    (settingsVisible ?? $localSettings).wrappedValue = false
+                                    action()
+                                }
+                            },
+                            onOpenSceneBrowser: onOpenSceneBrowser.map { action in
+                                {
+                                    (settingsVisible ?? $localSettings).wrappedValue = false
+                                    action()
+                                }
+                            }
+                        )
+                        .padding()
+                    }
+                    .frame(width: 380, height: 520)
+                }
+                #endif
                 .background(
                     ZStack {
                         Color.black.opacity(oscStyle == .floating || oscStyle == .minimal ? 0.45 : 0.68)
@@ -696,7 +786,7 @@ public struct MacHUD: View {
                 #if os(macOS)
                 .onHover { hovering in
                     hoveringBar = hovering
-                    if !hovering { hoveredActionLabel = nil }
+                    if !hovering { hoveredControl = nil }
                     updateInteractionLock()
                     if !hovering {
                         visibility.scheduleAutoHide(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
@@ -705,40 +795,111 @@ public struct MacHUD: View {
                 #endif
                 }
                 .padding(.bottom, oscStyle == .floating || oscStyle == .minimal ? 22 : 0)
-                .padding(.horizontal, oscStyle == .floating || oscStyle == .minimal ? 24 : 0)
+                .padding(.horizontal, oscStyle == .floating || oscStyle == .minimal ? 16 : 0)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.14), value: hoveredActionLabel)
-        .onChange(of: showSettingsPopover) { _, _ in
+        .animation(.easeInOut(duration: 0.14), value: hoveredControl)
+        .animation(.easeInOut(duration: 0.14), value: isDraggingVolume)
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            resetHoverState(clearHoveringBar: true)
+        }
+        #endif
+        .onChange(of: isFullScreen) { _, _ in
+            resetHoverState(clearHoveringBar: true)
+        }
+        .onChange(of: oscStyleRaw) { _, _ in
+            resetHoverState(clearHoveringBar: true)
+            if oscStyle == .minimal {
+                (episodesVisible ?? $localEpisodes).wrappedValue = false
+            }
+        }
+        .onChange(of: visibility.isVisible) { _, visible in
+            if !visible {
+                resetHoverState(clearHoveringBar: false)
+            }
+        }
+        .onChange(of: controller.currentMediaURL) { _, _ in
+            isScrubbing = false
+            isDraggingVolume = false
+            resetHoverState(clearHoveringBar: true)
+        }
+        .onChange(of: controller.state.isPlaying) { _, playing in
+            if playing {
+                if visibility.isVisible {
+                    visibility.scheduleAutoHide(isPlaying: true, isFullScreen: isFullScreen)
+                }
+            } else {
+                visibility.reveal(isPlaying: false, isFullScreen: isFullScreen)
+            }
+        }
+        .onChange(of: showSettingsPopover) { _, open in
+            if open {
+                resetHoverState(clearHoveringBar: false)
+            }
             updateInteractionLock()
-            if !showSettingsPopover {
+            if !open {
                 visibility.scheduleAutoHide(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
             }
         }
-        .onChange(of: showEpisodesPopover) { _, _ in
+        .onChange(of: showEpisodesPopover) { _, open in
+            if open {
+                resetHoverState(clearHoveringBar: false)
+            }
             updateInteractionLock()
-            if !showEpisodesPopover {
+            if !open {
                 visibility.scheduleAutoHide(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
             }
         }
         .onDisappear {
             hoveringBar = false
-            hoveredActionLabel = nil
+            hoveredControl = nil
+            hoverTime = nil
+            isDraggingVolume = false
             isScrubbing = false
             scrubThumbnailTask?.cancel()
             scrubThumbnailTask = nil
             scrubThumbnail = nil
+            lastThumbnailRequestKey = nil
             visibility.setInteractionLocked(false, reason: "macHUD")
         }
         .animation(.easeInOut(duration: 0.18), value: visibility.isVisible)
     }
 
-    private func setHoverHint(_ text: String?, matching previous: String? = nil) {
-        if let text {
-            hoveredActionLabel = text
-        } else if previous == nil || hoveredActionLabel == previous {
-            hoveredActionLabel = nil
+    private func requestThumbnailIfNeeded(url: URL, at seconds: Double) {
+        guard seconds.isFinite else { return }
+        let bucket = Int((max(0, seconds) / 5.0).rounded())
+        let key = "\(url.absoluteString)#\(bucket)"
+        guard lastThumbnailRequestKey != key else { return }
+        lastThumbnailRequestKey = key
+        scrubThumbnailTask?.cancel()
+        scrubThumbnailTask = Task {
+            let img = await controller.thumbnailGenerator.thumbnail(for: url, at: seconds)
+            guard !Task.isCancelled, controller.currentMediaURL == url else { return }
+            scrubThumbnail = img
+        }
+    }
+
+    private func resetHoverState(clearHoveringBar: Bool) {
+        hoveredControl = nil
+        hoverTime = nil
+        scrubThumbnailTask?.cancel()
+        scrubThumbnailTask = nil
+        scrubThumbnail = nil
+        lastThumbnailRequestKey = nil
+        if clearHoveringBar && hoveringBar {
+            hoveringBar = false
+            updateInteractionLock()
+            visibility.scheduleAutoHide(isPlaying: controller.state.isPlaying, isFullScreen: isFullScreen)
+        }
+    }
+
+    private func setHoveredControl(_ control: MacHoverControl, hovering: Bool) {
+        if hovering {
+            hoveredControl = control
+        } else if hoveredControl == control {
+            hoveredControl = nil
         }
     }
 }
@@ -755,6 +916,7 @@ public struct TrackAndDelayPanel: View {
     public var onOpenSceneBrowser: (() -> Void)?
 
     @ObservedObject private var bookmarkStore = PlaybackBookmarkStore.shared
+    @ObservedObject private var audioRoute = AudioRouteLatencyManager.shared
 
     public init(
         controller: PlayerSessionController,
@@ -900,7 +1062,7 @@ public struct TrackAndDelayPanel: View {
                             get: { controller.tuning.videoCrop },
                             set: { _ = controller.setVideoCrop($0) }
                         )) {
-                            ForEach(VideoCropPreset.allCases.filter { $0 != .custom }) { crop in
+                            ForEach(VideoCropPreset.allCases.filter { $0 != .custom || controller.tuning.videoCrop == .custom }) { crop in
                                 Text(crop.displayName).tag(crop)
                             }
                         }
@@ -1233,12 +1395,12 @@ public struct TrackAndDelayPanel: View {
                         Text(uiText("蓝牙延迟补偿", "Bluetooth Sync"))
                             .font(.caption)
                         Spacer()
-                        Button("-0.05") { controller.setBluetoothAudioDelayOffset(AudioRouteLatencyManager.shared.bluetoothDelayOffset - 0.05) }
+                        Button("-0.05") { controller.setBluetoothAudioDelayOffset(audioRoute.bluetoothDelayOffset - 0.05) }
                             .controlSize(.mini)
-                        Text(String(format: "%+.2fs", AudioRouteLatencyManager.shared.bluetoothDelayOffset))
+                        Text(String(format: "%+.2fs", audioRoute.bluetoothDelayOffset))
                             .font(.caption2.monospacedDigit())
                             .frame(width: 44, alignment: .center)
-                        Button("+0.05") { controller.setBluetoothAudioDelayOffset(AudioRouteLatencyManager.shared.bluetoothDelayOffset + 0.05) }
+                        Button("+0.05") { controller.setBluetoothAudioDelayOffset(audioRoute.bluetoothDelayOffset + 0.05) }
                             .controlSize(.mini)
                     }
 

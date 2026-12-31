@@ -1263,4 +1263,58 @@ final class VFSKitTests: XCTestCase {
         XCTAssertTrue(securedEp.requireEncryption)
         XCTAssertTrue(securedEp.requireSigning)
     }
+
+    func testLocalHTTPStreamProxyAllowsConcurrentShortProbeWithoutAbortingMainStream() async throws {
+        let payload = Data((0..<(256 * 1024)).map { UInt8($0 % 251) })
+        let handle = SlowMemoryHandle(data: payload, delayNanoseconds: 25_000_000)
+        let proxy = LocalHTTPStreamProxy(chunkSize: 32 * 1024, maxCacheBytesPerResource: 512 * 1024)
+        defer { Task { await proxy.stop() } }
+
+        // 并发 start() 必须安全复用同一监听端口而不泄漏
+        async let p1 = proxy.start()
+        async let p2 = proxy.start()
+        let (port1, port2) = try await (p1, p2)
+        XCTAssertEqual(port1, port2)
+
+        let registration = try await proxy.register(handle: handle, filename: "movie.mp4")
+        let session = URLSession(configuration: .ephemeral)
+        var mainReq = URLRequest(url: registration.url)
+        mainReq.setValue("bytes=0-\(payload.count - 1)", forHTTPHeaderField: "Range")
+        var probeReq = URLRequest(url: registration.url)
+        probeReq.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+
+        async let mainResp = session.data(for: mainReq)
+        try await Task.sleep(for: .milliseconds(10))
+        async let probeResp = session.data(for: probeReq)
+
+        let ((mainData, mainHTTP), (probeData, probeHTTP)) = try await (mainResp, probeResp)
+        XCTAssertEqual((mainHTTP as? HTTPURLResponse)?.statusCode, 206)
+        XCTAssertEqual((probeHTTP as? HTTPURLResponse)?.statusCode, 206)
+        XCTAssertEqual(probeData, payload.subdata(in: 0..<2))
+        XCTAssertEqual(mainData, payload)
+    }
+}
+
+private actor SlowMemoryHandle: VFSFileHandle {
+    nonisolated let length: UInt64
+    nonisolated let contentType: String
+    private let data: Data
+    private let delayNanoseconds: UInt64
+
+    init(data: Data, delayNanoseconds: UInt64) {
+        self.data = data
+        self.length = UInt64(data.count)
+        self.contentType = "video/mp4"
+        self.delayNanoseconds = delayNanoseconds
+    }
+
+    func read(at offset: UInt64, length: Int) async throws -> Data {
+        try await Task.sleep(nanoseconds: delayNanoseconds)
+        let start = Int(min(offset, UInt64(data.count)))
+        let end = min(data.count, start + max(0, length))
+        return data.subdata(in: start..<end)
+    }
+
+    func cancel() async {}
+    func close() async {}
 }

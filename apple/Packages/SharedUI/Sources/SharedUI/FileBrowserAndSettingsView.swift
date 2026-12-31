@@ -1078,7 +1078,7 @@ private struct TMDBMetadataSettingsView: View {
 private struct PlaybackEngineSettingsView: View {
     @Binding var preferNativeDolbyMode: Bool
     let mpvAvailable: Bool
-    @AppStorage("Orbiray.playback.skipSeconds") private var skipSeconds = 10
+    @State private var skipSeconds: Int = Int(SeekStepPreferences.load().shortSeconds.rounded())
     @AppStorage("Orbiray.playback.autoPlayNext") private var autoPlayNext = true
     #if os(iOS)
     @AppStorage("Orbiray.playback.autoBackgroundPiP") private var autoBackgroundPiP = true
@@ -1150,9 +1150,21 @@ private struct PlaybackEngineSettingsView: View {
             }
             Section(uiText("播放行为与显示匹配", "Playback & Display Matching")) {
                 Picker(uiText("快进 / 快退间隔", "Skip Interval"), selection: $skipSeconds) {
+                    Text(uiText("5 秒", "5s")).tag(5)
                     Text(uiText("10 秒", "10s")).tag(10)
                     Text(uiText("15 秒", "15s")).tag(15)
                     Text(uiText("30 秒", "30s")).tag(30)
+                    if ![5, 10, 15, 30].contains(skipSeconds) {
+                        Text(uiText("\(skipSeconds) 秒", "\(skipSeconds)s")).tag(skipSeconds)
+                    }
+                }
+                .onAppear {
+                    skipSeconds = Int(SeekStepPreferences.load().shortSeconds.rounded())
+                }
+                .onChange(of: skipSeconds) { _, next in
+                    var prefs = SeekStepPreferences.load()
+                    prefs.shortSeconds = Double(next)
+                    prefs.save()
                 }
                 #if os(iOS)
                 Toggle(uiText("切后台自动小窗播放（画中画）", "Auto Picture-in-Picture on Background"), isOn: $autoBackgroundPiP)

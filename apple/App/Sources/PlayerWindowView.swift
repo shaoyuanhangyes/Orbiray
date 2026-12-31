@@ -854,11 +854,13 @@ private final class FloatingVideo: NSObject, ObservableObject, NSWindowDelegate 
                 if minimized { host.deminiaturize(nil) }
                 host.makeKeyAndOrderFront(nil)
             }
+            onReturnToPlayer?()
         } else {
             sizing?.clearFloatingWithoutRestoringOverlay()
         }
         minimized = false
     }
+    var onReturnToPlayer: (() -> Void)?
 }
 
 private struct MovableVideo: NSViewRepresentable {
@@ -1428,6 +1430,7 @@ public struct PlayerWindowView: View {
     @State private var nowPlayingBridge = IOSNowPlayingBridge()
     @State private var cachedArtworkData: Data?
     @State private var isMusicMode: Bool = false
+    @State private var userMusicModePreference: Bool? = nil
     @ObservedObject private var pluginManager = OrbirayPluginManager.shared
     @ObservedObject private var bookmarkStore = PlaybackBookmarkStore.shared
     @AppStorage(MacScrollAction.horizontalKey) private var macHorizontalScrollRaw = MacScrollAction.seek.rawValue
@@ -1932,7 +1935,10 @@ public struct PlayerWindowView: View {
                     artworkData: cachedArtworkData,
                     onPrevious: hasPreviousEpisode ? { triggerPreviousEpisode() } : nil,
                     onNext: hasNextEpisode ? { triggerNextEpisode() } : nil,
-                    onExitMusicMode: { isMusicMode = false },
+                    onExitMusicMode: {
+                        isMusicMode = false
+                        userMusicModePreference = false
+                    },
                     onClose: {
                         #if os(macOS)
                         dismissPlayback()
@@ -2004,6 +2010,7 @@ public struct PlayerWindowView: View {
                 },
                 onToggleMusicMode: {
                     isMusicMode.toggle()
+                    userMusicModePreference = isMusicMode
                     showOSD(isMusicMode ? uiText("已进入音乐模式", "Music Mode") : uiText("已返回视频模式", "Video Mode"))
                 },
                 onOpenEditablePlaylist: actions?.openPlaylist,
@@ -2045,6 +2052,7 @@ public struct PlayerWindowView: View {
                 },
                 onToggleMusicMode: {
                     isMusicMode.toggle()
+                    userMusicModePreference = isMusicMode
                 },
                 onOpenSubtitleBrowser: {
                     showSubtitleBrowserSheet = true
@@ -2249,22 +2257,39 @@ public struct PlayerWindowView: View {
             }
             .onChange(of: hudVisibility.isVisible) { _, _ in syncMacChromeVisibility() }
             .onChange(of: pointerAtTop) { _, _ in syncMacChromeVisibility() }
-            .onChange(of: isMusicMode) { _, _ in syncMacChromeVisibility() }
+            .onChange(of: isMusicMode) { _, active in
+                if active {
+                    settingsVisible = false
+                    episodesVisible = false
+                }
+                syncMacChromeVisibility()
+            }
             .onReceive(NotificationCenter.default.publisher(for: .videoStarted)) { event in
                 if let other = event.object as? PlayerSessionController, other !== controller, controller.state.isPlaying {
                     controller.pause()
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .bossKeyTriggered)) { _ in
+                let wasEmbeddedPiP = (floating.panel != nil && playbackSize.libraryOverlay != nil)
                 controller.pause()
                 controller.setMuted(true)
                 floating.end(returnToPlayer: false)
                 NSCursor.setHiddenUntilMouseMoves(false)
+                if wasEmbeddedPiP {
+                    dismissPlayback()
+                }
             }
             .onChange(of: controller.tuning.projectionMode) { _, mode in
                 playbackSize.host?.isMovableByWindowBackground = !mode.isVRInteractive
             }
             .onChange(of: playbackSize.hostAttachedToken) { _, _ in
+                floating.onReturnToPlayer = { [weak playbackSize] in
+                    applyDesktopWindowPreferences()
+                    if let host = playbackSize?.host, playbackSize?.libraryOverlay == nil {
+                        playbackSize?.setBorderlessMode(DesktopWindowPreferences.load().borderlessMode)
+                        host.alphaValue = DesktopWindowPreferences.load().windowOpacity
+                    }
+                }
                 applyDesktopWindowPreferences()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
@@ -2872,6 +2897,7 @@ public struct PlayerWindowView: View {
         Divider()
         Button(isMusicMode ? uiText("退出音乐模式", "Exit Music Mode") : uiText("音乐迷你模式", "Music Mode")) {
             isMusicMode.toggle()
+            userMusicModePreference = isMusicMode
         }
         if let openPl = actions?.openPlaylist {
             Button(uiText("播放列表", "Playlist"), action: openPl)
@@ -3080,11 +3106,13 @@ public struct PlayerWindowView: View {
         case .toggleMusicMode:
             if !isRepeat {
                 isMusicMode.toggle()
+                userMusicModePreference = isMusicMode
                 showOSD(isMusicMode ? uiText("已进入音乐模式", "Music Mode") : uiText("已返回视频模式", "Video Mode"))
             }
         case .addBookmark:
             if !isRepeat { triggerAddBookmark() }
         case .openSettings:
+            guard !isMusicMode else { return true }
             floating.end()
             settingsVisible.toggle()
         case .openPlaylist:
@@ -3156,7 +3184,10 @@ public struct PlayerWindowView: View {
             else if signalVisible { signalVisible = false }
             else if episodesVisible { episodesVisible = false }
             else if settingsVisible { settingsVisible = false }
-            else if isMusicMode { isMusicMode = false }
+            else if isMusicMode {
+                isMusicMode = false
+                userMusicModePreference = false
+            }
             else if isFullScreen { playbackSize.toggleFullScreen() }
             else { dismissPlayback() }
             return true
@@ -3284,7 +3315,15 @@ public struct PlayerWindowView: View {
             ExternalDisplayCoordinator.shared.detach(controller: controller)
         }
         #endif
-        isMusicMode = initialMusicMode || Self.audioOnlyExtensions.contains(request.url.pathExtension.lowercased())
+        let resolvedExt = (request.hintsExtension?.isEmpty == false ? request.hintsExtension! : request.url.pathExtension).lowercased()
+        let isAudioOnlyTrack = Self.audioOnlyExtensions.contains(resolvedExt)
+        if isAudioOnlyTrack {
+            isMusicMode = true
+        } else if let userPref = userMusicModePreference {
+            isMusicMode = userPref
+        } else {
+            isMusicMode = initialMusicMode
+        }
         // 仅记录不依赖一次性会话鉴权头的本地文件与直连公开网络流，避免点击最近打开报 401/403。
         if request.sourceKey == nil && (request.url.isFileURL || request.playbackSessionId == nil) {
             PlaybackHistoryStore.shared.record(
@@ -3673,12 +3712,16 @@ public struct PlayerWindowView: View {
     }
 
     private func triggerBossKey() {
+        let wasEmbeddedPiP = (floating.panel != nil && playbackSize.libraryOverlay != nil)
         // 广播通知使所有独立播放窗口同步暂停、静音并关闭画中画。
         NotificationCenter.default.post(name: .bossKeyTriggered, object: nil)
         controller.pause()
         controller.setMuted(true)
         floating.end(returnToPlayer: false)
         NSCursor.setHiddenUntilMouseMoves(false)
+        if wasEmbeddedPiP {
+            dismissPlayback()
+        }
         if let host = playbackSize.host, host.styleMask.contains(.fullScreen) {
             host.toggleFullScreen(nil)
             Task { @MainActor in
@@ -3703,6 +3746,23 @@ final class IOSOrientationLockManager: NSObject {
     private var lockCount = 0
     private var previousOrientationMask: UIInterfaceOrientationMask = .portrait
     private weak var lockedScene: UIWindowScene?
+    private var pipRestoreObserverInstalled = false
+
+    private override init() {
+        super.init()
+        installPiPRestoreObserverIfNeeded()
+    }
+
+    private func installPiPRestoreObserverIfNeeded() {
+        guard !pipRestoreObserverInstalled else { return }
+        pipRestoreObserverInstalled = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handlePiPRestore(_:)),
+            name: .orbirayPiPRestoreUserInterface,
+            object: nil
+        )
+    }
     private var observersInstalled = false
     private var pendingPortraitRestoreOnForeground = false
     private var retryTask: Task<Void, Never>?
@@ -3864,19 +3924,22 @@ final class IOSOrientationLockManager: NSObject {
     }
 
     private func installForegroundObservers() {
+        installPiPRestoreObserverIfNeeded()
         guard !observersInstalled else { return }
         observersInstalled = true
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(handleSceneResume(_:)), name: UIScene.willEnterForegroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleSceneResume(_:)), name: UIScene.didActivateNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleSceneResume(_:)), name: UIApplication.didBecomeActiveNotification, object: nil)
-        nc.addObserver(self, selector: #selector(handlePiPRestore(_:)), name: .orbirayPiPRestoreUserInterface, object: nil)
     }
 
     private func removeForegroundObservers() {
         guard observersInstalled else { return }
         observersInstalled = false
-        NotificationCenter.default.removeObserver(self)
+        let nc = NotificationCenter.default
+        nc.removeObserver(self, name: UIScene.willEnterForegroundNotification, object: nil)
+        nc.removeObserver(self, name: UIScene.didActivateNotification, object: nil)
+        nc.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
     }
 
     @objc private func handleSceneResume(_ notification: Notification) {
@@ -3917,6 +3980,7 @@ final class OrbirayIOSAppDelegate: NSObject, UIApplicationDelegate {
 struct PlaybackOrientation: UIViewControllerRepresentable {
     final class Anchor: UIViewController {
         private nonisolated(unsafe) var holdsLock = false
+        private var lastEvaluatedSceneBounds: CGSize = .zero
 
         override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
             if let scene = view.window?.windowScene,
@@ -3926,9 +3990,15 @@ struct PlaybackOrientation: UIViewControllerRepresentable {
             return holdsLock ? .landscape : super.supportedInterfaceOrientations
         }
 
-        private func reevaluateOrientationLock() {
+        private func reevaluateOrientationLock(force: Bool = false) {
             guard let scene = view.window?.windowScene else { return }
-            if IOSOrientationLockManager.shared.shouldLockLandscape(in: scene) {
+            let sceneBounds = scene.coordinateSpace.bounds.size
+            let shouldLock = IOSOrientationLockManager.shared.shouldLockLandscape(in: scene)
+            if !force && sceneBounds == lastEvaluatedSceneBounds && shouldLock == holdsLock {
+                return
+            }
+            lastEvaluatedSceneBounds = sceneBounds
+            if shouldLock {
                 if !holdsLock {
                     holdsLock = IOSOrientationLockManager.shared.acquireLandscapeLock(for: scene, controller: self)
                 } else {
@@ -3942,18 +4012,18 @@ struct PlaybackOrientation: UIViewControllerRepresentable {
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            reevaluateOrientationLock()
+            reevaluateOrientationLock(force: true)
         }
 
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
-            reevaluateOrientationLock()
+            reevaluateOrientationLock(force: false)
         }
 
         override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
             super.viewWillTransition(to: size, with: coordinator)
             coordinator.animate(alongsideTransition: nil) { [weak self] _ in
-                self?.reevaluateOrientationLock()
+                self?.reevaluateOrientationLock(force: true)
             }
         }
 

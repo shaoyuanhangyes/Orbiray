@@ -23,6 +23,7 @@ public struct TVHUD: View {
 
     @Environment(\.playerQueue) private var queue
     @Environment(\.playerSessionID) private var playerSessionID
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var audioRoute = AudioRouteLatencyManager.shared
     @AppStorage(TVDisplayMatchSettings.enabledKey) private var matchDisplayCriteria = true
     @State private var showingDrawer = false
@@ -332,8 +333,8 @@ public struct TVHUD: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
             #if os(tvOS)
-            // Siri Remote 触控盘连续擦洗桥接（暂停态或显控态支持丝滑横向擦洗时间轴与实时缩略图预览）
-            if !showingDrawer && !showingRate && !showingEpisodes && !isUpNextVisible && (shouldShowControls || !controller.state.isPlaying) {
+            // Siri Remote 触控盘连续擦洗桥接：仅暂停且无弹窗/抽屉时激活，挂载到窗口级避免与方向键焦点冲突
+            if !showingDrawer && !showingRate && !showingEpisodes && !isUpNextVisible && !controller.state.isPlaying {
                 TVRemoteScrubBridge(
                     isEnabled: controller.duration > 0,
                     onScrubDeltaSeconds: { delta in
@@ -343,6 +344,7 @@ public struct TVHUD: View {
                         commitContinuousRemoteScrub()
                     }
                 )
+                .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
             }
             #endif
@@ -355,142 +357,168 @@ public struct TVHUD: View {
         }
         .animation(.easeOut(duration: 0.2), value: shouldShowControls)
         .animation(.easeOut(duration: 0.2), value: showingDrawer)
-        .onAppear {
-            revealControls(focus: .playPause)
-            #if os(tvOS)
-            ensureTVPiPCoordinator().sync(autoStartEnabled: false)
-            #endif
-        }
-        .onChange(of: hasPresentedSheet) { _, locked in
-            visibility.setInteractionLocked(locked, reason: "tvHUD")
-            if !locked {
-                revealControls(focus: .playPause)
-            }
-        }
-        .onChange(of: skipIntroSegment?.id) { _, newId in
-            if newId != nil {
-                if !shouldShowControls && !showingDrawer && !isUpNextVisible {
-                    setFocusDeferred(.skipIntro)
-                }
-            } else if focusedControl == .skipIntro {
-                setFocusDeferred(shouldShowControls ? .playPause : .hiddenBackdrop)
-            }
-        }
-        .onChange(of: controller.state.isPlaying) { _, playing in
-            if playing {
-                if visibility.isVisible && !hasPresentedSheet {
-                    visibility.scheduleAutoHide(isPlaying: true)
-                }
-            } else {
-                visibility.reveal(isPlaying: false)
-            }
-        }
-        .onChange(of: visibility.isVisible) { _, visible in
-            if visible {
-                if !isUpNextVisible && !showingDrawer && (focusedControl == nil || focusedControl == .hiddenBackdrop) {
-                    setFocusDeferred(.playPause)
-                }
-            } else if !isUpNextVisible && !showingDrawer {
-                setFocusDeferred(skipIntroSegment != nil ? .skipIntro : .hiddenBackdrop)
-            }
-        }
-        .onChange(of: isUpNextVisible) { _, visible in
-            if visible {
-                showingDrawer = false
-                showingRate = false
-                showingEpisodes = false
-            } else {
-                setFocusDeferred(shouldShowControls ? .playPause : .hiddenBackdrop)
-            }
-        }
-        .onChange(of: controller.chapters.isEmpty) { _, empty in
-            if empty && drawerTab == .chapters {
-                drawerTab = .info
-            }
-        }
+        .modifier(tvLifecycleModifier)
         #if os(tvOS)
-        .onPlayPauseCommand {
-            controller.togglePlayPause()
-            if !showingDrawer && !isUpNextVisible {
-                revealControls(focus: shouldShowControls ? (focusedControl ?? .playPause) : .playPause)
-            }
-        }
-        .onMoveCommand { direction in
-            guard !isUpNextVisible, !showingDrawer else { return }
-            if !shouldShowControls {
-                let keepSkipFocus = (focusedControl == .skipIntro && skipIntroSegment != nil)
-                switch direction {
-                case .left:
-                    performSkip(delta: -skipSeconds)
-                    setFocusDeferred(keepSkipFocus ? .skipIntro : .hiddenBackdrop)
-                case .right:
-                    performSkip(delta: skipSeconds)
-                    setFocusDeferred(keepSkipFocus ? .skipIntro : .hiddenBackdrop)
-                case .down:
-                    openDrawer(tab: .info)
-                case .up:
-                    revealControls(focus: .playPause)
-                @unknown default:
-                    revealControls(focus: .playPause)
-                }
-            } else {
-                visibility.reveal(isPlaying: controller.state.isPlaying)
-            }
-        }
-        .onExitCommand {
-            guard !isUpNextVisible else { return }
-            if hasPresentedSheet {
-                showingDrawer = false
-                showingRate = false
-                showingEpisodes = false
-                revealControls(focus: .playPause)
-            } else if visibility.isVisible {
-                previewSeconds = nil
-                previewDelta = nil
-                previewImage = nil
-                previewHideTask?.cancel()
-                previewThumbTask?.cancel()
-                visibility.hide()
-                setFocusDeferred(skipIntroSegment != nil ? .skipIntro : .hiddenBackdrop)
-            } else if skipIntroSegment != nil, let onDismissSkipIntro {
-                onDismissSkipIntro()
-                setFocusDeferred(.hiddenBackdrop)
-            } else {
-                onDismiss?()
-            }
-        }
-        .onChange(of: controller.activeBackendType) { _, _ in
-            ensureTVPiPCoordinator().sync(autoStartEnabled: false)
-        }
-        .onChange(of: controller.avDisplayLayerVersion) { _, _ in
-            ensureTVPiPCoordinator().sync(autoStartEnabled: false)
-        }
-        .onChange(of: controller.mpvPiPLayerVersion) { _, _ in
-            ensureTVPiPCoordinator().sync(autoStartEnabled: false)
-        }
-        .onChange(of: controller.videoAspectVersion) { _, _ in
-            ensureTVPiPCoordinator().sync(autoStartEnabled: false)
-        }
-        .onChange(of: controller.state) { _, _ in
-            ensureTVPiPCoordinator().sync(autoStartEnabled: false)
-        }
-        .onChange(of: controller.duration) { _, _ in
-            ensureTVPiPCoordinator().sync(autoStartEnabled: false)
-        }
-        .onChange(of: controller.playbackRate) { _, _ in
-            ensureTVPiPCoordinator().sync(autoStartEnabled: false)
-        }
-        .onChange(of: controller.currentTime) { _, _ in
-            pipCoordinator?.syncTimeIfDrifted()
-        }
-        .onDisappear {
-            visibility.setInteractionLocked(false, reason: "tvHUD")
-            previewHideTask?.cancel()
-            previewThumbTask?.cancel()
-            cleanupTVPiP()
-        }
+        .modifier(tvRemoteAndPiPModifier)
         #endif
     }
+
+    private var tvLifecycleModifier: some ViewModifier {
+        TVLifecycleObserverModifier(
+            onAppear: {
+                revealControls(focus: .playPause)
+                #if os(tvOS)
+                ensureTVPiPCoordinator().sync(autoStartEnabled: false)
+                #endif
+            },
+            scenePhase: scenePhase,
+            onScenePhase: { phase in
+                #if os(tvOS)
+                if phase == .active {
+                    if controller.activeBackendType == .mpv && !controller.isPictureInPictureActive {
+                        controller.mpvBackend.setBackgroundVideoSuspended(false)
+                    }
+                    ensureTVPiPCoordinator().sync(autoStartEnabled: false)
+                }
+                #endif
+            },
+            matchDisplayCriteria: matchDisplayCriteria,
+            onMatchDisplayCriteria: { enabled in
+                #if os(tvOS)
+                if !enabled {
+                    TVDisplayCriteriaManager.shared.reset()
+                } else if controller.activeBackendType == .avPlayer {
+                    TVDisplayCriteriaManager.shared.applyFromAVPlayerItem(controller.avBackend.avPlayer.currentItem)
+                } else if let target = (controller.mpvBackend.driver as? DynamicLibMPVDriver)?.queryDisplayMatchTarget() {
+                    TVDisplayCriteriaManager.shared.apply(target: target)
+                }
+                #endif
+            },
+            hasPresentedSheet: hasPresentedSheet,
+            onHasPresentedSheet: { locked in
+                visibility.setInteractionLocked(locked, reason: "tvHUD")
+                if !locked {
+                    revealControls(focus: .playPause)
+                }
+            },
+            skipIntroSegmentID: skipIntroSegment?.id,
+            onSkipIntroSegmentID: { newId in
+                if newId != nil {
+                    if !shouldShowControls && !showingDrawer && !isUpNextVisible {
+                        setFocusDeferred(.skipIntro)
+                    }
+                } else if focusedControl == .skipIntro {
+                    setFocusDeferred(shouldShowControls ? .playPause : .hiddenBackdrop)
+                }
+            },
+            isPlaying: controller.state.isPlaying,
+            onIsPlaying: { playing in
+                if playing {
+                    if visibility.isVisible && !hasPresentedSheet {
+                        visibility.scheduleAutoHide(isPlaying: true)
+                    }
+                } else {
+                    visibility.reveal(isPlaying: false)
+                }
+            },
+            isVisible: visibility.isVisible,
+            onIsVisible: { visible in
+                if visible {
+                    if !isUpNextVisible && !showingDrawer && (focusedControl == nil || focusedControl == .hiddenBackdrop) {
+                        setFocusDeferred(.playPause)
+                    }
+                } else if !isUpNextVisible && !showingDrawer {
+                    setFocusDeferred(skipIntroSegment != nil ? .skipIntro : .hiddenBackdrop)
+                }
+            },
+            isUpNextVisible: isUpNextVisible,
+            onIsUpNextVisible: { visible in
+                if visible {
+                    showingDrawer = false
+                    showingRate = false
+                    showingEpisodes = false
+                } else {
+                    setFocusDeferred(shouldShowControls ? .playPause : .hiddenBackdrop)
+                }
+            },
+            chaptersEmpty: controller.chapters.isEmpty,
+            onChaptersEmpty: { empty in
+                if empty && drawerTab == .chapters {
+                    drawerTab = .info
+                }
+            }
+        )
+    }
+
+    #if os(tvOS)
+    private var tvRemoteAndPiPModifier: some ViewModifier {
+        TVRemoteAndPiPModifier(
+            controller: controller,
+            onPlayPause: {
+                controller.togglePlayPause()
+                if !showingDrawer && !isUpNextVisible {
+                    revealControls(focus: shouldShowControls ? (focusedControl ?? .playPause) : .playPause)
+                }
+            },
+            onMove: { direction in
+                guard !isUpNextVisible, !showingDrawer else { return }
+                if !shouldShowControls {
+                    let keepSkipFocus = (focusedControl == .skipIntro && skipIntroSegment != nil)
+                    switch direction {
+                    case .left:
+                        performSkip(delta: -skipSeconds)
+                        setFocusDeferred(keepSkipFocus ? .skipIntro : .hiddenBackdrop)
+                    case .right:
+                        performSkip(delta: skipSeconds)
+                        setFocusDeferred(keepSkipFocus ? .skipIntro : .hiddenBackdrop)
+                    case .down:
+                        openDrawer(tab: .info)
+                    case .up:
+                        revealControls(focus: .playPause)
+                    @unknown default:
+                        revealControls(focus: .playPause)
+                    }
+                } else {
+                    visibility.reveal(isPlaying: controller.state.isPlaying)
+                }
+            },
+            onExit: {
+                guard !isUpNextVisible else { return }
+                if hasPresentedSheet {
+                    showingDrawer = false
+                    showingRate = false
+                    showingEpisodes = false
+                    revealControls(focus: .playPause)
+                } else if visibility.isVisible {
+                    previewSeconds = nil
+                    previewDelta = nil
+                    previewImage = nil
+                    previewHideTask?.cancel()
+                    previewThumbTask?.cancel()
+                    visibility.hide()
+                    setFocusDeferred(skipIntroSegment != nil ? .skipIntro : .hiddenBackdrop)
+                } else if skipIntroSegment != nil, let onDismissSkipIntro {
+                    onDismissSkipIntro()
+                    setFocusDeferred(.hiddenBackdrop)
+                } else {
+                    onDismiss?()
+                }
+            },
+            onSyncPiP: {
+                ensureTVPiPCoordinator().sync(autoStartEnabled: false)
+            },
+            onSyncTime: {
+                pipCoordinator?.syncTimeIfDrifted()
+            },
+            onDisappear: {
+                visibility.setInteractionLocked(false, reason: "tvHUD")
+                previewHideTask?.cancel()
+                previewThumbTask?.cancel()
+                cleanupTVPiP()
+            }
+        )
+    }
+    #endif
 
     private func openDrawer(tab: DrawerTab) {
         let resolvedTab: DrawerTab = (tab == .chapters && controller.chapters.isEmpty) ? .info : tab
@@ -581,7 +609,16 @@ public struct TVHUD: View {
                             HStack(spacing: 16) {
                                 Text(uiText("音量增强", "Volume Boost")).font(.callout)
                                 ForEach([100, 150, 200, 300], id: \.self) { pct in
-                                    Button("\(pct)%") { controller.setAudioBoostPercent(pct) }
+                                    Button {
+                                        controller.setAudioBoostPercent(pct)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Text("\(pct)%")
+                                            if controller.audioBoostPercent == pct {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Toggle(uiText("人声对白增强", "Dialogue Enhancement"), isOn: Binding(
@@ -701,6 +738,7 @@ public struct TVHUD: View {
                                 }
                             }
                         }
+                        Toggle(uiText("自动匹配帧率与动态范围 (HDMI)", "Match Frame Rate & Dynamic Range"), isOn: $matchDisplayCriteria)
                         if controller.supportsMPVTuning {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
@@ -735,7 +773,6 @@ public struct TVHUD: View {
                                     }
                                 }
                             }
-                            Toggle(uiText("自动匹配帧率与动态范围 (HDMI)", "Match Frame Rate & Dynamic Range"), isOn: $matchDisplayCriteria)
                             Text(uiText("HDR 色调映射曲线", "HDR Tone Mapping")).font(.callout)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
@@ -893,9 +930,10 @@ public struct TVHUD: View {
     private func performSkip(delta: Double) {
         let base = previewSeconds ?? controller.currentTime
         let target = max(0, controller.duration > 0 ? min(controller.duration, base + delta) : base + delta)
-        controller.seek(to: target, exact: false)
-        previewDelta = (previewDelta ?? 0) + delta
-        showPreview(at: target)
+        let exact = abs(delta) <= 20.0 || !PlaybackTimeFormatter.preferKeyframeSeek
+        controller.seek(to: target, exact: exact)
+        previewDelta = (previewDelta ?? 0) + (target - base)
+        showPreview(at: target, autoHide: true)
     }
 
     #if os(tvOS)
@@ -904,7 +942,7 @@ public struct TVHUD: View {
         let base = previewSeconds ?? controller.currentTime
         let target = max(0, min(controller.duration, base + delta))
         previewDelta = target - controller.currentTime
-        showPreview(at: target)
+        showPreview(at: target, autoHide: false)
     }
 
     private func commitContinuousRemoteScrub() {
@@ -912,6 +950,7 @@ public struct TVHUD: View {
             controller.seek(to: target, exact: true)
             visibility.reveal(isPlaying: controller.state.isPlaying)
         }
+        schedulePreviewAutoHide()
     }
     #endif
 
@@ -954,18 +993,12 @@ public struct TVHUD: View {
     }
     #endif
 
-    private func showPreview(at target: Double) {
+    private func showPreview(at target: Double, autoHide: Bool = true) {
         previewSeconds = target
         previewHideTask?.cancel()
         previewThumbTask?.cancel()
-        // 独立 1.5s 定时收起，绝不被远端缩略图提取阻塞导致 previewSeconds 过期。
-        previewHideTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            previewThumbTask?.cancel()
-            previewSeconds = nil
-            previewDelta = nil
-            previewImage = nil
+        if autoHide {
+            schedulePreviewAutoHide()
         }
         if let url = controller.currentMediaURL {
             previewThumbTask = Task { @MainActor in
@@ -975,25 +1008,68 @@ public struct TVHUD: View {
             }
         }
     }
+
+    private func schedulePreviewAutoHide() {
+        previewHideTask?.cancel()
+        // 独立 1.5s 定时收起，绝不被远端缩略图提取阻塞导致 previewSeconds 过期。
+        previewHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            previewThumbTask?.cancel()
+            previewSeconds = nil
+            previewDelta = nil
+            previewImage = nil
+        }
+    }
 }
 
 #if os(tvOS)
-/// Siri Remote 触控盘连续擦洗桥接：识别间接触控滑动（`UITouch.TouchType.indirect`），
-/// 实现平滑连续时间轴擦洗与松手精准定位，不抢占常规方向键焦点。
+/// Siri Remote 触控盘连续擦洗桥接：挂载至 `UIWindow` 以接收间接触控滑动（`UITouch.TouchType.indirect`），
+/// 仅在暂停且无弹窗时启用，实现平滑连续时间轴擦洗与松手精准定位。
 private struct TVRemoteScrubBridge: UIViewRepresentable {
     let isEnabled: Bool
     let onScrubDeltaSeconds: (Double) -> Void
     let onScrubEnd: () -> Void
+
+    final class AnchorView: UIView {
+        var onWindowChange: ((UIWindow?) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
 
     final class Coordinator: NSObject {
         var isEnabled = true
         var onScrubDeltaSeconds: (Double) -> Void
         var onScrubEnd: () -> Void
         private var lastTranslationX: CGFloat = 0
+        private weak var attachedWindow: UIWindow?
+        private lazy var panRecognizer: UIPanGestureRecognizer = {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
+            pan.cancelsTouchesInView = false
+            return pan
+        }()
 
         init(onScrubDeltaSeconds: @escaping (Double) -> Void, onScrubEnd: @escaping () -> Void) {
             self.onScrubDeltaSeconds = onScrubDeltaSeconds
             self.onScrubEnd = onScrubEnd
+        }
+
+        func attach(to window: UIWindow?) {
+            if attachedWindow === window { return }
+            if let old = attachedWindow {
+                old.removeGestureRecognizer(panRecognizer)
+            }
+            attachedWindow = window
+            if let window {
+                window.addGestureRecognizer(panRecognizer)
+            }
+        }
+
+        func detach() {
+            attach(to: nil)
         }
 
         @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
@@ -1022,21 +1098,86 @@ private struct TVRemoteScrubBridge: UIViewRepresentable {
         Coordinator(onScrubDeltaSeconds: onScrubDeltaSeconds, onScrubEnd: onScrubEnd)
     }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView(frame: .zero)
         view.backgroundColor = .clear
-        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
-        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
-        pan.cancelsTouchesInView = false
-        view.addGestureRecognizer(pan)
+        view.isUserInteractionEnabled = false
+        view.onWindowChange = { [weak coordinator = context.coordinator] window in
+            coordinator?.attach(to: window)
+        }
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: AnchorView, context: Context) {
         context.coordinator.isEnabled = isEnabled
         context.coordinator.onScrubDeltaSeconds = onScrubDeltaSeconds
         context.coordinator.onScrubEnd = onScrubEnd
+        context.coordinator.attach(to: uiView.window)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        uiView.onWindowChange = nil
+        coordinator.detach()
+    }
+}
+
+private struct TVRemoteAndPiPModifier: ViewModifier {
+    @ObservedObject var controller: PlayerSessionController
+    let onPlayPause: () -> Void
+    let onMove: (MoveCommandDirection) -> Void
+    let onExit: () -> Void
+    let onSyncPiP: () -> Void
+    let onSyncTime: () -> Void
+    let onDisappear: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onPlayPauseCommand(perform: onPlayPause)
+            .onMoveCommand(perform: onMove)
+            .onExitCommand(perform: onExit)
+            .onChange(of: controller.activeBackendType) { _, _ in onSyncPiP() }
+            .onChange(of: controller.avDisplayLayerVersion) { _, _ in onSyncPiP() }
+            .onChange(of: controller.mpvPiPLayerVersion) { _, _ in onSyncPiP() }
+            .onChange(of: controller.videoAspectVersion) { _, _ in onSyncPiP() }
+            .onChange(of: controller.state) { _, _ in onSyncPiP() }
+            .onChange(of: controller.duration) { _, _ in onSyncPiP() }
+            .onChange(of: controller.playbackRate) { _, _ in onSyncPiP() }
+            .onChange(of: controller.currentTime) { _, _ in onSyncTime() }
+            .onDisappear(perform: onDisappear)
     }
 }
 #endif
+
+private struct TVLifecycleObserverModifier: ViewModifier {
+    let onAppear: () -> Void
+    let scenePhase: ScenePhase
+    let onScenePhase: (ScenePhase) -> Void
+    let matchDisplayCriteria: Bool
+    let onMatchDisplayCriteria: (Bool) -> Void
+    let hasPresentedSheet: Bool
+    let onHasPresentedSheet: (Bool) -> Void
+    let skipIntroSegmentID: String?
+    let onSkipIntroSegmentID: (String?) -> Void
+    let isPlaying: Bool
+    let onIsPlaying: (Bool) -> Void
+    let isVisible: Bool
+    let onIsVisible: (Bool) -> Void
+    let isUpNextVisible: Bool
+    let onIsUpNextVisible: (Bool) -> Void
+    let chaptersEmpty: Bool
+    let onChaptersEmpty: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear(perform: onAppear)
+            .onChange(of: scenePhase) { _, phase in onScenePhase(phase) }
+            .onChange(of: matchDisplayCriteria) { _, enabled in onMatchDisplayCriteria(enabled) }
+            .onChange(of: hasPresentedSheet) { _, locked in onHasPresentedSheet(locked) }
+            .onChange(of: skipIntroSegmentID) { _, id in onSkipIntroSegmentID(id) }
+            .onChange(of: isPlaying) { _, playing in onIsPlaying(playing) }
+            .onChange(of: isVisible) { _, visible in onIsVisible(visible) }
+            .onChange(of: isUpNextVisible) { _, visible in onIsUpNextVisible(visible) }
+            .onChange(of: chaptersEmpty) { _, empty in onChaptersEmpty(empty) }
+    }
+}
 

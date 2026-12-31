@@ -183,6 +183,16 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
         self.loadedDylibPath = sym?.dylibPath
     }
 
+    deinit {
+        if let sym = symbols, let ctx = context {
+            for (_, fh) in openHandles {
+                _ = sym.close(ctx, fh)
+            }
+            _ = sym.disconnectShare(ctx)
+            sym.destroyContext(ctx)
+        }
+    }
+
     /// 离线自检：验证真实 `libsmb2` 动态库能否成功创建并销毁 `smb2_context`。
     public func probeContextLifecycle() throws -> Bool {
         guard let sym = symbols else {
@@ -252,7 +262,7 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
 
         let normalized = smbPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let dir = normalized.withCString({ sym.opendir(ctx, $0) }) else {
-            throw VFSError.notFound("smb2_opendir(\(normalized)): \(errorText(ctx, sym: sym))")
+            throw classifySMBError("smb2_opendir(\(normalized))", ctx: ctx, sym: sym, fallback: .notFound)
         }
         defer { sym.closedir(ctx, dir) }
 
@@ -301,7 +311,7 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
             }
         }
         guard rc == 0 else {
-            throw VFSError.notFound("smb2_stat(\(normalized)): \(errorText(ctx, sym: sym))")
+            throw classifySMBError("smb2_stat(\(normalized))", ctx: ctx, sym: sym, fallback: .notFound)
         }
         let isDir = (st.smb2_type == SMB2TypeDirectory)
         let name = URL(fileURLWithPath: normalized).lastPathComponent
@@ -327,7 +337,7 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
         }
 
         guard let fh = normalized.withCString({ sym.open(ctx, $0, O_RDONLY) }) else {
-            throw VFSError.permissionDenied("smb2_open(\(normalized)): \(errorText(ctx, sym: sym))")
+            throw classifySMBError("smb2_open(\(normalized))", ctx: ctx, sym: sym, fallback: .permissionDenied)
         }
 
         let id = SMBRemoteFileHandleID(nextHandleID)
@@ -398,7 +408,7 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
         let normalized = smbPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let rc = normalized.withCString { fnUnlink(ctx, $0) }
         guard rc == 0 else {
-            throw VFSError.permissionDenied("smb2_unlink(\(normalized)) failed (\(rc)): \(errorText(ctx, sym: sym))")
+            throw classifySMBError("smb2_unlink(\(normalized)) failed (\(rc))", ctx: ctx, sym: sym, fallback: .permissionDenied)
         }
     }
 
@@ -415,7 +425,57 @@ public actor DynamicLibSMB2Client: LibSMB2ClientProtocol {
             newNorm.withCString { n in fnRename(ctx, o, n) }
         }
         guard rc == 0 else {
-            throw VFSError.permissionDenied("smb2_rename(\(oldNorm) -> \(newNorm)) failed (\(rc)): \(errorText(ctx, sym: sym))")
+            throw classifySMBError("smb2_rename(\(oldNorm) -> \(newNorm)) failed (\(rc))", ctx: ctx, sym: sym, fallback: .permissionDenied)
+        }
+    }
+
+    private enum SMBErrorFallback {
+        case notFound
+        case permissionDenied
+    }
+
+    private func classifySMBError(
+        _ operation: String,
+        ctx: OpaquePointer,
+        sym: LibSMB2DynamicSymbols,
+        fallback: SMBErrorFallback
+    ) -> VFSError {
+        let raw = errorText(ctx, sym: sym)
+        let msg = "\(operation): \(raw)"
+        let lower = raw.lowercased()
+        if lower.contains("access_denied")
+            || lower.contains("permission denied")
+            || lower.contains("logon_failure")
+            || lower.contains("eacces") {
+            return .permissionDenied(msg)
+        }
+        if lower.contains("object_name_not_found")
+            || lower.contains("object_path_not_found")
+            || lower.contains("no such file")
+            || lower.contains("enoent")
+            || lower.contains("not a directory") {
+            return .notFound(msg)
+        }
+        if lower.contains("broken pipe")
+            || lower.contains("connection reset")
+            || lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("not connected")
+            || lower.contains("socket")
+            || lower.contains("network")
+            || lower.contains("disconnected")
+            || lower.contains("econn")
+            || lower.contains("epipe")
+            || lower.contains("ehostunreach")
+            || lower.contains("enetunreach")
+            || lower.contains("bad file descriptor")
+            || lower.contains("unexpected eof")
+            || lower.contains("connection aborted") {
+            return .connectionFailed(msg)
+        }
+        switch fallback {
+        case .notFound: return .notFound(msg)
+        case .permissionDenied: return .permissionDenied(msg)
         }
     }
 

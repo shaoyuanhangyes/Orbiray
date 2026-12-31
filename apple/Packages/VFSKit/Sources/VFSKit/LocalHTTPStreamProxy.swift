@@ -85,9 +85,12 @@ private actor RegisteredStreamResource {
     private var cacheOrder: [UInt64] = []
     private var cachedBytes: Int = 0
 
-    private var activeTask: Task<Void, Never>?
+    private var activeTasks: [UInt64: Task<Void, Never>] = [:]
+    private var activeStreamOrder: [UInt64] = []
+    private let maxConcurrentStreams: Int = 2
     private var pending: (offset: UInt64, task: Task<Data, Error>)?
     private var generation: UInt64 = 0
+    private var isClosed: Bool = false
 
     init(handle: any VFSFileHandle, filename: String, chunkSize: Int, maxCacheBytes: Int) {
         self.handle = handle
@@ -96,26 +99,50 @@ private actor RegisteredStreamResource {
         self.maxCacheBytes = max(self.chunkSize, maxCacheBytes)
     }
 
-    /// 新请求到来时取消前一次未完成的流式传输和预读，避免连续拖动堆积请求。
+    /// 新请求到来时允许短探测请求（如 AVPlayer `bytes=0-1`）及有界并发流（最多 2 路）共存，
+    /// 避免并发 Range 探测误杀正在播放的主流；连续快速拖动仍自动取消最早的过期请求。
     func beginNewRequest(
+        isShortProbe: Bool = false,
         onCancelled: @escaping @Sendable () -> Void = {},
         _ operation: @escaping @Sendable (UInt64) async -> Void
     ) {
+        guard !isClosed else {
+            onCancelled()
+            return
+        }
         generation &+= 1
         let currentGen = generation
-        activeTask?.cancel()
-        // A replacement range may still need the same SMB block.
-        activeTask = Task { [weak self] in
-            guard !Task.isCancelled, let self, await self.isCurrent(generation: currentGen) else {
+        if !isShortProbe {
+            activeStreamOrder.append(currentGen)
+            while activeStreamOrder.count > maxConcurrentStreams {
+                let evictedGen = activeStreamOrder.removeFirst()
+                if let old = activeTasks.removeValue(forKey: evictedGen) {
+                    old.cancel()
+                }
+            }
+        }
+        let task = Task { [weak self] in
+            defer {
+                Task { [weak self] in
+                    await self?.finishRequest(generation: currentGen)
+                }
+            }
+            guard !Task.isCancelled, let self, await self.isActive(generation: currentGen) else {
                 onCancelled()
                 return
             }
             await operation(currentGen)
         }
+        activeTasks[currentGen] = task
     }
 
-    func isCurrent(generation gen: UInt64) -> Bool {
-        gen == generation
+    private func finishRequest(generation gen: UInt64) {
+        activeTasks.removeValue(forKey: gen)
+        activeStreamOrder.removeAll { $0 == gen }
+    }
+
+    func isActive(generation gen: UInt64) -> Bool {
+        !isClosed && activeTasks[gen] != nil
     }
 
     func readBytes(at offset: UInt64, count: Int) async throws -> Data {
@@ -152,8 +179,13 @@ private actor RegisteredStreamResource {
     }
 
     func close() async {
+        isClosed = true
         generation &+= 1
-        activeTask?.cancel()
+        for (_, task) in activeTasks {
+            task.cancel()
+        }
+        activeTasks.removeAll()
+        activeStreamOrder.removeAll()
         pending?.task.cancel()
         pending = nil
         cache.removeAll()
@@ -213,6 +245,7 @@ public actor LocalHTTPStreamProxy {
     private let maxCacheBytesPerResource: Int?
     private let queue = DispatchQueue(label: "com.orbiray.vfskit.loopback-proxy", qos: .userInitiated)
     private var listener: NWListener?
+    private var startTask: Task<UInt16, Error>?
     private var resources: [String: RegisteredStreamResource] = [:]
 
     public init(chunkSize: Int? = nil, maxCacheBytesPerResource: Int? = nil) {
@@ -224,58 +257,82 @@ public actor LocalHTTPStreamProxy {
         if isRunning, port != 0 {
             return port
         }
-
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host.ipv4(.loopback),
-            port: .any
-        )
-        let nwListener = try NWListener(using: params)
-        self.listener = nwListener
-
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            final class ResumeGuard: @unchecked Sendable {
-                private let lock = NSLock()
-                private var resumed = false
-                func tryResume() -> Bool {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    if resumed { return false }
-                    resumed = true
-                    return true
-                }
-            }
-            let guardFlag = ResumeGuard()
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if let assigned = nwListener.port?.rawValue, assigned > 0, guardFlag.tryResume() {
-                        continuation.resume(returning: assigned)
-                    }
-                case .failed(let err):
-                    if guardFlag.tryResume() {
-                        continuation.resume(throwing: err)
-                    }
-                default:
-                    break
-                }
-            }
-
-            nwListener.newConnectionHandler = { [weak self] connection in
-                Task { [weak self] in
-                    await self?.handleConnection(connection)
-                }
-            }
-
-            nwListener.start(queue: queue)
+        if let existing = startTask {
+            return try await existing.value
         }
 
-        self.port = boundPort
-        self.isRunning = true
-        return boundPort
+        let task = Task<UInt16, Error> {
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(
+                host: NWEndpoint.Host.ipv4(.loopback),
+                port: .any
+            )
+            let nwListener = try NWListener(using: params)
+            self.listener = nwListener
+
+            let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
+                final class ResumeGuard: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var resumed = false
+                    func tryResume() -> Bool {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        if resumed { return false }
+                        resumed = true
+                        return true
+                    }
+                }
+                let guardFlag = ResumeGuard()
+                nwListener.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if let assigned = nwListener.port?.rawValue, assigned > 0, guardFlag.tryResume() {
+                            continuation.resume(returning: assigned)
+                        }
+                    case .failed(let err):
+                        if guardFlag.tryResume() {
+                            continuation.resume(throwing: err)
+                        }
+                    case .cancelled:
+                        if guardFlag.tryResume() {
+                            continuation.resume(throwing: CancellationError())
+                        }
+                    default:
+                        break
+                    }
+                }
+
+                nwListener.newConnectionHandler = { [weak self] connection in
+                    Task { [weak self] in
+                        await self?.handleConnection(connection)
+                    }
+                }
+
+                nwListener.start(queue: queue)
+            }
+
+            self.port = boundPort
+            self.isRunning = true
+            return boundPort
+        }
+        startTask = task
+        do {
+            let bound = try await task.value
+            startTask = nil
+            return bound
+        } catch {
+            startTask = nil
+            if !isRunning {
+                listener?.cancel()
+                listener = nil
+            }
+            throw error
+        }
     }
 
     public func stop() async {
+        startTask?.cancel()
+        startTask = nil
         listener?.cancel()
         listener = nil
         isRunning = false
@@ -466,7 +523,8 @@ public actor LocalHTTPStreamProxy {
         }
 
         let finalResponseHeaders = responseHeaders
-        await resource.beginNewRequest(onCancelled: {
+        let isShortProbe = isPartial && targetRange.length <= 64 * 1024
+        await resource.beginNewRequest(isShortProbe: isShortProbe, onCancelled: {
             connection.cancel()
         }) { gen in
             guard await self.sendHeaderAsync(on: connection, status: status, headers: finalResponseHeaders) else {
@@ -481,8 +539,8 @@ public actor LocalHTTPStreamProxy {
                     connection.cancel()
                     return
                 }
-                let stillCurrentBeforeRead = await resource.isCurrent(generation: gen)
-                if !stillCurrentBeforeRead {
+                let stillActiveBeforeRead = await resource.isActive(generation: gen)
+                if !stillActiveBeforeRead {
                     connection.cancel()
                     return
                 }
@@ -495,8 +553,8 @@ public actor LocalHTTPStreamProxy {
                         connection.cancel()
                         return
                     }
-                    let stillCurrentAfterRead = await resource.isCurrent(generation: gen)
-                    if !stillCurrentAfterRead {
+                    let stillActiveAfterRead = await resource.isActive(generation: gen)
+                    if !stillActiveAfterRead {
                         connection.cancel()
                         return
                     }
@@ -509,7 +567,7 @@ public actor LocalHTTPStreamProxy {
                     cursor += UInt64(chunk.count)
                 } catch {
                     if !Task.isCancelled, !(error is CancellationError),
-                       let issue = PlaybackIssue.classify(error), await resource.isCurrent(generation: gen) {
+                       let issue = PlaybackIssue.classify(error), await resource.isActive(generation: gen) {
                         StreamIssues.shared.record(issue, token: token)
                     }
                     connection.cancel()
@@ -567,10 +625,57 @@ public actor LocalHTTPStreamProxy {
     }
 
     private nonisolated func sendChunkAsync(on connection: NWConnection, data: Data) async -> Bool {
-        await withCheckedContinuation { continuation in
-            connection.send(content: data, isComplete: false, completion: .contentProcessed { error in
-                continuation.resume(returning: error == nil)
-            })
+        final class SendGuard: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private var continuation: CheckedContinuation<Bool, Never>?
+            private var pendingResult: Bool?
+
+            func install(_ cont: CheckedContinuation<Bool, Never>) {
+                lock.lock()
+                if let result = pendingResult {
+                    resumed = true
+                    lock.unlock()
+                    cont.resume(returning: result)
+                    return
+                }
+                continuation = cont
+                lock.unlock()
+            }
+
+            func finish(_ value: Bool) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                if let cont = continuation {
+                    continuation = nil
+                    lock.unlock()
+                    cont.resume(returning: value)
+                } else {
+                    pendingResult = value
+                    lock.unlock()
+                }
+            }
+        }
+        let sendGuard = SendGuard()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                sendGuard.install(continuation)
+                if Task.isCancelled {
+                    connection.cancel()
+                    sendGuard.finish(false)
+                    return
+                }
+                connection.send(content: data, isComplete: false, completion: .contentProcessed { error in
+                    sendGuard.finish(error == nil)
+                })
+            }
+        } onCancel: {
+            connection.cancel()
+            sendGuard.finish(false)
         }
     }
 

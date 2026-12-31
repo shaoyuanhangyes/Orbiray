@@ -712,12 +712,13 @@ public final class ApplePictureInPictureCoordinator: NSObject,
     }
 
     private func bindBackgroundSafeSubscriptions(to controller: PlayerSessionController) {
-        // Combine 订阅在 iOS 后台依旧活跃，确保锁屏/AirPods 暂停、跳转、倍速或播完时立即同步 PiP 控制栏与时间轴。
+        // Combine 订阅在 iOS 后台依旧活跃；经主队列投递以确保读取到 @Published didSet 后的最新状态。
         Publishers.Merge3(
             controller.$state.map { _ in () },
             controller.$duration.map { _ in () },
             controller.$playbackRate.map { _ in () }
         )
+        .receive(on: DispatchQueue.main)
         .sink { [weak self] in
             guard let self, !self.isInvalidating else { return }
             self.sync(autoStartEnabled: self.lastAutoStartEnabled)
@@ -725,6 +726,7 @@ public final class ApplePictureInPictureCoordinator: NSObject,
         .store(in: &cancellables)
 
         controller.$currentTime
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, !self.isInvalidating else { return }
                 self.syncTimeIfDrifted()
@@ -850,6 +852,8 @@ public final class ApplePictureInPictureCoordinator: NSObject,
 
         if pip.isPictureInPictureActive {
             cancelPendingStart()
+            isRestoringUI = true
+            NotificationCenter.default.post(name: .orbirayPiPRestoreUserInterface, object: sessionID)
             pip.stopPictureInPicture()
             return nil
         }

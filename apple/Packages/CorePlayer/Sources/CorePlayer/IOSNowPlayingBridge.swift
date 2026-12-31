@@ -20,6 +20,7 @@ public final class IOSNowPlayingBridge {
     private var commandTokens: [(MPRemoteCommand, Any)] = []
     private var backgroundObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var onPreviousHandler: (() -> Void)?
@@ -43,6 +44,7 @@ public final class IOSNowPlayingBridge {
         }
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
         if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
         if let routeChangeObserver { NotificationCenter.default.removeObserver(routeChangeObserver) }
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
     }
@@ -132,9 +134,8 @@ public final class IOSNowPlayingBridge {
         registerOnMain(center.skipForwardCommand) { [weak self] event in
             guard let self, let controller = self.controller else { return .noActionableNowPlayingItem }
             let delta = (event as? MPSkipIntervalCommandEvent)?.interval ?? Self.configuredSkipInterval
-            let target = max(0, controller.duration > 0 ? min(controller.currentTime + delta, controller.duration) : controller.currentTime + delta)
-            controller.seek(to: target, exact: false)
-            self.pushLiveNowPlaying(elapsedOverride: target)
+            controller.seekBy(delta: delta, exact: false)
+            self.pushLiveNowPlaying(elapsedOverride: controller.currentTime)
             return .success
         }
 
@@ -142,9 +143,8 @@ public final class IOSNowPlayingBridge {
         registerOnMain(center.skipBackwardCommand) { [weak self] event in
             guard let self, let controller = self.controller else { return .noActionableNowPlayingItem }
             let delta = (event as? MPSkipIntervalCommandEvent)?.interval ?? Self.configuredSkipInterval
-            let target = max(0, controller.currentTime - delta)
-            controller.seek(to: target, exact: false)
-            self.pushLiveNowPlaying(elapsedOverride: target)
+            controller.seekBy(delta: -delta, exact: false)
+            self.pushLiveNowPlaying(elapsedOverride: controller.currentTime)
             return .success
         }
 
@@ -208,6 +208,21 @@ public final class IOSNowPlayingBridge {
         }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleWillEnterForeground()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleWillEnterForeground()
+                }
+            }
+        }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -363,6 +378,10 @@ public final class IOSNowPlayingBridge {
             NotificationCenter.default.removeObserver(foregroundObserver)
             self.foregroundObserver = nil
         }
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+            self.activeObserver = nil
+        }
         if let routeChangeObserver {
             NotificationCenter.default.removeObserver(routeChangeObserver)
             self.routeChangeObserver = nil
@@ -387,8 +406,7 @@ public final class IOSNowPlayingBridge {
     }
 
     private static var configuredSkipInterval: Double {
-        let saved = UserDefaults.standard.integer(forKey: "Orbiray.playback.skipSeconds")
-        return [10, 15, 30].contains(saved) ? Double(saved) : 10
+        SeekStepPreferences.load().shortSeconds
     }
 
     private func pushLiveNowPlaying(
@@ -457,7 +475,9 @@ public final class IOSNowPlayingBridge {
 
     private func handleWillEnterForeground() {
         guard isAttached, let controller else { return }
-        controller.mpvBackend.setBackgroundVideoSuspended(false)
+        if !controller.isPictureInPictureActive {
+            controller.mpvBackend.setBackgroundVideoSuspended(false)
+        }
         pushLiveNowPlaying()
     }
     #endif

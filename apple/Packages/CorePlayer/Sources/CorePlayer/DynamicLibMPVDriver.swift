@@ -692,6 +692,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     private var currentPlaylistEntryId: Int64 = 0
     private var pendingEndFileEvent: MPVEndFileEvent?
     private var isSeekPending = false
+    private var hasUserSeekPending = false
     private var lastSeekUptime: TimeInterval = 0
     private var lastObservedTimePos: Double?
     private var lastObservedDuration: Double?
@@ -721,6 +722,11 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     // SwiftUI can create the Metal view after the load task or an AVPlayer fallback.
     public func waitForSurface() async throws {
         guard !headlessMode, symbols != nil else { return }
+        #if os(iOS) || os(tvOS)
+        if UIApplication.shared.applicationState == .background || isBackgroundVideoSuspended || isPiPRenderModeActive {
+            return
+        }
+        #endif
         let deadline = ContinuousClock.now + .seconds(3)
         while attachedMetalLayer?.bounds.isEmpty != false {
             guard ContinuousClock.now < deadline else {
@@ -931,18 +937,63 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     }
 
     public func attachMetalLayer(_ layer: CAMetalLayer) {
+        let changed = (attachedMetalLayer !== layer)
         self.attachedMetalLayer = layer
+        guard changed, !headlessMode, let sym = symbols, let ctx = mpvHandle else { return }
+        #if os(iOS) || os(tvOS)
+        if isPiPRenderModeActive { return }
+        if pendingRestoreMetalVOAfterPiP {
+            if UIApplication.shared.applicationState != .background {
+                restoreMetalVOAfterPiP(ctx: ctx, sym: sym, smoothCrossfade: false)
+            }
+            return
+        }
+        if isBackgroundVideoSuspended || UIApplication.shared.applicationState == .background {
+            return
+        }
+        pipTransitionLock.withLock { pipTransitionGen &+= 1 }
+        drainPiPTransitionQueueIfSafe()
+        #endif
+        var rawPtr = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
+        _ = "wid".withCString { keyPtr in
+            withUnsafeMutableBytes(of: &rawPtr) { buf in
+                sym.setProperty(ctx, keyPtr, MPVFormat.int64.rawValue, buf.baseAddress)
+            }
+        }
+        _ = setProperty(ctx, sym: sym, key: "gpu-context", value: "moltenvk")
+        let targetVO = configuredVO.isEmpty ? "gpu-next" : configuredVO
+        _ = setProperty(ctx, sym: sym, key: "vo", value: targetVO)
+        if getStringProperty(ctx, sym: sym, key: "vid") == "no" {
+            _ = setProperty(ctx, sym: sym, key: "vid", value: suspendedVideoTrackID ?? "auto")
+            suspendedVideoTrackID = nil
+        }
+        updateVideoAspect()
     }
 
     public func detachMetalLayer(_ layer: CAMetalLayer) {
         guard attachedMetalLayer === layer else { return }
-        attachedMetalLayer = nil
         #if os(iOS) || os(tvOS)
         pipRestoreCheckToken &+= 1
         pipRevealPollTask?.cancel()
         pipRevealPollTask = nil
         pipTransitionLock.withLock { pipTransitionGen &+= 1 }
+        drainPiPTransitionQueueIfSafe()
+        if !headlessMode, !isPiPRenderModeActive, let sym = symbols, let ctx = mpvHandle {
+            if suspendedVideoTrackID == nil {
+                let currentVid = getStringProperty(ctx, sym: sym, key: "vid") ?? "auto"
+                suspendedVideoTrackID = (currentVid == "no" || currentVid.isEmpty) ? "auto" : currentVid
+            }
+            _ = setProperty(ctx, sym: sym, key: "vid", value: "no")
+            _ = setProperty(ctx, sym: sym, key: "vo", value: "null")
+            pendingRestoreMetalVOAfterPiP = true
+        }
+        #else
+        if !headlessMode, let sym = symbols, let ctx = mpvHandle {
+            _ = setProperty(ctx, sym: sym, key: "vid", value: "no")
+            _ = setProperty(ctx, sym: sym, key: "vo", value: "null")
+        }
         #endif
+        attachedMetalLayer = nil
     }
 
     #if os(iOS) || os(tvOS)
@@ -1245,16 +1296,26 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
                 return
             }
 
-            withExtendedLifetime(retainedMetalLayer) {
-                if let metalLayer = retainedMetalLayer {
-                    var rawPtr = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
-                    _ = "wid".withCString { keyPtr in
-                        withUnsafeMutableBytes(of: &rawPtr) { buf in
-                            sym.setProperty(mpvPtr, keyPtr, MPVFormat.int64.rawValue, buf.baseAddress)
-                        }
-                    }
-                    setProp("gpu-context", "moltenvk")
+            guard let metalLayer = retainedMetalLayer else {
+                setProp("vo", "null")
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.pipTransitionLock.withLock({ self.pipTransitionGen == token }) else { return }
+                    self.isExitingPiPRenderMode = false
+                    self.suspendedVideoTrackID = restoreVid
+                    self.pendingRestoreMetalVOAfterPiP = true
                 }
+                return
+            }
+
+            withExtendedLifetime(metalLayer) {
+                var rawPtr = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
+                _ = "wid".withCString { keyPtr in
+                    withUnsafeMutableBytes(of: &rawPtr) { buf in
+                        sym.setProperty(mpvPtr, keyPtr, MPVFormat.int64.rawValue, buf.baseAddress)
+                    }
+                }
+                setProp("gpu-context", "moltenvk")
                 setProp("hwdec", restoreHwdec)
                 setProp("vo", restoreVO)
                 setProp("vid", restoreVid)
@@ -1319,16 +1380,24 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             func setProp(_ k: String, _ v: String) {
                 _ = k.withCString { kp in v.withCString { vp in sym.setPropertyString(mpvPtr, kp, vp) } }
             }
-            withExtendedLifetime(retainedMetalLayer) {
-                if let metalLayer = retainedMetalLayer {
-                    var rawPtr = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
-                    _ = "wid".withCString { keyPtr in
-                        withUnsafeMutableBytes(of: &rawPtr) { buf in
-                            sym.setProperty(mpvPtr, keyPtr, MPVFormat.int64.rawValue, buf.baseAddress)
-                        }
-                    }
-                    setProp("gpu-context", "moltenvk")
+            guard let metalLayer = retainedMetalLayer else {
+                setProp("vo", "null")
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.pipTransitionLock.withLock({ self.pipTransitionGen == token }) else { return }
+                    self.suspendedVideoTrackID = restoreVid
+                    self.pendingRestoreMetalVOAfterPiP = true
                 }
+                return
+            }
+            withExtendedLifetime(metalLayer) {
+                var rawPtr = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
+                _ = "wid".withCString { keyPtr in
+                    withUnsafeMutableBytes(of: &rawPtr) { buf in
+                        sym.setProperty(mpvPtr, keyPtr, MPVFormat.int64.rawValue, buf.baseAddress)
+                    }
+                }
+                setProp("gpu-context", "moltenvk")
                 setProp("hwdec", restoreHwdec)
                 setProp("vo", restoreVO)
                 setProp("vid", restoreVid)
@@ -1535,6 +1604,16 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
                 }
             }
         }
+        drainPendingEvents(ctx, sym: sym)
+        let mpvSeeking = getFlagProperty(ctx, sym: sym, key: "seeking")
+        if hasUserSeekPending {
+            let elapsedSinceSeek = ProcessInfo.processInfo.systemUptime - lastSeekUptime
+            if mpvSeeking || elapsedSinceSeek < 0.45 {
+                return lastObservedTimePos
+            }
+            hasUserSeekPending = false
+            isSeekPending = false
+        }
         if let pos = getDoubleProperty(ctx, sym: sym, key: "time-pos"), pos.isFinite, pos >= 0 {
             lastObservedTimePos = pos
             return pos
@@ -1562,6 +1641,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         let mpvSeeking = getFlagProperty(ctx, sym: sym, key: "seeking")
         if isSeekPending && !mpvSeeking && (ProcessInfo.processInfo.systemUptime - lastSeekUptime) >= 0.5 {
             isSeekPending = false
+            hasUserSeekPending = false
         }
 
         let pausedForCache = getFlagProperty(ctx, sym: sym, key: "paused-for-cache")
@@ -1570,7 +1650,8 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         let idleActive = getFlagProperty(ctx, sym: sym, key: "idle-active")
 
         let liveTime = getDoubleProperty(ctx, sym: sym, key: "time-pos")
-        if let liveTime, liveTime.isFinite, liveTime >= 0 {
+        if let liveTime, liveTime.isFinite, liveTime >= 0,
+           !(hasUserSeekPending && (mpvSeeking || (ProcessInfo.processInfo.systemUptime - lastSeekUptime) < 0.45)) {
             lastObservedTimePos = liveTime
         }
         let liveDuration = getDoubleProperty(ctx, sym: sym, key: "duration")
@@ -1702,7 +1783,10 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
                 pendingEndFileEvent = nil
             case MPVEventID.videoReconfig.rawValue, MPVEventID.playbackRestart.rawValue:
                 updateVideoAspect()
-                if ev.eventId == MPVEventID.playbackRestart.rawValue { isSeekPending = false }
+                if ev.eventId == MPVEventID.playbackRestart.rawValue {
+                    isSeekPending = false
+                    hasUserSeekPending = false
+                }
             case MPVEventID.seek.rawValue:
                 isSeekPending = true
                 lastSeekUptime = ProcessInfo.processInfo.systemUptime
@@ -1814,11 +1898,19 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
             #endif
             let restoreVid = suspendedVideoTrackID ?? "auto"
             suspendedVideoTrackID = nil
-            if getStringProperty(ctx, sym: sym, key: "vid") == "no" {
+            let wasVidDisabled = getStringProperty(ctx, sym: sym, key: "vid") == "no"
+            if wasVidDisabled {
                 _ = setProperty(ctx, sym: sym, key: "vid", value: restoreVid)
             }
             #if os(iOS) || os(tvOS)
             attachedMetalHostUIView?.setMetalLayerHiddenForPiP(false)
+            if wasVidDisabled,
+               getFlagProperty(ctx, sym: sym, key: "pause"),
+               queryStringProperty("seekable") == "yes",
+               let livePos = getDoubleProperty(ctx, sym: sym, key: "time-pos"),
+               livePos.isFinite, livePos >= 0 {
+                _ = runCommand(ctx, sym: sym, args: ["seek", String(format: "%.3f", livePos), "absolute+exact"])
+            }
             #else
             attachedMetalLayer?.isHidden = false
             #endif
@@ -1830,6 +1922,7 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
         currentPlaylistEntryId = 0
         pendingEndFileEvent = nil
         isSeekPending = false
+        hasUserSeekPending = false
         lastSeekUptime = 0
         lastObservedTimePos = nil
         lastObservedDuration = nil
@@ -1843,14 +1936,19 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     }
 
     public func seek(to seconds: Double, exact: Bool) {
-        guard let sym = symbols, let ctx = mpvHandle else { return }
+        guard seconds.isFinite, let sym = symbols, let ctx = mpvHandle else { return }
         resetSampling()
         pendingEndFileEvent = nil
-        isSeekPending = true
-        lastSeekUptime = ProcessInfo.processInfo.systemUptime
-        lastObservedTimePos = max(0, seconds)
+        // 先排空旧事件，防止上一次 seek 残留的 PLAYBACK_RESTART 提前清除本次 seek 保护。
+        drainPendingEvents(ctx, sym: sym)
         let mode = exact ? "absolute+exact" : "absolute+keyframes"
-        _ = runCommand(ctx, sym: sym, args: ["seek", String(format: "%.3f", seconds), mode])
+        let rc = runCommand(ctx, sym: sym, args: ["seek", String(format: "%.3f", max(0, seconds)), mode])
+        if rc >= 0 {
+            isSeekPending = true
+            hasUserSeekPending = true
+            lastSeekUptime = ProcessInfo.processInfo.systemUptime
+            lastObservedTimePos = max(0, seconds)
+        }
     }
 
     public func setRate(_ rate: Float) {
@@ -1919,14 +2017,17 @@ public final class DynamicLibMPVDriver: MPVEngineDriver {
     @discardableResult
     public func seekSubtitle(delta: Int) -> Bool {
         guard let sym = symbols, let ctx = mpvHandle, delta != 0 else { return false }
-        resetSampling()
-        pendingEndFileEvent = nil
-        isSeekPending = true
-        lastSeekUptime = ProcessInfo.processInfo.systemUptime
         let ok = runCommand(ctx, sym: sym, args: ["sub-seek", String(delta)]) >= 0
         if ok {
+            resetSampling()
+            pendingEndFileEvent = nil
+            isSeekPending = true
+            hasUserSeekPending = false
+            lastSeekUptime = ProcessInfo.processInfo.systemUptime
             drainPendingEvents(ctx, sym: sym)
-            if let live = getDoubleProperty(ctx, sym: sym, key: "time-pos"), live.isFinite, live >= 0 {
+            if !getFlagProperty(ctx, sym: sym, key: "seeking"),
+               let live = getDoubleProperty(ctx, sym: sym, key: "time-pos"),
+               live.isFinite, live >= 0 {
                 lastObservedTimePos = live
             }
         }

@@ -283,19 +283,33 @@ public actor SMBVFS: VFSFileSystem {
         }
     }
 
-    public func listDirectory(at relativePath: String = "") async throws -> [VFSEntry] {
+    private func withReconnectRetry<T>(_ operation: () async throws -> T) async throws -> T {
         try await ensureConnected()
+        do {
+            return try await operation()
+        } catch VFSError.connectionFailed {
+            isConnected = false
+            await client.disconnect()
+            try await ensureConnected()
+            return try await operation()
+        }
+    }
+
+    public func listDirectory(at relativePath: String = "") async throws -> [VFSEntry] {
         let normalizedRoot = try VFSPathNormalizer.normalize(endpoint.rootPath)
         let path = try resolveSMBPath(for: relativePath)
-        let entries = try await client.listDirectory(smbPath: path)
+        let entries = try await withReconnectRetry {
+            try await self.client.listDirectory(smbPath: path)
+        }
         return entries.map { rewriteEntryRelativePath($0, normalizedRoot: normalizedRoot) }
     }
 
     public func stat(at relativePath: String) async throws -> VFSEntry {
-        try await ensureConnected()
         let normalizedRoot = try VFSPathNormalizer.normalize(endpoint.rootPath)
         let path = try resolveSMBPath(for: relativePath)
-        let entry = try await client.stat(smbPath: path)
+        let entry = try await withReconnectRetry {
+            try await self.client.stat(smbPath: path)
+        }
         return rewriteEntryRelativePath(entry, normalizedRoot: normalizedRoot)
     }
 
@@ -326,28 +340,30 @@ public actor SMBVFS: VFSFileSystem {
     }
 
     public func openFile(at relativePath: String) async throws -> any VFSFileHandle {
-        try await ensureConnected()
         let path = try resolveSMBPath(for: relativePath)
-        let entry = try await client.stat(smbPath: path)
-        guard !entry.isDirectory else {
-            throw VFSError.invalidPath("Cannot open SMB directory as file: \(relativePath)")
+        return try await withReconnectRetry {
+            let entry = try await self.client.stat(smbPath: path)
+            guard !entry.isDirectory else {
+                throw VFSError.invalidPath("Cannot open SMB directory as file: \(relativePath)")
+            }
+            let opened = try await self.client.openReadOnly(smbPath: path)
+            return SMBFileHandle(
+                client: self.client,
+                remoteHandle: opened.handle,
+                length: opened.size,
+                contentType: entry.contentType
+            )
         }
-        let opened = try await client.openReadOnly(smbPath: path)
-        return SMBFileHandle(
-            client: client,
-            remoteHandle: opened.handle,
-            length: opened.size,
-            contentType: entry.contentType
-        )
     }
 
     public func deleteFile(at relativePath: String) async throws {
-        try await ensureConnected()
         let path = try resolveSMBPath(for: relativePath)
         guard !path.isEmpty else {
             throw VFSError.invalidPath("Cannot delete SMB root path")
         }
-        try await client.deleteFile(smbPath: path)
+        try await withReconnectRetry {
+            try await self.client.deleteFile(smbPath: path)
+        }
     }
 
     public func renameItem(at relativePath: String, to newName: String) async throws -> String {
@@ -358,13 +374,14 @@ public actor SMBVFS: VFSFileSystem {
               cleanedNewName != ".", cleanedNewName != ".." else {
             throw VFSError.invalidPath("Invalid destination filename: \(newName)")
         }
-        try await ensureConnected()
         let normalizedRel = try VFSPathNormalizer.normalize(relativePath)
         let parentRel = (normalizedRel as NSString).deletingLastPathComponent
         let newRel = (parentRel.isEmpty || parentRel == ".") ? cleanedNewName : "\(parentRel)/\(cleanedNewName)"
         let oldSMB = try resolveSMBPath(for: normalizedRel)
         let newSMB = try resolveSMBPath(for: newRel)
-        try await client.rename(from: oldSMB, to: newSMB)
+        try await withReconnectRetry {
+            try await self.client.rename(from: oldSMB, to: newSMB)
+        }
         return newRel
     }
 }

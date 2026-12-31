@@ -89,6 +89,11 @@ public final class AVBackend: PlayerProtocol {
     }
     public let avPlayer: AVPlayer
     private var loadRevision: UInt64 = 0
+    private var pendingSeekRevision: UInt64 = 0
+    private var pendingSeekTarget: Double?
+    private var pendingSeekUptime: TimeInterval = 0
+    private var audioSelectionRevision: UInt64 = 0
+    private var subtitleSelectionRevision: UInt64 = 0
     private var timeObserverToken: Any?
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
@@ -135,6 +140,11 @@ public final class AVBackend: PlayerProtocol {
         }
         videoOutput = nil
         avPlayer.pause()
+        pendingSeekRevision &+= 1
+        pendingSeekTarget = nil
+        pendingSeekUptime = 0
+        audioSelectionRevision &+= 1
+        subtitleSelectionRevision &+= 1
         state = .loading
         currentTime = max(0, startPosition)
         duration = 0
@@ -227,31 +237,62 @@ public final class AVBackend: PlayerProtocol {
         PlaybackAudioSession.activateForMoviePlayback()
         avPlayer.defaultRate = playbackRate
         if state == .ended {
-            let capturedRev = loadRevision
-            state = .buffering
-            currentTime = 0
-            onTimeUpdate?(0, duration)
-            avPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                Task { @MainActor [weak self] in
-                    guard let self, self.loadRevision == capturedRev, self.state != .paused, self.state != .idle else { return }
-                    guard finished || self.avPlayer.currentTime().seconds < 1 else { return }
-                    self.avPlayer.defaultRate = self.playbackRate
-                    self.avPlayer.play()
-                    self.state = .playing
-                }
-            }
+            seekAndPlay(to: 0, exact: true)
             return
         }
         avPlayer.play()
         state = .playing
     }
 
+    /// 先精确寻址再起播（用于片尾重播、AVPlayer A-B 循环与单句复读），避免在 EOF 上直接 `play()` 引发竞态或卡死在 `.buffering`。
+    public func seekAndPlay(to seconds: Double, exact: Bool = true) {
+        guard seconds.isFinite, avPlayer.currentItem != nil else { return }
+        let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        let tolerance: CMTime = exact ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
+        let capturedRev = loadRevision
+        pendingSeekRevision &+= 1
+        let capturedSeekRev = pendingSeekRevision
+        pendingSeekTarget = clamped
+        pendingSeekUptime = ProcessInfo.processInfo.systemUptime
+        PlaybackAudioSession.activateForMoviePlayback()
+        avPlayer.defaultRate = playbackRate
+        state = .buffering
+        currentTime = clamped
+        onTimeUpdate?(currentTime, duration)
+        avPlayer.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.loadRevision == capturedRev,
+                      self.pendingSeekRevision == capturedSeekRev else { return }
+                self.pendingSeekTarget = nil
+                guard self.state != .paused, self.state != .idle else { return }
+                let actual = self.avPlayer.currentTime().seconds
+                guard finished || (actual.isFinite && abs(actual - clamped) < 1.0) else {
+                    if self.state == .buffering {
+                        self.state = .paused
+                    }
+                    return
+                }
+                if actual.isFinite && actual >= 0 {
+                    self.currentTime = self.duration > 0 ? min(actual, self.duration) : actual
+                    self.onTimeUpdate?(self.currentTime, self.duration)
+                }
+                self.avPlayer.defaultRate = self.playbackRate
+                self.avPlayer.play()
+                self.state = .playing
+            }
+        }
+    }
+
     public func pause() {
         avPlayer.pause()
-        let liveSecs = avPlayer.currentTime().seconds
-        if liveSecs.isFinite && liveSecs >= 0 {
-            currentTime = duration > 0 ? min(liveSecs, duration) : liveSecs
-            onTimeUpdate?(currentTime, duration)
+        if pendingSeekTarget == nil {
+            let liveSecs = avPlayer.currentTime().seconds
+            if liveSecs.isFinite && liveSecs >= 0 {
+                currentTime = duration > 0 ? min(liveSecs, duration) : liveSecs
+                onTimeUpdate?(currentTime, duration)
+            }
         }
         switch state {
         case .playing, .buffering, .ready:
@@ -262,14 +303,22 @@ public final class AVBackend: PlayerProtocol {
     }
 
     public func seek(to seconds: Double, exact: Bool = false) {
+        guard seconds.isFinite, avPlayer.currentItem != nil else { return }
         let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         let tolerance: CMTime = exact ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
         let capturedRev = loadRevision
+        pendingSeekRevision &+= 1
+        let capturedSeekRev = pendingSeekRevision
+        pendingSeekTarget = clamped
+        pendingSeekUptime = ProcessInfo.processInfo.systemUptime
         avPlayer.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
-            guard finished else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.loadRevision == capturedRev else { return }
+                guard let self,
+                      self.loadRevision == capturedRev,
+                      self.pendingSeekRevision == capturedSeekRev else { return }
+                self.pendingSeekTarget = nil
+                guard finished else { return }
                 let actual = self.avPlayer.currentTime().seconds
                 if actual.isFinite && actual >= 0 {
                     self.currentTime = self.duration > 0 ? min(actual, self.duration) : actual
@@ -313,9 +362,14 @@ public final class AVBackend: PlayerProtocol {
     public func selectAudioTrack(id: Int) {
         guard let item = avPlayer.currentItem else { return }
         let capturedRev = loadRevision
+        audioSelectionRevision &+= 1
+        let capturedSelectionRev = audioSelectionRevision
         Task { [weak self] in
             guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) else { return }
-            guard let self, self.loadRevision == capturedRev, self.avPlayer.currentItem === item else { return }
+            guard let self,
+                  self.loadRevision == capturedRev,
+                  self.audioSelectionRevision == capturedSelectionRev,
+                  self.avPlayer.currentItem === item else { return }
             if id >= 0 && id < self.audioOptions.count {
                 item.select(self.audioOptions[id], in: group)
                 for idx in self.audioTracks.indices {
@@ -329,9 +383,14 @@ public final class AVBackend: PlayerProtocol {
     public func selectSubtitleTrack(id: Int) {
         guard let item = avPlayer.currentItem else { return }
         let capturedRev = loadRevision
+        subtitleSelectionRevision &+= 1
+        let capturedSelectionRev = subtitleSelectionRevision
         Task { [weak self] in
             guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
-            guard let self, self.loadRevision == capturedRev, self.avPlayer.currentItem === item else { return }
+            guard let self,
+                  self.loadRevision == capturedRev,
+                  self.subtitleSelectionRevision == capturedSelectionRev,
+                  self.avPlayer.currentItem === item else { return }
             if id < 0 {
                 item.select(nil, in: group)
             } else if id < self.subtitleOptions.count {
@@ -612,6 +671,11 @@ public final class AVBackend: PlayerProtocol {
         videoOutput = nil
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
+        pendingSeekRevision &+= 1
+        pendingSeekTarget = nil
+        pendingSeekUptime = 0
+        audioSelectionRevision &+= 1
+        subtitleSelectionRevision &+= 1
         currentTime = 0
         duration = 0
         audioTracks = []
@@ -732,6 +796,12 @@ public final class AVBackend: PlayerProtocol {
         timeObserverToken = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
                 guard let self, self.loadRevision == revision else { return }
+                if self.pendingSeekTarget != nil {
+                    if ProcessInfo.processInfo.systemUptime - self.pendingSeekUptime < 1.5 {
+                        return
+                    }
+                    self.pendingSeekTarget = nil
+                }
                 let secs = time.seconds
                 if secs.isFinite && secs >= 0 {
                     self.currentTime = secs
@@ -747,6 +817,11 @@ public final class AVBackend: PlayerProtocol {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.loadRevision == revision else { return }
+                if let pendingTarget = self.pendingSeekTarget,
+                   self.duration > 0,
+                   pendingTarget < max(0, self.duration - 0.5) {
+                    return
+                }
                 self.state = .ended
             }
         }

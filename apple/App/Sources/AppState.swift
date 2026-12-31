@@ -1140,6 +1140,10 @@ public final class OrbirayAppState: ObservableObject {
         }
         let now = Date()
         if positionSec <= 0 {
+            // 已观看完成的影片重开后尚未起播（0:00 立即暂停/关闭）时，绝不覆盖为「清除/未看」墓碑，防止误清已看记录与同步删除。
+            if let existing = progress[itemId], isCompleted(existing) {
+                return
+            }
             progress[itemId] = EpisodeProgressSnapshot.cleared(at: now)
         } else if positionSec >= durationSec * Self.completionThreshold {
             // 播完后保留完成记录（夹紧到 durationSec），避免重新变成未看或回退第一集。
@@ -1249,6 +1253,7 @@ public final class OrbirayAppState: ObservableObject {
         scans.removeValue(forKey: id)?.cancel()
         scanningNetworkSourceIDs.remove(id)
         networkScanSummaries[id] = nil
+        updateRows()
     }
 
     // Keep the metadata pipeline bounded; never enqueue the entire NAS at once.
@@ -1304,9 +1309,14 @@ public final class OrbirayAppState: ObservableObject {
 
     @MainActor
     private final class ProgressiveScanState {
-        var task: Task<Void, Never>?
+        var tasks: [Task<Void, Never>] = []
         var streamedCacheKeys: Set<String> = []
         var streamedPaths: Set<String> = []
+
+        func cancelAll() {
+            for t in tasks { t.cancel() }
+            tasks.removeAll()
+        }
     }
 
     private func handleProgressiveScanBatch(
@@ -1329,14 +1339,18 @@ public final class OrbirayAppState: ObservableObject {
             }
         }
         guard !reps.isEmpty else { return }
-        let previous = progressive.task
-        progressive.task = Task { @MainActor [weak self] in
-            guard let self, !Task.isCancelled else { return }
+        let previous = progressive.tasks.last
+        let sourceID = source.id
+        let nextTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled,
+                  self.allSources.contains(where: { $0.id == sourceID }) else { return }
             try? await self.tmdbMetadataCache.rememberGallery(source: source, files: batchFiles, replaceAll: false)
             await previous?.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  self.allSources.contains(where: { $0.id == sourceID }) else { return }
             await self.matchArtwork(reps, sourceKey: sourceKey, apiKey: apiKey, concurrency: 6, fastFirstPaint: true)
         }
+        progressive.tasks.append(nextTask)
     }
 
     public func scheduleScan(_ id: String, restart: Bool = false, fullRescan: Bool = false) {
@@ -1356,7 +1370,7 @@ public final class OrbirayAppState: ObservableObject {
         guard !Task.isCancelled else { return }
         let progressive = ProgressiveScanState()
         defer {
-            progressive.task?.cancel()
+            progressive.cancelAll()
             if !Task.isCancelled {
                 scans[id] = nil
                 scanningNetworkSourceIDs.remove(id)
@@ -1393,8 +1407,8 @@ public final class OrbirayAppState: ObservableObject {
 
             let (files, skipped) = try await discover(source, onBatch: batchHandler)
             try Task.checkCancellation()
-            await progressive.task?.value
-            progressive.task = nil
+            await progressive.tasks.last?.value
+            progressive.tasks.removeAll()
 
             let nextFingerprints = Dictionary(
                 files.map { ($0.relativePath, "\($0.size)|\($0.modifiedAt?.timeIntervalSince1970 ?? 0)") },
@@ -3001,7 +3015,7 @@ public final class OrbirayAppState: ObservableObject {
         let folderOverride = exclusiveSeriesFolderOverride(
             for: targetFiles,
             title: title,
-            isSeriesCandidate: candidate.mediaType == "tv"
+            isSeriesCandidate: candidate.isTV
         )
         let apiKey = currentTMDBAPIKey()
         var primaryUpdated: VideoEntryDetailMetadata?
@@ -3219,6 +3233,7 @@ public final class OrbirayAppState: ObservableObject {
                 )
             }
             guard !Task.isCancelled, browsingFolder?.id == capturedSourceId else { return }
+            localDisplaySnapshotCache.removeAll()
             LocalPosterImageCache.shared.invalidateAll()
             await reloadBrowser()
             await refreshGallery()
@@ -3232,28 +3247,38 @@ public final class OrbirayAppState: ObservableObject {
     public func loadLocalEntryDetailMetadata(for entry: VFSEntry, siblings: [VFSEntry]) async -> VideoEntryDetailMetadata? {
         let companion = VideoFilenameMetadataParser.findCompanionEntries(for: entry, in: siblings)
         let fallbackTitle = VideoFilenameMetadataParser.parse(filename: entry.name).cleanTitle
+        let nfoURL = companion.nfo.flatMap { try? localVFS.resolveURL(for: $0.relativePath) }
+        let backdropURL = companion.backdrop.flatMap { try? localVFS.resolveURL(for: $0.relativePath) }
+        let logoURL = companion.logo.flatMap { try? localVFS.resolveURL(for: $0.relativePath) }
+        let samePosterAsBackdrop = (companion.poster?.relativePath == companion.backdrop?.relativePath)
+        let posterURL = samePosterAsBackdrop ? nil : companion.poster.flatMap { try? localVFS.resolveURL(for: $0.relativePath) }
 
-        var parsedNFO: VideoEntryDetailMetadata?
-        if let nfo = companion.nfo,
-           let url = try? localVFS.resolveURL(for: nfo.relativePath),
-           let data = try? Data(contentsOf: url),
-           let xml = String(data: data, encoding: .utf8) {
-            parsedNFO = VideoFilenameMetadataParser.parseNFO(xml: xml, fallbackTitle: fallbackTitle)
-        }
+        let localPayload = await Task.detached(priority: .userInitiated) { () -> (nfo: VideoEntryDetailMetadata?, backdrop: Data?, logo: Data?, poster: Data?) in
+            func readBoundedFile(_ url: URL?, maxBytes: Int) -> Data? {
+                guard let url else { return nil }
+                if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > maxBytes {
+                    return nil
+                }
+                guard let data = try? Data(contentsOf: url), data.count <= maxBytes else { return nil }
+                return data
+            }
+            let parsedNFO: VideoEntryDetailMetadata? = {
+                guard let data = readBoundedFile(nfoURL, maxBytes: 2 * 1024 * 1024),
+                      let xml = String(data: data, encoding: .utf8) else { return nil }
+                return VideoFilenameMetadataParser.parseNFO(xml: xml, fallbackTitle: fallbackTitle)
+            }()
+            let backdropData = readBoundedFile(backdropURL, maxBytes: 8 * 1024 * 1024)
+            let logoData = readBoundedFile(logoURL, maxBytes: 4 * 1024 * 1024)
+            let posterData = samePosterAsBackdrop
+                ? backdropData
+                : readBoundedFile(posterURL, maxBytes: 6 * 1024 * 1024)
+            return (parsedNFO, backdropData, logoData, posterData)
+        }.value
 
-        func readLocalImage(_ item: VFSEntry?, maxBytes: Int) -> Data? {
-            guard let item,
-                  let url = try? localVFS.resolveURL(for: item.relativePath),
-                  let data = try? Data(contentsOf: url),
-                  data.count <= maxBytes else { return nil }
-            return data
-        }
-
-        let backdropData = readLocalImage(companion.backdrop, maxBytes: 8 * 1024 * 1024)
-        let logoData = readLocalImage(companion.logo, maxBytes: 4 * 1024 * 1024)
-        let posterData = companion.poster?.relativePath == companion.backdrop?.relativePath
-            ? backdropData
-            : readLocalImage(companion.poster, maxBytes: 6 * 1024 * 1024)
+        let parsedNFO = localPayload.nfo
+        let backdropData = localPayload.backdrop
+        let logoData = localPayload.logo
+        let posterData = localPayload.poster
 
         let isTVEpisode = VideoFilenameMetadataParser.extractSeasonEpisode(from: entry) != nil
         let tmdbMeta: VideoEntryDetailMetadata?
@@ -4062,13 +4087,23 @@ public final class OrbirayAppState: ObservableObject {
                 .appendingPathComponent("orbiray-remote-subs", isDirectory: true)
                 .appendingPathComponent(playbackSessionId, isDirectory: true)
             let subtitles: @Sendable () async -> [SubtitleChoice] = {
+                let parent = (entry.relativePath as NSString).deletingLastPathComponent
+                let canReuseKnown: Bool = {
+                    guard let knownEntries, !knownEntries.isEmpty else { return false }
+                    // 海报网格平铺展开（flattenMultiSeasonFolders）会剥离 .srt/.ass 伴随文件且混入子目录条目；
+                    // 仅当全部条目位于当前视频的真实父目录且包含非视频伴随项（或显式列表浏览）时才直接复用，否则按真实父目录列举以防丢字幕。
+                    let sameParent = knownEntries.allSatisfy {
+                        ($0.relativePath as NSString).deletingLastPathComponent == parent
+                    }
+                    let hasSubtitleEntry = knownEntries.contains { !$0.isDirectory && !$0.isPlayableVideo }
+                    return sameParent && hasSubtitleEntry
+                }()
                 let siblings: [VFSEntry]
-                if let knownEntries {
+                if canReuseKnown, let knownEntries {
                     siblings = knownEntries
                 } else {
                     guard [.smb, .webdav, .http].contains(session.config.protocolKind) else { return [] }
                     let reader = await session.subtitleReader()
-                    let parent = (entry.relativePath as NSString).deletingLastPathComponent
                     let listing = try? await reader.listDirectory(at: parent)
                     await reader.disconnect()
                     guard !Task.isCancelled, let listing else { return [] }

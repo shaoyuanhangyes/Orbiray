@@ -151,6 +151,7 @@ public struct IOSHUD: View {
     @State private var didDragVR = false
     @State private var scrubThumbnail: CGImage?
     @State private var scrubThumbnailTask: Task<Void, Never>?
+    @State private var lastThumbnailRequestKey: String?
     @State private var notice: String?
     @State private var importing = false
     @State private var isLocked = false
@@ -411,12 +412,25 @@ public struct IOSHUD: View {
                         notice = PlaybackTimeFormatter.formatRate(rates[nextIdx])
                     },
                     onCycleSubtitle: {
-                        if let next = controller.subtitleTracks.first(where: { !$0.isSelected }) {
-                            controller.selectSubtitleTrack(id: next.id)
-                            notice = MediaTrackFormatter.displayTitle(for: next)
-                        } else {
+                        let tracks = controller.subtitleTracks
+                        guard !tracks.isEmpty else {
                             controller.selectSubtitleTrack(id: -1)
                             notice = uiText("关闭字幕", "Subtitles Off")
+                            return
+                        }
+                        if let cur = tracks.firstIndex(where: \.isSelected) {
+                            if cur + 1 < tracks.count {
+                                let next = tracks[cur + 1]
+                                controller.selectSubtitleTrack(id: next.id)
+                                notice = MediaTrackFormatter.displayTitle(for: next)
+                            } else {
+                                controller.selectSubtitleTrack(id: -1)
+                                notice = uiText("关闭字幕", "Subtitles Off")
+                            }
+                        } else {
+                            let first = tracks[0]
+                            controller.selectSubtitleTrack(id: first.id)
+                            notice = MediaTrackFormatter.displayTitle(for: first)
                         }
                     },
                     onCycleAudio: {
@@ -435,7 +449,25 @@ public struct IOSHUD: View {
         .onAppear {
             gestureState.volume = Double(systemVolumeBridge.currentOutputVolume)
             gestureState.brightness = Double(activeWindowScene?.screen.brightness ?? 0.7)
+            if controller.activeBackendType == .mpv && !controller.isPictureInPictureActive {
+                controller.mpvBackend.setBackgroundVideoSuspended(false)
+            }
             ensurePiPCoordinator().sync(autoStartEnabled: autoBackgroundPiPEnabled)
+        }
+        .onChange(of: controller.state.isPlaying) { _, playing in
+            if playing {
+                if visibility.isVisible && panel == nil && scrubbing == nil {
+                    visibility.scheduleAutoHide(isPlaying: true)
+                }
+            } else {
+                visibility.reveal(isPlaying: false)
+            }
+        }
+        .onChange(of: controller.currentMediaURL) { _, _ in
+            scrubThumbnailTask?.cancel()
+            scrubThumbnailTask = nil
+            scrubThumbnail = nil
+            lastThumbnailRequestKey = nil
         }
         .modifier(iosPiPObserverModifier)
         .onChange(of: isLocked) { _, locked in
@@ -480,7 +512,12 @@ public struct IOSHUD: View {
         .onChange(of: isScrubbingTimeline) { _, active in
             if !active && scrubbing != nil {
                 scrubThumbnailTask?.cancel()
+                scrubThumbnailTask = nil
                 scrubThumbnail = nil
+                lastThumbnailRequestKey = nil
+                scrubLastDragX = nil
+                scrubSpeedFactor = 1.0
+                lastScrubChapterID = nil
                 scrubbing = nil
                 updateIOSInteractionLock()
                 reveal()
@@ -545,12 +582,14 @@ public struct IOSHUD: View {
     }
 
     private func clearBackdropDragState() {
-        if activeDragAxis != nil {
+        if activeDragAxis != nil || didDragVR {
             lastGestureEndUptime = ProcessInfo.processInfo.systemUptime
         }
         gestureState.seekPreviewSeconds = nil
         activeDragAxis = nil
         activeGauge = nil
+        lastVRDragTranslation = .zero
+        didDragVR = false
     }
 
     private func gestureBackdrop(proxy: GeometryProxy) -> some View {
@@ -998,17 +1037,24 @@ public struct IOSHUD: View {
                             if chapID != nil { IOSHaptics.selection() }
                         }
                         if let url = controller.currentMediaURL {
-                            scrubThumbnailTask?.cancel()
-                            scrubThumbnailTask = Task {
-                                let img = await controller.thumbnailGenerator.thumbnail(for: url, at: target)
-                                guard !Task.isCancelled, controller.currentMediaURL == url else { return }
-                                scrubThumbnail = img
+                            let bucket = Int((max(0, target) / 5.0).rounded())
+                            let reqKey = "\(url.absoluteString)#\(bucket)"
+                            if lastThumbnailRequestKey != reqKey {
+                                lastThumbnailRequestKey = reqKey
+                                scrubThumbnailTask?.cancel()
+                                scrubThumbnailTask = Task {
+                                    let img = await controller.thumbnailGenerator.thumbnail(for: url, at: target)
+                                    guard !Task.isCancelled, controller.currentMediaURL == url else { return }
+                                    scrubThumbnail = img
+                                }
                             }
                         }
                     }
                     .onEnded { _ in
                         scrubThumbnailTask?.cancel()
+                        scrubThumbnailTask = nil
                         scrubThumbnail = nil
+                        lastThumbnailRequestKey = nil
                         scrubLastDragX = nil
                         scrubSpeedFactor = 1.0
                         lastScrubChapterID = nil
@@ -1318,18 +1364,23 @@ public struct IOSHUD: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     Divider()
                     Text(uiText("多声道 LPCM 输出", "Multichannel LPCM Output")).font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        ForEach(AudioOutputChannelLayout.allCases) { layout in
-                            Button(layout.displayName) {
-                                controller.setAudioOutputChannelLayout(layout)
-                                notice = layout.displayName
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(AudioOutputChannelLayout.allCases) { layout in
+                                Button(layout.displayName) {
+                                    controller.setAudioOutputChannelLayout(layout)
+                                    notice = layout.displayName
+                                }
+                                .font(.caption)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(controller.audioOutputChannelLayout == layout ? Color.white.opacity(0.28) : Color.white.opacity(0.08), in: Capsule())
                             }
-                            .font(.caption)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(controller.audioOutputChannelLayout == layout ? Color.white.opacity(0.28) : Color.white.opacity(0.08), in: Capsule())
                         }
+                        .padding(.horizontal, 2)
+                        .padding(.vertical, 2)
                     }
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(uiText("蓝牙延迟补偿", "Bluetooth Sync")).font(.subheadline)
@@ -1748,6 +1799,7 @@ private struct IPadKeyboardAndTrackpadBridge: UIViewControllerRepresentable {
 
     final class KeyHostController: UIViewController {
         var isEnabled = true
+        var lastAppliedEnabled = false
         var onTogglePlayPause: (() -> Void)?
         var onSeekDelta: ((Double) -> Void)?
         var onVolumeDelta: ((Double) -> Void)?
@@ -1808,12 +1860,38 @@ private struct IPadKeyboardAndTrackpadBridge: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: KeyHostController, context: Context) {
+        let wasEnabled = uiViewController.lastAppliedEnabled
         sync(uiViewController)
-        if isEnabled && !uiViewController.isFirstResponder {
-            uiViewController.becomeFirstResponder()
-        } else if !isEnabled && uiViewController.isFirstResponder {
+        uiViewController.lastAppliedEnabled = isEnabled
+        let hasPresentedModal = Self.hasPresentedModal(from: uiViewController)
+        if isEnabled && !hasPresentedModal {
+            if !wasEnabled && !uiViewController.isFirstResponder {
+                uiViewController.becomeFirstResponder()
+            }
+        } else if uiViewController.isFirstResponder {
             uiViewController.resignFirstResponder()
         }
+    }
+
+    private static func hasPresentedModal(from vc: UIViewController) -> Bool {
+        if vc.presentedViewController != nil { return true }
+        var cur = vc.view.window?.rootViewController
+        while let presented = cur?.presentedViewController {
+            var ancestor: UIViewController? = vc
+            var insidePresented = false
+            while let a = ancestor {
+                if a === presented {
+                    insidePresented = true
+                    break
+                }
+                ancestor = a.parent
+            }
+            if !insidePresented {
+                return true
+            }
+            cur = presented
+        }
+        return false
     }
 
     private func sync(_ vc: KeyHostController) {

@@ -518,6 +518,7 @@ public struct PhoneHome: View {
         _ item: GalleryDisplayItem,
         showProgress: Double?,
         captionOverride: String? = nil,
+        compact: Bool = false,
         metrics: AdaptiveLayoutMetrics
     ) -> some View {
         let count = unwatchedCount(for: item)
@@ -586,7 +587,7 @@ public struct PhoneHome: View {
                 }
             }.buttonStyle(.plain)
         }
-        .frame(width: metrics.heroCardWidth)
+        .frame(width: compact ? (metrics.heroCardWidth * 0.86).rounded() : metrics.heroCardWidth)
         .contextMenu {
             Button(uiText("查看详情", "Details"), systemImage: "info.circle") { open(item.selection) }
             Button(showProgress != nil ? uiText("继续播放", "Resume") : uiText("立即播放", "Play"), systemImage: "play.fill") { play(playSelection) }
@@ -801,10 +802,10 @@ public struct PhoneHome: View {
                                             }
                                         }
                                     } else {
+                                        let isCompact = homeStore.config.continueWatchingStyle == .compact
                                         row(metrics: metrics) {
                                             ForEach(activeWatchingEntries.prefix(16), id: \.0.id) { entry in
-                                                hero(entry.0, showProgress: entry.1, captionOverride: entry.2, metrics: metrics)
-                                                    .scaleEffect(homeStore.config.continueWatchingStyle == .compact ? 0.88 : 1.0, anchor: .topLeading)
+                                                hero(entry.0, showProgress: entry.1, captionOverride: entry.2, compact: isCompact, metrics: metrics)
                                             }
                                         }
                                     }

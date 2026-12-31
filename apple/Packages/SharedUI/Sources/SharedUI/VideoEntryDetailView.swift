@@ -747,12 +747,26 @@ public enum VideoFilenameMetadataParser {
         }
         guard !pathIsTheatrical else { return nil }
         let stem = (entry.name as NSString).deletingPathExtension
-        guard let range = stem.range(of: #"^\d{1,4}(?=$|[ ._-]|[集话])"#, options: .regularExpression),
+        guard let range = stem.range(of: #"^\d{1,4}(?=$|[ ._-]|[集话話])"#, options: .regularExpression),
               let n = Int(stem[range]), n > 0 else { return nil }
-        // 避免将电影开头的 4 位年份（如 1994 / 2024）误判为集号（除非明确带有「集/话」或父目录带季号）
-        let hasExplicitEpisodeSuffix = stem[range.upperBound...].first.map { $0 == "集" || $0 == "话" } ?? false
-        if !hasExplicitEpisodeSuffix && season == nil && (1900...2099).contains(n) {
-            return nil
+        let tail = String(stem[range.upperBound...])
+        let hasExplicitEpisodeSuffix = tail.first.map { $0 == "集" || $0 == "话" || $0 == "話" } ?? false
+        if !hasExplicitEpisodeSuffix && season == nil {
+            // 避免将电影开头的 4 位年份（如 1994 / 2024）或数字开头电影（如 `300.2006`、`12.Angry.Men.1957`、`007.Skyfall.2012`）误判为第 1 季第 N 集
+            if (1900...2099).contains(n) {
+                return nil
+            }
+            if tail.range(of: #"(?:^|[\s._\-\(\[])(?:19|20)\d{2}(?:$|[\s._\-\)\]])"#, options: .regularExpression) != nil {
+                return nil
+            }
+            let trailingTitleWords = tail.split(whereSeparator: { " ._-()[]".contains($0) })
+                .filter { token in
+                    token.range(of: #"^[A-Za-z]{2,}$"#, options: .regularExpression) != nil &&
+                    token.range(of: #"(?i)^(?:4k|uhd|hdr|dovi|dv|hevc|avc|aac|ac3|dts|flac|remux|web|dl|webrip|bluray|bdrip|x264|x265|h264|h265|10bit|8bit|chs|cht|eng|jpn|sub|raw|v\d+|final|end|sp|ova|oad)$"#, options: .regularExpression) == nil
+                }
+            if trailingTitleWords.count >= 2 {
+                return nil
+            }
         }
         return (season ?? 1, n)
     }
@@ -1038,9 +1052,35 @@ public struct VideoEntryDetailView: View {
             self.siblingVideos = flattened
             self.episodeSlotRepresentatives = representatives
             self.episodeVersionsByKey = sortedVersionsMap
-            self.movieVersionsByGroupKey = [:]
-            self.movieGroupKeyByPath = [:]
-            self.movieRepresentativeSiblings = []
+            // 混合目录（同时含电影与剧集/编号文件）中，仍为非剧集电影构建多版本分组，确保打开电影时版本选择与同类卡片正常分组。
+            if !sortedUnparsed.isEmpty {
+                var groups: [String: [VFSEntry]] = [:]
+                var groupOrder: [String] = []
+                var pathToKey: [String: String] = Dictionary(minimumCapacity: sortedUnparsed.count)
+                for video in sortedUnparsed {
+                    let q = TMDBMetadataCacheService.extractSearchQuery(from: video.name)
+                    let normalized = q.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let gKey = normalized.isEmpty ? ("file:" + video.relativePath) : "\(normalized)|\(q.year ?? "")"
+                    if groups[gKey] == nil { groupOrder.append(gKey) }
+                    groups[gKey, default: []].append(video)
+                    pathToKey[video.relativePath] = gKey
+                }
+                var sortedGroups: [String: [VFSEntry]] = Dictionary(minimumCapacity: groups.count)
+                var reps: [VFSEntry] = []
+                reps.reserveCapacity(groupOrder.count)
+                for gKey in groupOrder {
+                    let sorted = VideoFilenameMetadataParser.sortVersions(groups[gKey] ?? [])
+                    sortedGroups[gKey] = sorted
+                    if let first = sorted.first { reps.append(first) }
+                }
+                self.movieVersionsByGroupKey = sortedGroups
+                self.movieGroupKeyByPath = pathToKey
+                self.movieRepresentativeSiblings = reps
+            } else {
+                self.movieVersionsByGroupKey = [:]
+                self.movieGroupKeyByPath = [:]
+                self.movieRepresentativeSiblings = []
+            }
         } else {
             self.episodeSlotRepresentatives = []
             self.episodeVersionsByKey = [:]
@@ -1757,7 +1797,12 @@ public struct VideoEntryDetailView: View {
                     .padding(.horizontal, metrics.isExpandedOrLarger ? 8 : 0)
                     .padding(.bottom, 4)
             }
-            .onChange(of: activeEntry.relativePath) { _, _ in expanded = false }
+            .onChange(of: initialEntry.relativePath) { _, _ in
+            if activeEntry.relativePath != initialEntry.relativePath {
+                activeEntry = initialEntry
+            }
+        }
+        .onChange(of: activeEntry.relativePath) { _, _ in expanded = false }
         }
         .background(Color.black.ignoresSafeArea())
         .buttonStyle(.plain).foregroundStyle(.white).preferredColorScheme(.dark)
@@ -1772,6 +1817,11 @@ public struct VideoEntryDetailView: View {
             #else
             desktopDetail
             #endif
+        }
+        .onChange(of: initialEntry.relativePath) { _, _ in
+            if activeEntry.relativePath != initialEntry.relativePath {
+                activeEntry = initialEntry
+            }
         }
         .onChange(of: activeEntry.relativePath) { _, _ in
             isMarkedWatched = resolvedWatchedState(for: activeEntry)

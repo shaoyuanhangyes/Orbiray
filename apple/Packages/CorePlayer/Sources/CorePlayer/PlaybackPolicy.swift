@@ -92,7 +92,12 @@ final class PlaybackMetalLayer: CAMetalLayer, @unchecked Sendable {
             }
             self.lock.withLock { self.observed = (time, black) }
         }
-        command.commit()
+        let committed: Bool = lock.withLock {
+            guard !isBackgroundSuspended else { return false }
+            command.commit()
+            return true
+        }
+        _ = committed
     }
 
     var presented: Int { lock.withLock { count } }

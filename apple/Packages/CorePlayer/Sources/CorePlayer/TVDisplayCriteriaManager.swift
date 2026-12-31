@@ -149,6 +149,9 @@ public final class TVDisplayCriteriaManager {
     private init() {}
 
     #if os(tvOS)
+    private var applyTask: Task<Void, Never>?
+    private var applyRevision: UInt64 = 0
+
     private var activeDisplayManager: AVDisplayManager? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
@@ -157,6 +160,9 @@ public final class TVDisplayCriteriaManager {
     }
 
     public func apply(target: DisplayMatchTarget) {
+        applyTask?.cancel()
+        applyTask = nil
+        applyRevision &+= 1
         guard TVDisplayMatchSettings.isEnabled else {
             reset()
             return
@@ -169,20 +175,40 @@ public final class TVDisplayCriteriaManager {
     }
 
     public func applyFromAVPlayerItem(_ item: AVPlayerItem?) {
+        applyTask?.cancel()
+        applyTask = nil
+        applyRevision &+= 1
         guard TVDisplayMatchSettings.isEnabled, let item else { return }
-        Task { @MainActor [weak self, weak item] in
+        let capturedRev = applyRevision
+        applyTask = Task { @MainActor [weak self, weak item] in
             guard let self, let item else { return }
             guard let videoTrack = try? await item.asset.loadTracks(withMediaType: .video).first else { return }
             let fps = (try? await videoTrack.load(.nominalFrameRate)) ?? 0
             let formats = (try? await videoTrack.load(.formatDescriptions)) ?? []
-            guard let rate = TVDisplayCriteriaPolicy.normalizedRefreshRate(from: Double(fps)),
+            guard !Task.isCancelled,
+                  self.applyRevision == capturedRev,
+                  TVDisplayMatchSettings.isEnabled,
+                  let rate = TVDisplayCriteriaPolicy.normalizedRefreshRate(from: Double(fps)),
                   let format = formats.first,
                   let manager = self.activeDisplayManager else { return }
             let criteria = AVDisplayCriteria(refreshRate: rate, formatDescription: format)
             manager.preferredDisplayCriteria = criteria
             let dims = CMVideoFormatDescriptionGetDimensions(format)
             let subType = CMFormatDescriptionGetMediaSubType(format)
-            let range: DisplayDynamicRangeKind = (subType == kCMVideoCodecType_DolbyVisionHEVC) ? .dolbyVision : .hdr10
+            let transfer = CMFormatDescriptionGetExtension(
+                format,
+                extensionKey: kCMFormatDescriptionExtension_TransferFunction
+            ) as? String
+            let range: DisplayDynamicRangeKind
+            if subType == kCMVideoCodecType_DolbyVisionHEVC {
+                range = .dolbyVision
+            } else if transfer == (kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ as String) {
+                range = .hdr10
+            } else if transfer == (kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String) {
+                range = .hlg
+            } else {
+                range = .sdr
+            }
             self.lastAppliedTarget = DisplayMatchTarget(
                 refreshRate: rate,
                 dynamicRange: range,
@@ -193,6 +219,9 @@ public final class TVDisplayCriteriaManager {
     }
 
     public func reset() {
+        applyTask?.cancel()
+        applyTask = nil
+        applyRevision &+= 1
         activeDisplayManager?.preferredDisplayCriteria = nil
         lastAppliedTarget = nil
     }

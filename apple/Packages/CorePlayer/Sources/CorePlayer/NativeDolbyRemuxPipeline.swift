@@ -312,6 +312,7 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
     public let sourceURL: URL
 
     private let symbols: LavfDynamicSymbols
+    private let inspection: StreamInspection
     private let segmentDuration: Double = 6.0
     private let segmentCount: Int
     private let workQueue = DispatchQueue(label: "com.orbiray.native-dolby-remux", qos: .userInitiated)
@@ -525,6 +526,7 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
     ) {
         self.sourceURL = sourceURL
         self.symbols = symbols
+        self.inspection = inspection
         self.probe = inspection.probe
         self.inCtx = inCtx
         self.videoInputIndex = inspection.videoStreamIndex
@@ -556,8 +558,7 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
         self.playlistURL = URL(string: "http://127.0.0.1:1/master.m3u8")! // placeholder overwritten below
         // 初始化 fMP4 muxer 与 init.mp4 头
         guard buildOutputMuxerAndInitSegment(inspection: inspection) else {
-            var tmp: OpaquePointer? = inCtx
-            symbols.closeInput(&tmp)
+            stop()
             return nil
         }
 
@@ -609,8 +610,28 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
         }
     }
 
-    private func buildOutputMuxerAndInitSegment(inspection: StreamInspection) -> Bool {
+    private func tearDownOutputMuxer() {
+        if bsfCtx != nil {
+            symbols.bsfFree(&bsfCtx)
+        }
+        if let out = outCtx {
+            let rawOut = UnsafeMutableRawPointer(out)
+            if let pb = UnsafeRawPointer(out).loadRawPtr(offset: Lavf63ABI.fmtPB) {
+                var dumpPtr: UnsafeMutablePointer<UInt8>?
+                _ = symbols.closeDynBuf(pb, &dumpPtr)
+                if let dumpPtr { symbols.avFree(UnsafeMutableRawPointer(dumpPtr)) }
+                rawOut.storeRawPtr(nil, offset: Lavf63ABI.fmtPB)
+            }
+            symbols.freeContext(out)
+            outCtx = nil
+        }
+        inputToOutputStream.removeAll()
+        inputTimeBases.removeAll()
+    }
+
+    private func buildOutputMuxerAndInitSegment(inspection: StreamInspection, updateInitSegment: Bool = true) -> Bool {
         guard let inCtx else { return false }
+        tearDownOutputMuxer()
         var allocatedOut: OpaquePointer?
         let rc = "mp4".withCString { fmtName in
             symbols.allocOutputContext2(&allocatedOut, nil, fmtName, nil)
@@ -716,7 +737,9 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
         defer { if let rawBytes { symbols.avFree(UnsafeMutableRawPointer(rawBytes)) } }
         guard headerRC >= 0, byteLen > 0, let rawBytes else { return false }
 
-        self.initSegmentData = Data(bytes: rawBytes, count: Int(byteLen))
+        if updateInitSegment {
+            self.initSegmentData = Data(bytes: rawBytes, count: Int(byteLen))
+        }
         return true
     }
 
@@ -744,7 +767,7 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
     private func renderSegment(index: Int) -> Data? {
         guard index >= 0 && index < segmentCount else { return nil }
         return workQueue.sync { () -> Data? in
-            guard !stopped, let inCtx, let outCtx else { return nil }
+            guard !stopped, let inCtx, self.outCtx != nil else { return nil }
             if let cached = segmentCache[index] {
                 return cached
             }
@@ -752,27 +775,32 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
             let segStart = Double(index) * segmentDuration
             let segEnd = Double(index + 1) * segmentDuration
 
-            // 若非紧邻顺序读取，定位到目标分片起点关键帧
+            // 若非紧邻顺序读取，重置 fMP4 muxer 与 BSF（避免向回寻址时触发 non-monotonic DTS 报错）再定位关键帧
             if index != nextSequentialSegment {
                 if bufferedPacket != nil {
                     symbols.packetFree(&bufferedPacket)
                 }
+                guard buildOutputMuxerAndInitSegment(inspection: inspection, updateInitSegment: false),
+                      self.outCtx != nil else {
+                    return nil
+                }
                 let targetTS = Int64((segStart * Lavf63ABI.avTimeBase).rounded())
                 _ = symbols.seekFrame(inCtx, -1, targetTS, Lavf63ABI.avSeekFlagBackward)
             }
+            guard let activeOutCtx = self.outCtx else { return nil }
 
             var dynPB: UnsafeMutableRawPointer?
             guard symbols.openDynBuf(&dynPB) >= 0, let pb = dynPB else { return nil }
-            UnsafeMutableRawPointer(outCtx).storeRawPtr(pb, offset: Lavf63ABI.fmtPB)
+            UnsafeMutableRawPointer(activeOutCtx).storeRawPtr(pb, offset: Lavf63ABI.fmtPB)
 
-            let rawOut = UnsafeRawPointer(outCtx)
+            let rawOut = UnsafeRawPointer(activeOutCtx)
             guard let outStreams = rawOut.loadRawPtr(offset: Lavf63ABI.fmtStreams)?
                 .assumingMemoryBound(to: UnsafeRawPointer?.self),
                   let pkt = symbols.packetAlloc() else {
                 var dump: UnsafeMutablePointer<UInt8>?
                 _ = symbols.closeDynBuf(pb, &dump)
                 if let dump { symbols.avFree(UnsafeMutableRawPointer(dump)) }
-                UnsafeMutableRawPointer(outCtx).storeRawPtr(nil, offset: Lavf63ABI.fmtPB)
+                UnsafeMutableRawPointer(activeOutCtx).storeRawPtr(nil, offset: Lavf63ABI.fmtPB)
                 return nil
             }
             var pktVar: UnsafeMutableRawPointer? = pkt
@@ -815,8 +843,9 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
                             rescalePacket(packet, from: bsfTBOut, to: outTB)
                             packet.storeInt32(outIdx, offset: Lavf63ABI.pktStreamIndex)
                             packet.storeInt64(-1, offset: Lavf63ABI.pktPos)
-                            _ = symbols.interleavedWriteFrame(outCtx, packet)
-                            wrotePackets += 1
+                            if symbols.interleavedWriteFrame(activeOutCtx, packet) >= 0 {
+                                wrotePackets += 1
+                            }
                             symbols.packetUnref(packet)
                         }
                     }
@@ -824,8 +853,9 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
                     rescalePacket(packet, from: inTB, to: outTB)
                     packet.storeInt32(outIdx, offset: Lavf63ABI.pktStreamIndex)
                     packet.storeInt64(-1, offset: Lavf63ABI.pktPos)
-                    _ = symbols.interleavedWriteFrame(outCtx, packet)
-                    wrotePackets += 1
+                    if symbols.interleavedWriteFrame(activeOutCtx, packet) >= 0 {
+                        wrotePackets += 1
+                    }
                 }
             }
 
@@ -870,11 +900,12 @@ public final class NativeDolbyRemuxSession: @unchecked Sendable {
                 symbols.packetUnref(pkt)
             }
 
-            // 显式刷新当前自定义 fMP4 分片（输出 moof + mdat）
-            _ = symbols.writeFrame(outCtx, nil)
+            // 先刷新交错缓存队列，再显式输出当前自定义 fMP4 分片（moof + mdat）
+            _ = symbols.interleavedWriteFrame(activeOutCtx, nil)
+            _ = symbols.writeFrame(activeOutCtx, nil)
             var rawBytes: UnsafeMutablePointer<UInt8>?
             let byteLen = symbols.closeDynBuf(pb, &rawBytes)
-            UnsafeMutableRawPointer(outCtx).storeRawPtr(nil, offset: Lavf63ABI.fmtPB)
+            UnsafeMutableRawPointer(activeOutCtx).storeRawPtr(nil, offset: Lavf63ABI.fmtPB)
             defer { if let rawBytes { symbols.avFree(UnsafeMutableRawPointer(rawBytes)) } }
 
             nextSequentialSegment = index + 1

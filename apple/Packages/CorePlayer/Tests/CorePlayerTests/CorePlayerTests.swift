@@ -2644,4 +2644,135 @@ final class StreamReconnectPolicyTests: XCTestCase {
         XCTAssertEqual(DLNAProtocolCodec.formatSOAPTime(3665.9), "01:01:06")
         XCTAssertTrue(DLNAProtocolCodec.escapeXML("A & B <C>").contains("&amp;"))
     }
+
+    @MainActor
+    func testShortRelativeSeekUpgradesToExactAndAccumulatesRapidPresses() async throws {
+        final class SeekRecordingDriver: MPVEngineDriver {
+            var isDynamicLibraryAvailable: Bool { true }
+            var unavailableReason: String? { nil }
+            var recordedSeeks: [(seconds: Double, exact: Bool)] = []
+            var frozenTimePos: Double = 100.0
+            func configure(_ configuration: MPVConfiguration) throws {}
+            func attachMetalLayer(_ layer: CAMetalLayer) {}
+            func load(url: URL, startPosition: Double, headers: [String: String]?) async throws -> MPVLoadedMetadata {
+                frozenTimePos = startPosition
+                return MPVLoadedMetadata(duration: 600.0, audioTracks: [], subtitleTracks: [])
+            }
+            func setPaused(_ paused: Bool) {}
+            func seek(to seconds: Double, exact: Bool) {
+                recordedSeeks.append((seconds, exact))
+            }
+            func setRate(_ rate: Float) {}
+            func setAudioTrack(id: Int) {}
+            func setSubtitleTrack(id: Int) {}
+            func setSubtitleDelay(_ seconds: Double) {}
+            func setAudioDelay(_ seconds: Double) {}
+            func replaceExternalSubtitle(url: URL) -> (tracks: [MediaTrack], loaded: Bool) { ([], false) }
+            func queryCurrentTime() -> Double? { frozenTimePos }
+            func queryDuration() -> Double? { 600.0 }
+            func stop() {}
+        }
+
+        let driver = SeekRecordingDriver()
+        let mpvBackend = MPVBackend(driver: driver)
+        let controller = PlayerSessionController(mpvBackend: mpvBackend, avBackend: AVBackend())
+        try await controller.load(
+            url: URL(fileURLWithPath: "/tmp/orbiray-seek-test.mkv"),
+            startPosition: 100.0,
+            hints: MediaRoutingHints(containerExtension: "mkv"),
+            autoPlay: true
+        )
+
+        // 1. 即使调用方传入 exact: false（优先关键帧），短步长 +5s 仍必须自动升级为 exact: true，杜绝长 GOP 视频吸附回上一关键帧死循环。
+        controller.seekBy(delta: 5.0, exact: false)
+        XCTAssertEqual(driver.recordedSeeks.count, 1)
+        XCTAssertEqual(driver.recordedSeeks[0].seconds, 105.0, accuracy: 0.01)
+        XCTAssertTrue(driver.recordedSeeks[0].exact)
+
+        // 2. 即使在寻址完成前后端时间轮询仍返回旧时间 100.0，连续快速按右方向键也必须累加到 110.0、115.0，不能原地踏步。
+        mpvBackend.refreshClockFromDriver()
+        controller.seekBy(delta: 5.0, exact: false)
+        controller.seekBy(delta: 5.0, exact: false)
+        XCTAssertEqual(driver.recordedSeeks.count, 3)
+        XCTAssertEqual(driver.recordedSeeks[1].seconds, 110.0, accuracy: 0.01)
+        XCTAssertTrue(driver.recordedSeeks[1].exact)
+        XCTAssertEqual(driver.recordedSeeks[2].seconds, 115.0, accuracy: 0.01)
+        XCTAssertTrue(driver.recordedSeeks[2].exact)
+
+        // 3. 大跨度跳转（>20s）当调用方明确要求 exact: false 时仍保留关键帧快跳，且不锁住下一次短跳基点。
+        controller.seekBy(delta: 60.0, exact: false)
+        XCTAssertEqual(driver.recordedSeeks.count, 4)
+        XCTAssertEqual(driver.recordedSeeks[3].seconds, 175.0, accuracy: 0.01)
+        XCTAssertFalse(driver.recordedSeeks[3].exact)
+
+        // 4. 非有限值 NaN seek 必须被安全拦截，不能发送到驱动。
+        controller.seek(to: .nan, exact: true)
+        XCTAssertEqual(driver.recordedSeeks.count, 4)
+    }
+
+    @MainActor
+    func testMPVBackendIdlePlayGuardAndReloadPreservesRateAndDelays() async throws {
+        final class StateRecordingDriver: MPVEngineDriver {
+            var isDynamicLibraryAvailable: Bool { true }
+            var unavailableReason: String? { nil }
+            var lastRate: Float?
+            var lastSubDelay: Double?
+            var lastAudioDelay: Double?
+            var pausedCalls: [Bool] = []
+            func configure(_ configuration: MPVConfiguration) throws {}
+            func attachMetalLayer(_ layer: CAMetalLayer) {}
+            func load(url: URL, startPosition: Double, headers: [String: String]?) async throws -> MPVLoadedMetadata {
+                MPVLoadedMetadata(duration: 300.0, audioTracks: [], subtitleTracks: [])
+            }
+            func setPaused(_ paused: Bool) { pausedCalls.append(paused) }
+            func seek(to seconds: Double, exact: Bool) {}
+            func setRate(_ rate: Float) { lastRate = rate }
+            func setAudioTrack(id: Int) {}
+            func setSubtitleTrack(id: Int) {}
+            func setSubtitleDelay(_ seconds: Double) { lastSubDelay = seconds }
+            func setAudioDelay(_ seconds: Double) { lastAudioDelay = seconds }
+            func replaceExternalSubtitle(url: URL) -> (tracks: [MediaTrack], loaded: Bool) { ([], false) }
+            func queryCurrentTime() -> Double? { 0 }
+            func queryDuration() -> Double? { 300.0 }
+            func stop() {}
+        }
+
+        let driver = StateRecordingDriver()
+        let backend = MPVBackend(driver: driver)
+        // 空闲态调用 play() 不可误置为 playing。
+        backend.play()
+        XCTAssertEqual(backend.state, .idle)
+        XCTAssertTrue(driver.pausedCalls.isEmpty)
+
+        backend.setRate(1.75)
+        backend.setSubtitleDelay(0.4)
+        backend.setAudioDelay(-0.2)
+        driver.lastRate = nil
+        driver.lastSubDelay = nil
+        driver.lastAudioDelay = nil
+
+        try await backend.load(url: URL(fileURLWithPath: "/tmp/orbiray-reload.mkv"), startPosition: 0)
+        XCTAssertEqual(driver.lastRate ?? 0, 1.75, accuracy: 0.001)
+        XCTAssertEqual(driver.lastSubDelay ?? 0, 0.4, accuracy: 0.001)
+        XCTAssertEqual(driver.lastAudioDelay ?? 0, -0.2, accuracy: 0.001)
+    }
+
+    func testSeekStepPreferencesMigratesLegacySkipKeyAndMirrorsOnSave() {
+        let suiteName = "com.orbiray.tests.seek-prefs.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Unable to create isolated UserDefaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(15, forKey: SeekStepPreferences.legacySkipSecondsKey)
+        let migrated = SeekStepPreferences.load(defaults: defaults)
+        XCTAssertEqual(migrated.shortSeconds, 15, accuracy: 0.01)
+
+        var updated = migrated
+        updated.shortSeconds = 30
+        updated.save(defaults: defaults)
+        XCTAssertEqual(defaults.integer(forKey: SeekStepPreferences.legacySkipSecondsKey), 30)
+        XCTAssertEqual(SeekStepPreferences.load(defaults: defaults).shortSeconds, 30, accuracy: 0.01)
+    }
 }
